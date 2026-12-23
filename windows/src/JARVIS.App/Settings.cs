@@ -1,0 +1,127 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using JARVIS.Core;
+
+namespace JARVIS.App;
+
+/// <summary>The owner's choices, in %AppData%\JARVIS\settings.json. No keys, no text the owner said.</summary>
+internal sealed class Settings
+{
+    /// <summary>True: risky steps ask first. False: nothing asks. Password fields and dangerous shell text stay refused in both.</summary>
+    [JsonPropertyName("asks")] public bool Asks { get; set; } = true;
+    /// <summary>The talk key: an id from <see cref="Desktop.TalkKeys"/>. Right Alt is AltGr on many layouts, so right Ctrl is the default.</summary>
+    [JsonPropertyName("hotkey")] public string Hotkey { get; set; } = Desktop.DefaultTalkKey;
+    /// <summary>The typed-box hotkey: an id from <see cref="Desktop.TypeCombos"/>.</summary>
+    [JsonPropertyName("typeHotkey")] public string TypeHotkey { get; set; } = Desktop.TypeCombos[0].Id;
+    /// <summary>The welcome window was closed with Done once.</summary>
+    [JsonPropertyName("welcomed")] public bool Welcomed { get; set; }
+    /// <summary>"base.en", "small.en", "base" (multilingual), or "small" (multilingual).</summary>
+    [JsonPropertyName("speech")] public string Speech { get; set; } = "base";
+    /// <summary>"parakeet-v3" (multilingual EN+UA, recommended), "parakeet" (EN), or "whisper".</summary>
+    [JsonPropertyName("engine")] public string Engine { get; set; } = "parakeet-v3";
+    /// <summary>Language mode: "auto" (EN + UA), "en", or "uk".</summary>
+    [JsonPropertyName("language")] public string Language { get; set; } = "auto";
+    /// <summary>Interface language: "en" (English) or "uk" (Українська).</summary>
+    [JsonPropertyName("uiLanguage")] public string UiLanguage { get; set; } = "en";
+    /// <summary>True: run a fresh-eyes clean-screenshot critic pass (with automatic zoom) before finishing complex visual tasks.</summary>
+    [JsonPropertyName("visualCritic")] public bool VisualCritic { get; set; } = true;
+    /// <summary>The microphone's device id, or null for the Windows default.</summary>
+    [JsonPropertyName("micDevice")] public string? MicDevice { get; set; }
+    /// <summary>"toggle" (default: press once to keep listening until pressed again) or "hold".</summary>
+    [JsonPropertyName("voiceMode")] public string VoiceMode { get; set; } = "toggle";
+    /// <summary>"auto" (default: look at screen first to reduce hallucinations), "on" (only when AI asks), or "off".</summary>
+    [JsonPropertyName("pictures")] public string Pictures { get; set; } = "auto";
+    /// <summary>"cloud" (default: Edge Neural TTS), "piper" (offline neural VITS), "windows" (built-in offline), or "off".</summary>
+    [JsonPropertyName("ttsMode")] public string TtsMode { get; set; } = "cloud";
+    /// <summary>Cloud neural voice ID for Edge TTS (English).</summary>
+    [JsonPropertyName("ttsVoice")] public string TtsVoice { get; set; } = EdgeTts.DefaultVoice;
+    /// <summary>Cloud neural voice ID for Edge TTS (Ukrainian).</summary>
+    [JsonPropertyName("ttsUkrainianVoice")] public string TtsUkrainianVoice { get; set; } = EdgeTts.DefaultUkrainianVoice;
+    /// <summary>True: speak short real-time commentary while performing actions.</summary>
+    [JsonPropertyName("commentActions")] public bool CommentActions { get; set; } = false;
+    /// <summary>Wake-word guard against music/phone calls: "off", "auto" (when speaker media plays), or "always".</summary>
+    [JsonPropertyName("wakeWordGuard")] public string WakeWordGuard { get; set; } = "auto";
+    /// <summary>True: launch JARVIS automatically when Windows starts.</summary>
+    [JsonPropertyName("bootWithPc")] public bool BootWithPc { get; set; } = false;
+    /// <summary>True: keep mic in quiet low-noise Standby listening for "Hey Jarvis" / "Привіт Джарвіс".</summary>
+    [JsonPropertyName("wakeOnWord")] public bool WakeOnWord { get; set; } = true;
+    /// <summary>True: activate continuous microphone automatically when JARVIS boots with Windows.</summary>
+    [JsonPropertyName("autoMicOnBoot")] public bool AutoMicOnBoot { get; set; } = true;
+    /// <summary>True: allow optional local pixel-diff Watch Mode for monitoring live windows (OBS, renders, downloads).</summary>
+    [JsonPropertyName("watchMode")] public bool WatchModeEnabled { get; set; } = true;
+    /// <summary>Local pixel-diff sampling interval for Watch Mode in milliseconds (800..5000).</summary>
+    [JsonPropertyName("watchIntervalMs")] public int WatchIntervalMs { get; set; } = 1200;
+    /// <summary>True: persist durable facts and recent conversation turns in memory.json.</summary>
+    [JsonPropertyName("memory")] public bool MemoryEnabled { get; set; } = true;
+    /// <summary>Liquid-glass window transparency: 0 (completely opaque) to 100 (maximum transparent).</summary>
+    [JsonPropertyName("uiTransparency")] public int UiTransparency { get; set; } = 55;
+    /// <summary>True: subtle J.A.R.V.I.S. circuit jolts and Arc-Reactor breathing animations.</summary>
+    [JsonPropertyName("uiAnimations")] public bool UiAnimations { get; set; } = true;
+    /// <summary>True: automatically mute other PC audio apps while a voice session is active (Whispr-style), keeping JARVIS audible.</summary>
+    [JsonPropertyName("autoMuteMedia")] public bool AutoMuteMedia { get; set; } = true;
+    /// <summary>Global hotkey to mute all other PC apps while keeping JARVIS audible: an id from <see cref="Desktop.MuteOthersCombos"/>.</summary>
+    [JsonPropertyName("muteOthersHotkey")] public string MuteOthersHotkey { get; set; } = Desktop.MuteOthersCombos[0].Id;
+    /// <summary>Global hotkey to stop JARVIS's spoken reply or active task: an id from <see cref="Desktop.StopCombos"/>.</summary>
+    [JsonPropertyName("stopHotkey")] public string StopHotkey { get; set; } = Desktop.StopCombos[0].Id;
+    /// <summary>Cloud-only Antigravity (Gemini) plan with zero API keys.</summary>
+    [JsonPropertyName("model")] public ModelChoice Model { get; set; } = new(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
+    /// <summary>Checks GitHub Releases (jurast17/JARVIS) once a day for newer versions.</summary>
+    [JsonPropertyName("checkUpdates")] public bool CheckUpdates { get; set; } = true;
+    /// <summary>Disabled in this fork so it never sends telemetry to upstream PostHog.</summary>
+    [JsonPropertyName("analytics")] public bool Analytics { get; set; } = false;
+
+    public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "JARVIS");
+    public static string LocalFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JARVIS");
+    private static string File => Path.Combine(Folder, "settings.json");
+    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+
+    [JsonIgnore] public string HotkeyName => Desktop.Talk(Hotkey).Name;
+
+    public static Settings Load()
+    {
+        try
+        {
+            if (System.IO.File.Exists(File) && JsonSerializer.Deserialize<Settings>(System.IO.File.ReadAllText(File), Options) is { } s)
+            {
+                if (!Desktop.TalkKeys.Any(k => k.Id == s.Hotkey)) s.Hotkey = Desktop.DefaultTalkKey;
+                if (!Desktop.TypeCombos.Any(c => c.Id == s.TypeHotkey)) s.TypeHotkey = Desktop.TypeCombos[0].Id;
+                if (!Desktop.MuteOthersCombos.Any(c => c.Id == s.MuteOthersHotkey)) s.MuteOthersHotkey = Desktop.MuteOthersCombos[0].Id;
+                if (!Desktop.StopCombos.Any(c => c.Id == s.StopHotkey)) s.StopHotkey = Desktop.StopCombos[0].Id;
+                if (s.Engine is not ("parakeet-v3" or "parakeet" or "whisper")) s.Engine = "parakeet-v3";
+                if (s.Speech is not ("base.en" or "small.en" or "base" or "small")) s.Speech = "base";
+                if (s.Language is not ("auto" or "en" or "uk")) s.Language = "auto";
+                if (s.UiLanguage is not ("en" or "uk")) s.UiLanguage = "en";
+                if (s.VoiceMode is not ("toggle" or "hold")) s.VoiceMode = "toggle";
+                if (s.Pictures is not ("auto" or "on" or "off")) s.Pictures = "auto";
+                if (s.TtsMode is not ("cloud" or "piper" or "windows" or "off")) s.TtsMode = "cloud";
+                if (s.WakeWordGuard is not ("off" or "auto" or "always")) s.WakeWordGuard = "auto";
+                s.WatchIntervalMs = Math.Clamp(s.WatchIntervalMs, 800, 5000);
+                s.UiTransparency = Math.Clamp(s.UiTransparency, 0, 100);
+                if (string.IsNullOrWhiteSpace(s.TtsVoice)) s.TtsVoice = EdgeTts.DefaultVoice;
+                if (string.IsNullOrWhiteSpace(s.TtsUkrainianVoice)) s.TtsUkrainianVoice = EdgeTts.DefaultUkrainianVoice;
+                // Cloud-only demo: keep Antigravity selected with valid Gemini defaults and no API keys.
+                if (s.Model is null || s.Model.Kind != ModelKind.Antigravity)
+                    s.Model = new ModelChoice(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
+                if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = AntigravitySession.DefaultFastModel;
+                if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = AntigravitySession.DefaultStrongModel;
+                return s;
+            }
+        }
+        catch (Exception e) { Native.Log("settings", e); }
+        return new Settings();
+    }
+
+    public void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Folder);
+            var temp = File + ".tmp";
+            System.IO.File.WriteAllText(temp, JsonSerializer.Serialize(this, Options));
+            System.IO.File.Move(temp, File, true);
+        }
+        catch (Exception e) { Native.Log("save settings", e); }
+        Usage.Saved(this);
+    }
+}

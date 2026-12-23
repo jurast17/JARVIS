@@ -1,0 +1,33 @@
+# Build outputs
+bin/
+obj/
+out/
+dist/
+publish/
+
+# IDE & OS
+.vs/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+
+# Logs & secrets & personal data
+*.log
+.env*
+settings.json
+memory.json
+muted-audio.json
+playbooks/
+onboarding_state.json
+*.p12
+*.pem
+
+# Models & release artifacts
+*.onnx
+*.bin
+*.tar.bz2
+*.zip
+*.exe
+*.part

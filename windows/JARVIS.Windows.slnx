@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/JARVIS.App/JARVIS.App.csproj" />
+    <Project Path="src/JARVIS.Core/JARVIS.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/JARVIS.Core.Tests/JARVIS.Core.Tests.csproj" />
+    <Project Path="tests/JARVIS.WindowsCheck/JARVIS.WindowsCheck.csproj" />
+  </Folder>
+</Solution>

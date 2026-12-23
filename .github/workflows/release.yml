@@ -1,0 +1,108 @@
+name: Release J.A.R.V.I.S
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  JARVIS_NO_ANALYTICS: "1"
+
+jobs:
+  release-windows:
+    name: Build Installer & Publish GitHub Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: windows/global.json
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -match "^v(.+)$") {
+            $v = $Matches[1]
+          } else {
+            $v = (Get-Content -Raw VERSION).Trim()
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "tag=v$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Releasing J.A.R.V.I.S v$v"
+
+      - name: Run unit tests
+        run: dotnet test windows/JARVIS.Windows.slnx -c Release --nologo
+
+      - name: Publish self-contained win-x64 & win-arm64
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          dotnet publish windows/src/JARVIS.App/JARVIS.App.csproj -c Release -r win-x64 --self-contained true -p:Version=$v -o out/win-x64 --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish windows/src/JARVIS.App/JARVIS.App.csproj -c Release -r win-arm64 --self-contained true -p:Version=$v -o out/win-arm64 --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Zip portable / auto-update archives
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out/release | Out-Null
+          foreach ($arch in "x64", "arm64") {
+            $src = (Resolve-Path "out/win-$arch").Path
+            $zip = Join-Path (Resolve-Path "out/release").Path "JARVIS-win-$arch.zip"
+            [IO.Compression.ZipFile]::CreateFromDirectory($src, $zip)
+          }
+
+      - name: Build plug-and-play Setup Wizard (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup 6 compiler not found at $iscc"
+          }
+          $v = "${{ steps.ver.outputs.version }}"
+          & $iscc "/DMyAppVersion=$v" "/DPublishDir=..\out\win-x64" "/DOutputDir=..\out\release" installer/JARVIS.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $dir = Resolve-Path "out/release"
+          $lines = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Encoding UTF8 (Join-Path $dir "SHA256SUMS.txt")
+          Get-ChildItem $dir | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: J.A.R.V.I.S v${{ steps.ver.outputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ### Quick Install (Windows 10/11 — Plug & Play)
+            1. Download **`JARVIS-Setup-${{ steps.ver.outputs.version }}-win-x64.exe`** below and run it *(no admin prompt, no .NET install required)*.
+            2. On first launch, click **1. Sign in (`agy login`)** to link your Google account via Antigravity CLI (zero API keys).
+            3. Click **2. Setup Local Voice** to download Parakeet v3 (English + Ukrainian speech recognition).
+
+            **Portable / Auto-Update Archives:** `JARVIS-win-x64.zip` (Intel/AMD) · `JARVIS-win-arm64.zip` (ARM64) · `SHA256SUMS.txt`
+          files: |
+            out/release/JARVIS-Setup-${{ steps.ver.outputs.version }}-win-x64.exe
+            out/release/JARVIS-win-x64.zip
+            out/release/JARVIS-win-arm64.zip
+            out/release/SHA256SUMS.txt

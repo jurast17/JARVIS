@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  JARVIS_NO_ANALYTICS: "1"
+
+jobs:
+  windows:
+    name: Windows (.NET 10 Build & Tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: windows/global.json
+
+      - name: Restore & Test
+        run: dotnet test windows/JARVIS.Windows.slnx -c Release --nologo
+
+      - name: Build JARVIS.App (Release)
+        run: dotnet build windows/src/JARVIS.App/JARVIS.App.csproj -c Release --no-restore --nologo
