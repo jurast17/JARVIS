@@ -1,6 +1,6 @@
 # J.A.R.V.I.S
 
-**A Liquid-Glass Windows AI Desktop Assistant** — voice control, vision grounding, SkyDive-style on-screen sketching, held keyboard/mouse actions for apps & games, bilingual **English + Ukrainian** UI & voice, and automatic updates with **zero API keys**.
+**A Windows AI Desktop Assistant** — voice control, vision grounding, SkyDive-style on-screen sketching, held keyboard/mouse actions for apps & games, bilingual **English + Ukrainian** UI & voice, and automatic updates with **zero API keys**.
 
 [![CI](https://github.com/jurast17/JARVIS/actions/workflows/ci.yml/badge.svg)](https://github.com/jurast17/JARVIS/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jurast17/JARVIS)](https://github.com/jurast17/JARVIS/releases/latest)
