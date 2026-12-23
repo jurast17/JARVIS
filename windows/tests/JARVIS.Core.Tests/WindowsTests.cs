@@ -351,6 +351,69 @@ public class WindowsTests
     }
 
     [Fact]
+    public void BackgroundBrowserStepsParseAndPassSafety()
+    {
+        var wAuto = Assert.IsType<Step.Weather>(Step.Parse("weather"));
+        Assert.Equal("", wAuto.Location);
+        Assert.IsType<Verdict.Allow>(Safety.Check(wAuto, null, null, "chrome.exe"));
+
+        var wCity = Assert.IsType<Step.Weather>(Step.Parse("weather \"Kyiv\""));
+        Assert.Equal("Kyiv", wCity.Location);
+        Assert.IsType<Verdict.Allow>(Safety.Check(wCity, null, null, "chrome.exe"));
+
+        var lk = Assert.IsType<Step.Lookup>(Step.Parse("lookup \"EUR to UAH rate\""));
+        Assert.Equal("EUR to UAH rate", lk.Query);
+        Assert.IsType<Verdict.Allow>(Safety.Check(lk, null, null, "chrome.exe"));
+
+        var ft = Assert.IsType<Step.Fetch>(Step.Parse("fetch \"https://example.com/news\""));
+        Assert.Equal("https://example.com/news", ft.Url);
+        Assert.IsType<Verdict.Allow>(Safety.Check(ft, null, null, "chrome.exe"));
+
+        // SSRF protection: reject loopback, LAN, and non-http schemes.
+        Assert.Null(Step.Parse("fetch \"http://localhost:8080/secret\""));
+        Assert.Null(Step.Parse("fetch \"http://192.168.1.1/admin\""));
+        Assert.Null(Step.Parse("fetch \"file:///C:/Windows/win.ini\""));
+        Assert.IsType<Verdict.Deny>(Safety.Check(new Step.Fetch("http://127.0.0.1/"), null, null, "chrome.exe"));
+    }
+
+    [Fact]
+    public void BackgroundBrowserHtmlExtractionAndDdgParsing()
+    {
+        var html = "<html><head><title>Test &amp; Page</title><script>alert(1)</script><style>.a{}</style></head><body><nav>Menu</nav><p>Hello <b>world</b>!</p><footer>Foot</footer></body></html>";
+        var readable = BackgroundBrowser.ExtractReadableText(html);
+        Assert.Contains("Test & Page", readable);
+        Assert.Contains("Hello world !", readable);
+        Assert.DoesNotContain("alert(1)", readable);
+        Assert.DoesNotContain("Menu", readable);
+        Assert.DoesNotContain("Foot", readable);
+
+        var ddg = """<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Finfo&amp;rut=1">Example <b>Title</b></a><a class="result__snippet">Quick &amp; clean snippet.</a>""";
+        var results = BackgroundBrowser.ParseDuckDuckGoHtml(ddg);
+        Assert.Single(results);
+        Assert.Equal("Example Title", results[0].Title);
+        Assert.Equal("Quick & clean snippet.", results[0].Snippet);
+        Assert.Equal("https://example.com/info", results[0].Url);
+
+        var weatherJson = """{"timezone":"Europe/Kyiv","current":{"temperature_2m":5.2,"apparent_temperature":2.1,"relative_humidity_2m":78,"wind_speed_10m":14.5,"weather_code":2},"daily":{"time":["2026-12-23","2026-12-24"],"temperature_2m_min":[1.0,0.0],"temperature_2m_max":[6.0,4.5],"weather_code":[2,61],"precipitation_probability_max":[10,80],"wind_speed_10m_max":[18.0,22.0]}}""";
+        var lines = BackgroundBrowser.FormatWeatherJson("Kyiv, Ukraine", weatherJson);
+        Assert.Equal(4, lines.Count);
+        Assert.Contains("Kyiv, Ukraine", lines[0]);
+        Assert.Contains("Now: 5.2", lines[1]);
+        Assert.Contains("Partly cloudy", lines[2]);
+        Assert.Contains("Light rain", lines[3]);
+        Assert.Contains("rain 80%", lines[3]);
+    }
+
+    [Fact]
+    public void SmartRoutingSkipsInitialScreenshotForWeatherQueries()
+    {
+        Assert.False(SmartRouting.NeedsInitialScreenshot("what's the weather tomorrow?", "chrome.exe"));
+        Assert.False(SmartRouting.NeedsInitialScreenshot("яка погода завтра?", "explorer.exe"));
+        Assert.False(SmartRouting.NeedsInitialScreenshot("forecast for Lviv", "chrome.exe"));
+        Assert.True(SmartRouting.NeedsInitialScreenshot("what's the weather on my screen?", "chrome.exe"));
+    }
+
+    [Fact]
     public void PathMathSamplesPolylinesSafelyAndPreservesEndpoints()
     {
         Assert.Empty(PathMath.SamplePolyline(Array.Empty<PointD>()));

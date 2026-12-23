@@ -874,7 +874,7 @@ internal sealed class Engine
         bool finished = false, toldBlocked = false;
         var written = new List<string>(); var before = new List<string>();
         IReadOnlyList<Target> listed = Array.Empty<Target>();
-        int repeats = 0, slips = 0, criticPasses = 0;
+        int repeats = 0, slips = 0, criticPasses = 0, bgLookups = 0;
         var began = Stopwatch.StartNew();
         var picturesOn = settings.Pictures != "off";
         var sentPictureLastRound = false;
@@ -1017,7 +1017,7 @@ internal sealed class Engine
             j.Mark.Rounds++;
             Phase = Phase.Thinking; Changed?.Invoke();
             bool reading = false, again = false, ended = false, started = false;
-            bool usedVisualAction = false, usedCanvasAction = false, hadNonCanvasAction = false;
+            bool usedVisualAction = false, usedCanvasAction = false, hadNonCanvasAction = false, usedBgOnly = false;
             try
             {
                 await foreach (var line in brain.Lines(turn, sendPic, token).WithCancellation(token))
@@ -1165,6 +1165,42 @@ internal sealed class Engine
                             Changed?.Invoke();
                             break;
                         }
+                        case Step.Weather w:
+                        {
+                            if (bgLookups >= 5) { history.Add("note: background lookup limit reached; answer with what you have"); again = true; break; }
+                            bgLookups++;
+                            Show(j, L.T("Checking weather...", "Перевіряю погоду..."));
+                            var lines = await BackgroundBrowser.GetWeatherAsync(w.Location, token);
+                            foreach (var ln in lines) text.Add("[Background weather] " + ln);
+                            history.Add(string.IsNullOrWhiteSpace(w.Location) ? "checked weather (auto location)" : $"checked weather for {Prompt.Quote(w.Location, 40)}");
+                            usedBgOnly = true;
+                            again = true;
+                            break;
+                        }
+                        case Step.Lookup lk:
+                        {
+                            if (bgLookups >= 5) { history.Add("note: background lookup limit reached; answer with what you have"); again = true; break; }
+                            bgLookups++;
+                            Show(j, L.T("Searching in background...", "Шукаю у фоні..."));
+                            var lines = await BackgroundBrowser.SearchAsync(lk.Query, token);
+                            foreach (var ln in lines) text.Add("[Background search] " + ln);
+                            history.Add("looked up " + Prompt.Quote(lk.Query, 50));
+                            usedBgOnly = true;
+                            again = true;
+                            break;
+                        }
+                        case Step.Fetch ft:
+                        {
+                            if (bgLookups >= 5) { history.Add("note: background lookup limit reached; answer with what you have"); again = true; break; }
+                            bgLookups++;
+                            Show(j, L.T("Reading page in background...", "Читаю сторінку у фоні..."));
+                            var lines = await BackgroundBrowser.FetchTextAsync(ft.Url, token);
+                            foreach (var ln in lines) text.Add("[Background page] " + ln);
+                            history.Add("fetched " + Prompt.Quote(ft.Url, 60));
+                            usedBgOnly = true;
+                            again = true;
+                            break;
+                        }
                         case Step.Say s: j.LastSaid = s.Text; Show(j, s.Text); j.Mark.Said = true; Spoken?.Invoke(s.Text); break;
                         default:
                             // Opening/system/annotation steps do not require the control list or an active foreground window.
@@ -1260,7 +1296,11 @@ internal sealed class Engine
                 again = true;
             }
             if (!again) { finished = true; break; }
-            if (usedCanvasAction && !hadNonCanvasAction && !reading)
+            if (usedBgOnly && !hadNonCanvasAction && !usedVisualAction && !reading)
+            {
+                // Silent background web/weather lookup needs zero desktop settle wait.
+            }
+            else if (usedCanvasAction && !hadNonCanvasAction && !reading)
             {
                 // Canvas-only rounds (drag/stroke) skip the slow double UIA settle scan; verify focus still matches after a brief paint dwell.
                 await Task.Delay(55, token);
@@ -1386,7 +1426,7 @@ internal sealed class Engine
         j.Token.ThrowIfCancellationRequested();
         switch (step)
         {
-            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
+            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
             // Later: slow scrolling and windows by place.
             case Step.Glide: throw new Miss(NotYet("slow scrolling") + ": use scroll down 25");
             case Step.Window w:

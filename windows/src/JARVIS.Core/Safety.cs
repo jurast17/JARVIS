@@ -203,6 +203,12 @@ public static class Safety
             case Step.ScreenText: return new Verdict.Allow();
             case Step.Learn: return new Verdict.Allow();
             case Step.Unlearn: return new Verdict.Allow();
+            case Step.Weather: return new Verdict.Allow();
+            case Step.Lookup: return new Verdict.Allow();
+            case Step.Fetch f:
+                return BackgroundBrowser.IsSafePublicUrl(f.Url, out _)
+                    ? new Verdict.Allow()
+                    : new Verdict.Deny("I only fetch public http or https pages.");
             case Step.KeyState { Down: false }: return new Verdict.Allow();
             case Step.MouseState { Down: false }: return new Verdict.Allow();
             case Step.RightPoint rp:

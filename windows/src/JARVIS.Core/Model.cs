@@ -125,6 +125,12 @@ public abstract record Step
     public sealed record Learn(string App, string Rule) : Step;
     /// <summary>Removes matching rules from an app's procedural playbook.</summary>
     public sealed record Unlearn(string App, string Query) : Step;
+    /// <summary>Silently fetches current &amp; 5-day weather in the background (empty Location auto-detects city).</summary>
+    public sealed record Weather(string Location) : Step;
+    /// <summary>Silently searches the web in the background without opening the desktop browser.</summary>
+    public sealed record Lookup(string Query) : Step;
+    /// <summary>Silently fetches readable text from a public http/https URL in the background.</summary>
+    public sealed record Fetch(string Url) : Step;
     /// <summary>Hand over to the stronger model.</summary>
     public sealed record Hard : Step;
     public sealed record Say(string Text) : Step;
@@ -533,6 +539,9 @@ public abstract record Step
             case "clear" when rest.ToLowerInvariant() is "screen" or "highlights" or "annotations" or "sketches" or "drawings": return new ClearAnnotations();
             case "watch": return UnquoteLoose(rest) is { } wg ? new Watch(wg) : null;
             case "unwatch" when rest.Length == 0: return new Unwatch();
+            case "weather": return rest.Length == 0 ? new Weather("") : (UnquoteLoose(rest) is { } wloc ? new Weather(wloc) : null);
+            case "lookup": return UnquoteLoose(rest) is { } lq ? new Lookup(lq) : null;
+            case "fetch": return UnquoteLoose(rest) is { } fu && BackgroundBrowser.IsSafePublicUrl(fu, out _) ? new Fetch(fu) : null;
             case "hard" when rest.Length == 0: return new Hard();
             case "done" when rest.Length == 0: return new Done();
             default: return null;
@@ -668,14 +677,15 @@ public static class Prompt
     private const string WindowsSystem = """
     You control a Windows PC for its owner. You get the front app, a numbered list of visible controls, and the owner's spoken request.
     Output only step lines, one per line, no prose:
-    click N "label" | type N "text" | key ctrl+s | holdkey w 800 | keydown shift | keyup shift | scroll down 9 | scroll down end | scroll down slowly | wheel 640 360 down 5 | wheel ctrl 640 360 up 3 | notifications | back 12 | take 12 | open AppName | web wikipedia "search words" | look | read | windows | window 2 | see | see screen | point 640 210 "red play button" | rightpoint 640 210 "context menu" | dblpoint 640 210 "open clip" | holdmouse left 640 210 700 "charge action" | mousedown left 640 210 "hold" | mouseup left | drag 200 300 450 300 "draw line" | rightdrag 200 300 450 300 "orbit camera" | middledrag 200 300 450 300 "pan canvas" | moddrag shift left 200 300 450 300 "straight line" | stroke 100,200 180,220 260,190 "polyline" | curve 100,200 180,150 260,200 "smooth curve" | zoom 100 120 400 300 | set 5 80 | sketch cyan 4 100,200 180,160 260,200 | marker yellow 120,300 420,300 | highlight N "label" | highlight 100 200 300 80 "label" | annotate arrow red 100 100 300 200 "label" | annotate circle yellow 400 300 60 "label" | annotate rect cyan 100 200 300 80 "label" | annotate text yellow 200 150 "note" | clear highlights | watch "what to monitor" | unwatch | remember "short fact" | forget "keyword" | learn "AppName" "verified shortcut or workflow" | unlearn "AppName" "keyword" | note "text" | hard | say "short answer" | done
+    click N "label" | type N "text" | key ctrl+s | holdkey w 800 | keydown shift | keyup shift | scroll down 9 | scroll down end | scroll down slowly | wheel 640 360 down 5 | wheel ctrl 640 360 up 3 | notifications | back 12 | take 12 | open AppName | weather | weather "Kyiv" | lookup "query" | fetch "https://example.com" | web wikipedia "search words" | look | read | windows | window 2 | see | see screen | point 640 210 "red play button" | rightpoint 640 210 "context menu" | dblpoint 640 210 "open clip" | holdmouse left 640 210 700 "charge action" | mousedown left 640 210 "hold" | mouseup left | drag 200 300 450 300 "draw line" | rightdrag 200 300 450 300 "orbit camera" | middledrag 200 300 450 300 "pan canvas" | moddrag shift left 200 300 450 300 "straight line" | stroke 100,200 180,220 260,190 "polyline" | curve 100,200 180,150 260,200 "smooth curve" | zoom 100 120 400 300 | set 5 80 | sketch cyan 4 100,200 180,160 260,200 | marker yellow 120,300 420,300 | highlight N "label" | highlight 100 200 300 80 "label" | annotate arrow red 100 100 300 200 "label" | annotate circle yellow 400 300 60 "label" | annotate rect cyan 100 200 300 80 "label" | annotate text yellow 200 150 "note" | clear highlights | watch "what to monitor" | unwatch | remember "short fact" | forget "keyword" | learn "AppName" "verified shortcut or workflow" | unlearn "AppName" "keyword" | note "text" | hard | say "short answer" | done
     Rules:
     - Start with the first step. Never explain or think in the output.
     - Use only numbers from the list. After click N, copy the first words of that control's label in quotes. Give every step you can already see, in order, then end with done or look.
     - On a keypad or on-screen keyboard, click one key per character, left to right, repeating keys as needed.
     - Use look when the next control is not listed yet because an earlier step will change the screen.
     - type puts the cursor in that field and adds text. It does not press return. Add key return only if the request needs it.
-    - To open a website or search the web use web, never the address bar: web youtube "jazz", web example.com "", web google "weather". Use a full address only when the owner said it, else web google. web spotify "artist or song" searches inside the Spotify app. Then look if the request goes on.
+    - Silent background lookup vs visible browser: For quick factual reports where the owner only wants an answer without opening a page on screen (weather today/tomorrow/week, exchange rates, scores, prices, news, release dates), ALWAYS use weather (or weather "City"), lookup "query", and fetch "https://..." if needed to read silently in the background, then say "short answer" and done — NEVER open the desktop browser with web unless the owner explicitly asks to open, show, visit, or play a site on screen.
+    - To open a website or search the web visibly in the browser use web, never the address bar: web youtube "jazz", web example.com "", web google "topic". Use a full address only when the owner said it, else web google. web spotify "artist or song" searches inside the Spotify app. Then look if the request goes on.
     - Finish the whole request. Opening an app or a search page is only the first step when the owner also asked to play, write, click or find something: use look, then go on.
     - type "text" without a number types into the field that already has the cursor.
     - Work out what the owner wants, not only the words. When they ask about something, pick the app or site that holds the answer, open it, find the thing, use read, then say the answer in one short sentence. Lost phone, keys or a friend: open the app or site that tracks them, such as Find My Device. Meetings: open Calendar. Battery, storage or Wi-Fi: open Settings.

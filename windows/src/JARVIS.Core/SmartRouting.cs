@@ -41,7 +41,10 @@ public static class SmartRouting
     {
         "what is", "what are", "who is", "who was", "explain", "tell me about", "tell me a joke",
         "how does", "how do", "why does", "why do", "translate", "define", "convert", "calculate",
+        "weather", "what's the weather", "what is the weather", "forecast", "is it going to rain", "will it rain",
+        "exchange rate", "price of", "latest news", "score of",
         "хто такий", "що таке", "поясни", "розкажи", "переклади", "скільки буде", "як працює",
+        "погода", "яка погода", "прогноз погоди", "курс",
     };
 
     private static bool ContainsAny(string lower, string[] terms)

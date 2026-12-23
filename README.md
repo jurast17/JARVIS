@@ -22,6 +22,7 @@
 ## Highlights
 
 - **Zero API Keys:** Powered by `agy acp` (Gemini & Claude model pools) with automatic cross-pool quota failover.
+- **Silent Background Lookup & Weather:** Checks today's/tomorrow's/5-day weather (Open-Meteo + auto city detection) and runs quick background web searches (DuckDuckGo + Wikipedia fallback) without opening or stealing focus from your browser.
 - **Liquid-Glass UI (EN / UA):** Adjustable `0%–100%` Windows 11 Acrylic translucency, subtle PCB circuit animations, instant **`EN` / `UA`** language switch.
 - **Vision + Fresh-Eyes Critic:** Adaptive screenshots with coordinate grids, Set-of-Mark badges, 1:1 `zoom`, WinRT OCR fallback, and a clean-screenshot visual critic pass before finishing complex tasks.
 - **On-Screen Sketching & Highlighting:** Draw freehand ink (`sketch`), translucent highlighter strokes (`marker`), arrows, circles, rectangles, and floating text callouts directly over any app.
