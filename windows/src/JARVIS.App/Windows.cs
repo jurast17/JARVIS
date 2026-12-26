@@ -1270,14 +1270,6 @@ internal sealed class SettingsWindow : Window
         Margin = new Thickness(0, 0, 10, 0),
         VerticalAlignment = VerticalAlignment.Center,
     };
-    private readonly TextBlock headerTelemetry = new()
-    {
-        FontFamily = Look.Mono,
-        FontSize = 9.5,
-        Foreground = Look.Soft,
-        Opacity = 0.80,
-        Margin = new Thickness(0, 1, 0, 0),
-    };
     private readonly HologramOrb deckOrb = new() { Width = 52, Height = 52, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly VoiceWaveCanvas deckWave = new() { Height = 28, Margin = new Thickness(0, 4, 0, 6) };
     private readonly TextBlock deckTelemetry = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Accent };
@@ -1461,7 +1453,6 @@ internal sealed class SettingsWindow : Window
             FontWeight = FontWeights.Bold,
             Foreground = Look.Ink,
         });
-        titleStack.Children.Add(headerTelemetry);
         headerLeft.Children.Add(titleStack);
         topDock.Children.Add(headerLeft);
         headerBar.Child = topDock;
@@ -1470,7 +1461,7 @@ internal sealed class SettingsWindow : Window
 
         // Main 2-column Body: Sidebar Navigation + Clean Viewport
         var body = new Grid();
-        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(196) });
+        body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(218) });
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         sidebarBorder = new Border
@@ -1492,6 +1483,18 @@ internal sealed class SettingsWindow : Window
             L.T("06  CONNECTORS & LIVE", "06  КОНЕКТОРИ Й LIVE"),
             L.T("07  APPEARANCE", "07  ВИГЛЯД"),
             L.T("08  SYSTEM", "08  СИСТЕМА"),
+        };
+        var navIcons = new[]
+        {
+            "M4,5 H20 A2,2 0 0 1 22,7 V17 A2,2 0 0 1 20,19 H4 A2,2 0 0 1 2,17 V7 A2,2 0 0 1 4,5 Z M7,10 L10,12.5 L7,15 M12,15 H16",
+            "M2,12 C5,7 9,5 12,5 C15,5 19,7 22,12 C19,17 15,19 12,19 C9,19 5,17 2,12 Z M12,9 A3,3 0 1 1 11.99,9 Z",
+            "M12,3 A3,3 0 0 1 15,6 V11 A3,3 0 0 1 9,11 V6 A3,3 0 0 1 12,3 Z M6,11 A6,6 0 0 0 18,11 M12,17 V21 M9,21 H15",
+            "M3,6 H21 A2,2 0 0 1 23,8 V16 A2,2 0 0 1 21,18 H3 A2,2 0 0 1 1,16 V8 A2,2 0 0 1 3,6 Z M6,10 H7.5 M10.5,10 H12 M15,10 H16.5 M7,14 H17",
+            "M7,7 H17 V17 H7 Z M10,10 H14 V14 H10 Z M9,3 V7 M15,3 V7 M9,17 V21 M15,17 V21 M3,9 H7 M3,15 H7 M17,9 H21 M17,15 H21",
+            "M12,3 A9,9 0 1 1 11.99,3 Z M12,7 V12 L15.5,14",
+            "M9,3 V8 M15,3 V8 M6,8 H18 V11 A6,6 0 0 1 6,11 Z M12,17 V21",
+            "M12,3 L14.3,9.7 L21,12 L14.3,14.3 L12,21 L9.7,14.3 L3,12 L9.7,9.7 Z",
+            "M12,2.5 L20,7 V17 L12,21.5 L4,17 V7 Z M12,8.5 A3.5,3.5 0 1 1 11.99,8.5 Z",
         };
         var tabHost = new ScrollViewer
         {
@@ -1556,12 +1559,55 @@ internal sealed class SettingsWindow : Window
             SyncDeckTimer();
         }
 
+        static UIElement MakeNavIcon(string pathData)
+        {
+            var iconPath = new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse(pathData),
+                StrokeThickness = 1.85,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                Fill = Brushes.Transparent,
+            };
+            iconPath.SetBinding(Shape.StrokeProperty, new System.Windows.Data.Binding("Foreground")
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(
+                    System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(RadioButton), 1),
+            });
+            var canvas = new Canvas { Width = 24, Height = 24 };
+            canvas.Children.Add(iconPath);
+            return new Viewbox
+            {
+                Width = 14,
+                Height = 14,
+                Stretch = Stretch.Uniform,
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = canvas,
+            };
+        }
+
         for (int i = 0; i < navTitles.Length; i++)
         {
             var idx = i;
+            var itemPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            itemPanel.Children.Add(MakeNavIcon(navIcons[i]));
+            itemPanel.Children.Add(new TextBlock
+            {
+                Text = navTitles[i],
+                FontFamily = Look.Mono,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
             var rb = new RadioButton
             {
-                Content = new TextBlock { Text = navTitles[i], FontFamily = Look.Mono, FontSize = 11, FontWeight = FontWeights.SemiBold },
+                Content = itemPanel,
                 GroupName = "jarvis-nav",
                 IsChecked = i == ActiveTabIndex,
                 Style = Look.NavTab,
@@ -1754,13 +1800,15 @@ internal sealed class SettingsWindow : Window
         brainCard.Children.Add(claudePanel);
 
         // GPT Codex panel
-        var codexFast = new[] { "gpt-5.4-mini", "gpt-5.3-codex" };
-        var codexStrong = new[] { "gpt-5.4", "o3" };
+        var codexFast = new[] { "auto", "gpt-6-luna", "gpt-5.4" };
+        var codexFastLabels = new[] { L.T("Auto (Account Default)", "Авто (за акаунтом)"), "gpt-6-luna", "gpt-5.4" };
+        var codexStrong = new[] { "auto", "gpt-6-luna", "gpt-5.4", "o3" };
+        var codexStrongLabels = new[] { L.T("Auto (Account Default)", "Авто (за акаунтом)"), "gpt-6-luna", "gpt-5.4", "o3" };
         codexPanel.Children.Add(new TextBlock { Text = L.T("Fast planner model", "Швидка модель"), Foreground = Look.Soft, Margin = new Thickness(0, 12, 0, 6) });
-        codexPanel.Children.Add(Chips("codex-fast", codexFast, Math.Max(0, Array.IndexOf(codexFast, settings.Model.Model)), i => { settings.Model.Model = codexFast[i]; main.ReloadModel(); }));
+        codexPanel.Children.Add(Chips("codex-fast", codexFastLabels, Math.Max(0, Array.IndexOf(codexFast, settings.Model.Model)), i => { settings.Model.Model = codexFast[i]; main.ReloadModel(); }));
         codexPanel.Children.Add(new TextBlock { Text = L.T("Heavy reasoning model", "Складна модель"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
-        codexPanel.Children.Add(Chips("codex-strong", codexStrong, Math.Max(0, Array.IndexOf(codexStrong, settings.Model.Strong)), i => { settings.Model.Strong = codexStrong[i]; main.ReloadModel(); }));
-        codexPanel.Children.Add(Note(L.T("Uses your ChatGPT Codex CLI login (npm i -g @openai/codex && codex login). Strips OPENAI_API_KEY.", "Використовує ваш вхід ChatGPT Codex CLI (без API-ключів).")));
+        codexPanel.Children.Add(Chips("codex-strong", codexStrongLabels, Math.Max(0, Array.IndexOf(codexStrong, settings.Model.Strong)), i => { settings.Model.Strong = codexStrong[i]; main.ReloadModel(); }));
+        codexPanel.Children.Add(Note(L.T("Uses your ChatGPT Codex CLI login (npm i -g @openai/codex && codex login). Strips OPENAI_API_KEY and auto-picks a model supported by your account.", "Використовує ваш вхід ChatGPT Codex CLI (без API-ключів) та автоматично обирає доступну модель.")));
         brainCard.Children.Add(codexPanel);
 
         // Local / API server panel
@@ -2138,6 +2186,12 @@ internal sealed class SettingsWindow : Window
         guardCard.Children.Add(Chips("call-auto-pause", new[] { L.T("On (require \"Jarvis\")", "Увімк. (лише «Джарвіс»)"), L.T("Off", "Вимк.") }, settings.CallAutoPause ? 0 : 1, i =>
         {
             settings.CallAutoPause = i == 0;
+            main.Save();
+        }));
+        guardCard.Children.Add(new TextBlock { Text = L.T("Hardware echo cancellation (Win 11+)", "Апаратне шумозаглушення луни (Win 11+)"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        guardCard.Children.Add(Chips("hardware-aec", new[] { L.T("Auto (Win 11 22H2+)", "Авто (Win 11 22H2+)"), L.T("Off (Win 10 / compat)", "Вимк. (Win 10 / сумісність)") }, settings.HardwareAec ? 0 : 1, i =>
+        {
+            settings.HardwareAec = i == 0;
             main.Save();
         }));
         guardCard.Children.Add(mediaPill);
@@ -3108,13 +3162,10 @@ internal sealed class SettingsWindow : Window
         liveUserCaption.Text = uCap.Length > 0 ? $"You: {uCap}" : "";
         liveModelCaption.Text = mCap.Length > 0 ? $"J.A.R.V.I.S: {mCap}" : "";
 
-        // Header & Command Deck live telemetry
+        // Command Deck live telemetry
         var micTag = main.ContinuousActive ? L.T("MIC ACTIVE", "МІКР. АКТИВНИЙ")
             : main.StandbyActive ? L.T("STANDBY", "ОЧІКУВАННЯ")
             : L.T("MIC OFF", "МІКР. ВИМК.");
-        var coreShort = ModelChoice.ProviderLabel(kind).ToUpperInvariant();
-        var sttTag = main.Settings.Engine.ToUpperInvariant();
-        headerTelemetry.Text = $"{coreShort}  ·  {sttTag}  ·  {micTag}";
         var timersCount = e.ScheduledItems().Count(i => i.Enabled);
         deckTelemetry.Text = L.T(
             $"CORE: {(e.BrainReady ? "ONLINE" : "SYNC")}  ·  {micTag}  ·  MCP: {e.ConnectedConnectorCount}  ·  TIMERS: {timersCount}",

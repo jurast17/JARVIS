@@ -11,8 +11,8 @@ namespace JARVIS.Core;
 /// </summary>
 public sealed class CodexSession : IBrain, IDisposable
 {
-    public const string DefaultFastModel = "gpt-5.4-mini";
-    public const string DefaultStrongModel = "gpt-5.4";
+    public const string DefaultFastModel = "auto";
+    public const string DefaultStrongModel = "auto";
 
     public const string InstallText =
         "GPT Codex CLI is not installed. Run: npm install -g @openai/codex && codex login";
@@ -137,8 +137,12 @@ public sealed class CodexSession : IBrain, IDisposable
                 }
 
                 var args = new StringBuilder();
-                args.Append("exec --skip-git-repo-check --sandbox read-only --color never --model ");
-                args.Append(QuoteArg(model));
+                args.Append("exec --skip-git-repo-check --sandbox read-only --ephemeral --ignore-user-config --web-search disabled -c approval_policy=never --color never");
+                if (!string.IsNullOrWhiteSpace(model) && !string.Equals(model, "auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Append(" --model ");
+                    args.Append(QuoteArg(model));
+                }
                 if (tempImage is not null)
                 {
                     args.Append(" -i ");
@@ -224,7 +228,10 @@ public sealed class CodexSession : IBrain, IDisposable
                         || err.Contains("unauthorized", StringComparison.OrdinalIgnoreCase)
                         || err.Contains("401", StringComparison.OrdinalIgnoreCase))
                         throw new BrainError(SignInText);
-                    var snippet = err.Length > 240 ? err[..240] : err;
+                    var lines = err.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    var errLine = lines.LastOrDefault(l => l.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase));
+                    var snippet = errLine ?? string.Join(" ", lines.TakeLast(2));
+                    if (snippet.Length > 260) snippet = snippet[..260];
                     throw new BrainError(snippet.Length == 0
                         ? $"GPT Codex exited with code {proc.ExitCode}."
                         : $"GPT Codex error ({proc.ExitCode}): {snippet}");

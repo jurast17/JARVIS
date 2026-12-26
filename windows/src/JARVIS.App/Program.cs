@@ -162,7 +162,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             SpeechSetup.WhisperModel = Settings.Speech;
             SpeechSetup.Language = Settings.Language;
             speech = new Speech { DeviceId = Settings.MicDevice };
-            openMic = new OpenMic { DeviceId = Settings.MicDevice, UseUkrainianFallback = Settings.Language == "uk" };
+            openMic = new OpenMic { DeviceId = Settings.MicDevice, UseUkrainianFallback = Settings.Language == "uk", HardwareAecEnabled = Settings.HardwareAec };
             openMic.VoiceChanged += speaking =>
             {
                 if (activeListening && voiceOut?.IsSpeaking != true)
@@ -481,7 +481,15 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     {
         Settings.Save();
         SpeechSetup.Language = Settings.Language;
-        if (openMic is not null) openMic.UseUkrainianFallback = Settings.Language == "uk";
+        if (openMic is not null)
+        {
+            openMic.UseUkrainianFallback = Settings.Language == "uk";
+            if (openMic.HardwareAecEnabled != Settings.HardwareAec)
+            {
+                openMic.HardwareAecEnabled = Settings.HardwareAec;
+                RestartOpenMicForNewModels();
+            }
+        }
         if (voiceOut is not null)
         {
             voiceOut.Mode = Settings.TtsMode;

@@ -40,13 +40,26 @@ public static class ConnectorCatalog
         new("gmail", "Gmail", "Messaging", "Read, search, summarize, and send Gmail messages.", "plugin install gmail", new[] { "gmail", "email", "inbox", "mail", "пошта", "лист" }, new[] { "gmail" }),
         new("gcalendar", "Google Calendar", "Productivity", "Check upcoming events, free slots, and schedule meetings.", "plugin install gcalendar", new[] { "calendar", "meeting", "event", "календар", "зустріч" }, new[] { "gcalendar" }),
         new("gdrive", "Google Drive", "Files", "Search, list, and read files from Google Drive.", "plugin install gdrive", new[] { "drive", "gdrive", "google drive", "диск" }, new[] { "gdrive" }),
-        new("gdocs", "Google Docs", "Productivity", "Read and draft Google Docs documents.", "plugin install gdocs", new[] { "google doc", "gdocs", "document" }, new[] { "gdocs" }),
-        new("gsheets", "Google Sheets", "Productivity", "Read and update spreadsheets in Google Sheets.", "plugin install gsheets", new[] { "spreadsheet", "sheet", "gsheets", "таблиц" }, new[] { "gsheets" }),
+        new("gdocs", "Google Docs", "Productivity", "Read and draft Google Docs documents.", "plugin install gdocs", new[] { "google doc", "gdocs", "document", "документ", "ворд" }, new[] { "gdocs" }),
+        new("gsheets", "Google Sheets", "Productivity", "Read and update spreadsheets in Google Sheets.", "plugin install gsheets", new[] { "spreadsheet", "sheet", "gsheets", "excel", "таблиц", "ексель" }, new[] { "gsheets" }),
+        new("gslides", "Google Slides", "Productivity", "Read and draft presentations in Google Slides.", "plugin install gslides", new[] { "google slides", "gslides", "presentation", "slide deck", "презентац", "слайд" }, new[] { "gslides" }),
         new("telegram", "Telegram", "Messaging", "Read unread chats, search messages, and reply on Telegram.", "mcp add telegram npx.cmd -y @overpod/mcp-telegram", new[] { "telegram", "tg", "телеграм" }, new[] { "telegram" }),
+        new("discord", "Discord", "Messaging", "Read channels, search messages, and post in Discord.", "mcp add discord", new[] { "discord", "діскорд", "дискорд" }, new[] { "discord" }),
         new("notion", "Notion", "Productivity", "Search workspace pages, databases, and notes in Notion.", "plugin install notion", new[] { "notion", "wiki", "ноушн" }, new[] { "notion" }),
         new("youtube", "YouTube", "Media", "Search videos, read transcripts, and inspect channels.", "mcp add youtube npx.cmd -y zubeid-youtube-mcp-server", new[] { "youtube", "transcript", "ютуб", "відео" }, new[] { "youtube" }),
         new("canva", "Canva", "Creative", "Create, edit, search, and export Canva designs.", "plugin install canva", new[] { "canva", "poster", "design", "канва" }, new[] { "canva", "canva_canva" }),
-        new("capcut", "CapCut", "Creative", "Edit CapCut timeline drafts, tracks, text, and audio.", "plugin install capcut", new[] { "capcut", "timeline", "капкат" }, new[] { "capcut" }),
+        new("photoshop", "Adobe Photoshop", "Creative", "Inspect documents/layers, run ExtendScript, and export in Photoshop.", "mcp add photoshop", new[] { "photoshop", "psd", "retouch", "photo edit", "ретуш", "фотошоп" }, new[] { "photoshop" }),
+        new("capcut", "CapCut", "Creative", "Edit CapCut timeline drafts, tracks, text, and audio.", "plugin install capcut", new[] { "capcut", "timeline", "video edit", "капкат", "відеомонтаж" }, new[] { "capcut" }),
+        new("after-effects", "Adobe After Effects", "Creative", "Inspect/create comps, layers, keyframes, effects, ExtendScript, and render queue.", "mcp add after-effects", new[] { "after effects", "aftereffects", "ae ", "motion graphics", "comp", "keyframe", "афтер ефектс", "анімац" }, new[] { "after-effects", "after_effects" }),
+        new("premiere-pro", "Adobe Premiere Pro", "Creative", "Control sequences, timeline clips, trims, motion, keyframes, and exports.", "mcp add premiere-pro", new[] { "premiere", "premiere pro", "sequence", "timeline", "премєр", "прем'єр", "монтаж" }, new[] { "premiere-pro", "premiere_pro" }),
+        new("blender", "Blender", "3D", "Execute live bpy Python, inspect scenes/objects, and render viewports in Blender.", "plugin install blender", new[] { "blender", "3d", "mesh", "bpy", "blend", "блендер", "3д" }, new[] { "blender", "blender_blender" }),
+        new("cad", "CAD & Simulation", "3D", "Control Fusion, SolidWorks, AutoCAD, Inventor, CATIA, NX, Creo, Onshape, FreeCAD, OpenSCAD, and FEA.", "plugin install cad", new[] { "cad", "solidworks", "fusion", "autocad", "inventor", "catia", "freecad", "openscad", "step", "stl", "креслення", "сапр" }, new[] { "cad", "cad_cad" }),
+        new("tripo", "Tripo 3D", "3D", "Generate, texture, rig, animate, decimate, and convert AI 3D models.", "plugin install tripo-3d", new[] { "tripo", "text to 3d", "image to 3d", "generate 3d", "3d model", "3д модель" }, new[] { "tripo", "tripo-3d", "tripo-3d_tripo" }),
+        new("google-flow", "Google Flow (Nano Banana / Veo / Omni)", "AI Creative", "Generate images (Nano Banana) and videos (Veo 3.1, Omni Flash) via Google Flow.", "mcp add google-flow", new[] { "google flow", "nano banana", "veo", "omni flash", "omni-flash", "flow video", "lyria", "нано банан", "вео" }, new[] { "google-flow", "google_flow" }),
+        new("higgsfield", "Higgsfield Studio", "AI Creative", "Generate AI video, images, audio, SFX, upscales, stem separation, and Genjutsu motion control.", "mcp add higgsfield", new[] { "higgsfield", "genjutsu", "motion control", "lip sync", "lipsync", "upscale video", "хігсфілд" }, new[] { "higgsfield" }),
+        new("elevenlabs", "ElevenLabs", "AI Creative", "Generate expressive v4 speech/voiceovers, design voices, and transcribe audio.", "mcp add elevenlabs", new[] { "elevenlabs", "eleven labs", "11labs", "voiceover", "voice gen", "text to speech", "clone voice", "озвучка", "озвуч", "голос" }, new[] { "elevenlabs", "eleven_labs" }),
+        new("kling-ai", "Kling AI", "AI Creative", "Generate text/image-to-video, Omni reference video, and motion control in Kling AI.", "mcp add kling-ai", new[] { "kling", "kling ai", "kling-ai", "клінг" }, new[] { "kling-ai", "kling-ai_kling-ai", "kling" }),
+        new("cardboard", "Cardboard AI Video", "AI Creative", "Generate music, voice, SFX, video/images, and assemble timelines automatically.", "mcp add cardboard", new[] { "cardboard", "generate music", "ai music", "lyria music", "музик" }, new[] { "cardboard" }),
         new("tavily", "Tavily Web", "Web", "Fast AI web search and clean webpage extraction.", "plugin install tavily", new[] { "tavily", "deep search" }, new[] { "tavily", "tavily_tavily" }),
         new("playwright", "Playwright", "Web", "Automated headless browser interaction and scraping.", "mcp add playwright npx.cmd -y @playwright/mcp@latest", new[] { "playwright", "scrape" }, new[] { "playwright" }),
         new("github", "GitHub", "Developer", "Inspect repos, issues, pull requests, and CI runs.", "plugin install github", new[] { "github", "pull request", "pr ", "issue", "repo", "гітхаб" }, new[] { "github" }),
@@ -131,7 +144,7 @@ public static class ConnectorCatalog
             .ToList();
     }
 
-    public static string? PromptSummary(IReadOnlyList<ConnectorInfo> connectors, int max = 16)
+    public static string? PromptSummary(IReadOnlyList<ConnectorInfo> connectors, int max = 28)
     {
         var list = connectors
             .Where(c => c.Status == ConnectorStatus.Connected)
@@ -146,13 +159,22 @@ public static class ConnectorCatalog
     {
         if (string.IsNullOrWhiteSpace(request)) return null;
         var low = request.ToLowerInvariant();
+        ConnectorInfo? best = null;
+        int bestLen = 0;
         foreach (var c in connectors)
         {
             if (c.Status == ConnectorStatus.Connected) continue;
-            if (c.Keywords.Any(k => !string.IsNullOrWhiteSpace(k) && low.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                return c;
+            foreach (var k in c.Keywords)
+            {
+                if (string.IsNullOrWhiteSpace(k)) continue;
+                if (low.Contains(k, StringComparison.OrdinalIgnoreCase) && k.Length > bestLen)
+                {
+                    best = c;
+                    bestLen = k.Length;
+                }
+            }
         }
-        return null;
+        return best;
     }
 
     private static Dictionary<string, bool> ReadMcpServers(string path)

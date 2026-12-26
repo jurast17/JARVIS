@@ -137,8 +137,20 @@ public static class AudioQuirks
         (!string.IsNullOrEmpty(friendlyName) && HeadsetTokens.Any(t => friendlyName.Contains(t, StringComparison.OrdinalIgnoreCase)))
         || (!string.IsNullOrEmpty(deviceId) && HeadsetTokens.Any(t => deviceId.Contains(t, StringComparison.OrdinalIgnoreCase)));
 
+    /// <summary>Windows 11 22H2 (build 22621+) is required for WASAPI AEC loopback reference control.</summary>
+    public static bool SupportsHardwareAec(int windowsBuild) => windowsBuild >= 22621;
+
+    public static bool ShouldTryHardwareAec(bool userEnabled, bool isHeadset, int windowsBuild) =>
+        userEnabled && !isHeadset && SupportsHardwareAec(windowsBuild);
+
     public static string ClassifyMicError(int hresult, string? message)
     {
+        if (!string.IsNullOrWhiteSpace(message)
+            && (message.Contains("acoustic echo cancellation", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("22621", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "Hardware echo cancellation requires Windows 11 (build 22621+) and a compatible microphone. Turn off Hardware Echo Cancellation in Voice & Audio for Windows 10 compatibility.";
+        }
         switch (unchecked((uint)hresult))
         {
             case 0x80070005:

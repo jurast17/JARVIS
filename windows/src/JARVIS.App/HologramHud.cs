@@ -550,33 +550,6 @@ internal sealed class HudGlassCard : Border
         spec.GradientStops.Add(new GradientStop(HologramPalette.Alpha(reticleColor, 0.55), 0.75));
         spec.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0xE6, 0xFD, 0xFF), 1.0));
         dc.DrawLine(new Pen(spec, 1.0), new Point(12, 0.8), new Point(w - 12, 0.8));
-
-        // 4 Stark L-shaped corner reticles (slightly stronger diagonally for crisp asymmetry)
-        var pen = new Pen(new SolidColorBrush(HologramPalette.Alpha(reticleColor, reticleAlpha)), 1.6)
-        {
-            StartLineCap = PenLineCap.Square,
-            EndLineCap = PenLineCap.Square,
-        };
-        var dimPen = new Pen(new SolidColorBrush(HologramPalette.Alpha(reticleColor, reticleAlpha * 0.45)), 1.1)
-        {
-            StartLineCap = PenLineCap.Square,
-            EndLineCap = PenLineCap.Square,
-        };
-        var l = Math.Min(reticleLength, Math.Min(w, h) * 0.28);
-        const double pad = 0.8;
-
-        // Top-left (bright)
-        dc.DrawLine(pen, new Point(pad, pad + l), new Point(pad, pad));
-        dc.DrawLine(pen, new Point(pad, pad), new Point(pad + l, pad));
-        // Top-right (subtle)
-        dc.DrawLine(dimPen, new Point(w - pad - l, pad), new Point(w - pad, pad));
-        dc.DrawLine(dimPen, new Point(w - pad, pad), new Point(w - pad, pad + l));
-        // Bottom-left (subtle)
-        dc.DrawLine(dimPen, new Point(pad, h - pad - l), new Point(pad, h - pad));
-        dc.DrawLine(dimPen, new Point(pad, h - pad), new Point(pad + l, h - pad));
-        // Bottom-right (bright)
-        dc.DrawLine(pen, new Point(w - pad - l, h - pad), new Point(w - pad, h - pad));
-        dc.DrawLine(pen, new Point(w - pad, h - pad - l), new Point(w - pad, h - pad));
     }
 }
 

@@ -1608,19 +1608,23 @@ internal sealed class Engine
             var sendInstructions = !sentStaticContext ? instructions.Get() : null;
             var sendTodos = !sentStaticContext ? todos.OpenItemsForPrompt(12) : null;
             IReadOnlyList<string> sendTalk = !sentStaticContext ? Recent() : Array.Empty<string>();
-            IReadOnlyList<string>? sendPlaybook = null;
-            if (!string.Equals(lastPlaybookApp, shot.App, StringComparison.OrdinalIgnoreCase) || !sentStaticContext)
-            {
-                var rules = playbooks.RulesFor(shot.App, shot.Bundle);
-                if (rules.Count > 0) sendPlaybook = rules;
-                lastPlaybookApp = shot.App;
-            }
             string? nativeCtx = null;
             if (!shot.Blocked && shot.Front.Hwnd != 0)
             {
                 try { nativeCtx = await Task.Run(() => NativeBridge.ReadContext(shot.Front), token); }
                 catch (OperationCanceledException) { throw; }
                 catch { }
+            }
+            IReadOnlyList<string>? sendPlaybook = null;
+            var profileKey = AppExpertise.DetectProfileKey(shot.App, shot.Bundle, shot.Front.Title, nativeCtx);
+            var playbookCacheKey = $"{shot.App}|{profileKey}";
+            if (!string.Equals(lastPlaybookApp, playbookCacheKey, StringComparison.OrdinalIgnoreCase) || !sentStaticContext)
+            {
+                var userRules = playbooks.RulesFor(shot.App, shot.Bundle);
+                var builtInRules = AppExpertise.RulesFor(shot.App, shot.Bundle, shot.Front.Title, nativeCtx);
+                var merged = AppExpertise.MergePlaybooks(userRules, builtInRules);
+                if (merged.Count > 0) sendPlaybook = merged;
+                lastPlaybookApp = playbookCacheKey;
             }
             var turn = Prompt.Turn(
                 shot.App,
@@ -1863,6 +1867,47 @@ internal sealed class Engine
                             again = true;
                             break;
                         }
+                        case Step.AppTool at:
+                        {
+                            await Settle(j, Safety.Check(at, null, null, shot.Bundle));
+                            Show(j, L.T($"Running {at.Domain} tool ({at.Action})...", $"Виконую {at.Domain} ({at.Action})..."));
+                            try
+                            {
+                                var res = at.Domain switch
+                                {
+                                    "photo" => await PhotoBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "video" => await VideoBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "3d" => await ThreeDBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "draw" => await DrawBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "office" => await OfficeBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "ai" => await AiBridge.RunAsync(at.Action, at.Args, shot.Front, fastModelId, token),
+                                    "game" => await GameBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "web" => await WebBridge.RunAsync(at.Action, at.Args, shot.Front, fastModelId, token),
+                                    "audio" => await AudioObsBridge.RunAsync(at.Action, at.Args, shot.Front, token),
+                                    "dev" => await DevFilesBridge.RunDevAsync(at.Action, at.Args, shot.Front, token),
+                                    "files" => await DevFilesBridge.RunFilesAsync(at.Action, at.Args, shot.Front, token),
+                                    _ => throw new Miss($"Unknown apptool domain '{at.Domain}'."),
+                                };
+                                text.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
+                                history.Add($"apptool {at.Domain} {at.Action}: ok");
+                                j.Acted();
+                                if ((at.Domain == "photo" && at.Action is not ("info" or "presets" or "xmp" or "retouch" or "auto_retouch"))
+                                    || (at.Domain == "draw" && at.Action is "ai_shape" or "ai_trace" or "ai_jsx"))
+                                    visualWorkDone = true;
+                            }
+                            catch (Miss miss)
+                            {
+                                history.Add($"failed apptool {at.Domain} {at.Action}: {miss.Text}");
+                            }
+                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files"
+                                || (at.Domain == "game" && at.Action is "presets" or "game_info" or "sample_pixel" or "list_macros" or "save_macro" or "delete_macro")
+                                || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export"))
+                                || (at.Domain == "office" && at.Action is not ("word_insert" or "word_replace" or "excel_write" or "ppt_add_slide"))
+                                || at.Action is "info" or "presets" or "xmp" or "retouch" or "auto_retouch")
+                                usedBgOnly = true;
+                            again = true;
+                            break;
+                        }
                         case Step.Widget wd:
                         {
                             switch (wd.Action)
@@ -1947,7 +1992,7 @@ internal sealed class Engine
                         case Step.Say s: j.LastSaid = s.Text; Show(j, s.Text); j.Mark.Said = true; Spoken?.Invoke(s.Text); break;
                         default:
                             // Opening/system/annotation steps do not require the control list or an active foreground window.
-                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget;
+                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.AppTool or Step.Widget;
                             if (step is Step.Drag or Step.Stroke or Step.ModDrag)
                             {
                                 usedVisualAction = true;

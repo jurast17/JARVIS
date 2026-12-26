@@ -166,6 +166,46 @@ internal static class Input
         Send(token, list.ToArray());
     }
 
+    /// <summary>Clicks at the current cursor/crosshair position without warping coordinates (ideal for 3D games).</summary>
+    public static void ClickCurrent(string button = "left", CancellationToken token = default)
+    {
+        var (down, up) = MouseFlags(button);
+        Send(token, Mouse(down), Mouse(up));
+    }
+
+    /// <summary>
+    /// Smoothly sends relative MOUSEEVENTF_MOVE deltas (no MOUSEEVENTF_ABSOLUTE) for 3D FPS/TPS camera look,
+    /// preserving exact integer total delta and cancelling immediately on token or owner input.
+    /// </summary>
+    public static async Task MoveRelative(int dx, int dy, int durationMs, CancellationToken token)
+    {
+        if (dx == 0 && dy == 0) return;
+        var ms = Math.Clamp(durationMs, 20, 5000);
+        int steps = Math.Clamp(ms / 12, 2, 60);
+        int stepDelay = Math.Max(5, ms / steps);
+        var since = Volatile.Read(ref touches);
+        await Task.Run(async () =>
+        {
+            int sentX = 0, sentY = 0;
+            for (int i = 1; i <= steps; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref touches) != since) throw new OperationCanceledException("The owner took over.");
+                int targetX = (int)Math.Round(dx * (double)i / steps);
+                int targetY = (int)Math.Round(dy * (double)i / steps);
+                int rx = targetX - sentX;
+                int ry = targetY - sentY;
+                if (rx != 0 || ry != 0)
+                {
+                    SendNow(Mouse(MOUSEEVENTF_MOVE, rx, ry));
+                    sentX = targetX;
+                    sentY = targetY;
+                }
+                if (i < steps) await Task.Delay(stepDelay, token).ConfigureAwait(false);
+            }
+        }, token).ConfigureAwait(false);
+    }
+
     // ---- keys --------------------------------------------------------------------------------------------------
 
     private static readonly Dictionary<string, ushort> Named = new()

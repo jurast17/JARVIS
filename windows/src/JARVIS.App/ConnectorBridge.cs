@@ -20,9 +20,13 @@ internal static class ConnectorBridge
             throw new Miss("Antigravity CLI (agy.exe) is not installed, so MCP connectors are unavailable.");
 
         Directory.CreateDirectory(WorkDir);
+        var isLong = ConnectorGuidance.IsLongRunningConnector(connector);
+        var hint = ConnectorGuidance.PromptHintFor(connector);
+        var maxLines = isLong ? 12 : 6;
         var scopedPrompt =
             $"Use ONLY the connected \"{connector}\" MCP server or plugin to complete this task: {task}. " +
-            "Do not modify unrelated files or open desktop apps. Return ONLY a concise factual answer (max 6 short lines, no markdown fences).";
+            (hint is not null ? hint + " " : "") +
+            $"Do not modify unrelated files or open desktop apps. Return ONLY a concise factual answer (max {maxLines} short lines, include any saved file paths/job IDs/URLs, no markdown fences).";
 
         var psi = new ProcessStartInfo(agy)
         {
@@ -52,8 +56,9 @@ internal static class ConnectorBridge
                 psi.Environment.Remove(key);
         }
 
+        var timeoutSec = isLong ? 300 : 45;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(45));
+        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
         using var proc = Process.Start(psi) ?? throw new Miss("Could not start Antigravity MCP worker.");
         AppLog.Info("mcp", $"running connector={connector} pid={proc.Id}");
@@ -68,7 +73,7 @@ internal static class ConnectorBridge
         {
             try { proc.Kill(entireProcessTree: true); } catch { }
             if (ct.IsCancellationRequested) throw;
-            throw new Miss($"The {connector} connector timed out after 45 seconds.");
+            throw new Miss($"The {connector} connector timed out after {timeoutSec} seconds.");
         }
 
         var stdout = (await outTask.ConfigureAwait(false)).Trim();
@@ -81,7 +86,7 @@ internal static class ConnectorBridge
 
         var parsed = ExtractResponseText(stdout);
         AppLog.Info("mcp", $"done connector={connector} chars={parsed.Length}");
-        return Native.Prefix(parsed.Length > 0 ? parsed : (stderr.Length > 0 ? stderr : "Connector returned no data."), 1200);
+        return Native.Prefix(parsed.Length > 0 ? parsed : (stderr.Length > 0 ? stderr : "Connector returned no data."), isLong ? 2400 : 1200);
     }
 
     public static void LaunchInstall(string installCommand, Action? onClosed = null)

@@ -53,6 +53,9 @@ public static class Safety
 
     private static readonly Regex PasswordApps = new(@"(?i)(1password|agilebits|bitwarden|keepassxc|keepass|dashlane|lastpass|enpass|nordpass|proton ?pass|roboform|keeper|credential manager|credentialuibroker)", O);
 
+    private static readonly Regex UnsafeJsx = new(
+        @"(?i)(app\.system\s*\(|\bexternalobject\b|\bbridgetalk\b|\bsocket\s*\(|\.execute\s*\(|\bfile\s*\([^)]*\)\s*\.\s*remove\b|\bpowershell\b|\bcmd\.exe\b|\bwscript\b|\bcscript\b)", O);
+
     /// <summary>Apps that hold passwords. A picture of one is never taken.</summary>
     public static bool IsPasswordApp(string nameOrExe) => PasswordApps.IsMatch(nameOrExe);
 
@@ -218,6 +221,57 @@ public static class Safety
                 return ConnectorCatalog.IsWriteAction(mcp.Task)
                     ? new Verdict.Confirm($"Run {Shown(mcp.Connector)} connector action: “{Shown(Core.Text.Prefix(mcp.Task, 65))}”?")
                     : new Verdict.Allow();
+            case Step.AppTool at:
+            {
+                if (at.Action is "info" or "inspect" or "layers" or "list" or "read" or "status" or "analyze" or "presets"
+                    or "probe" or "scene_detect" or "capcut_drafts" or "capcut_info" or "ae_expr" or "resolve_info"
+                    or "blender_recipes" or "unity_info" or "unreal_info"
+                    or "svg_info" or "palette_swatch" or "ai_info"
+                    or "docx_read" or "xlsx_read" or "pptx_read" or "word_read" or "excel_info" or "excel_read" or "ppt_info" or "vault_search" or "csv_to_md"
+                    or "route" or "craft_prompt" or "studio_dir" or "recent" or "download"
+                    or "game_info" or "sample_pixel" or "list_macros"
+                    or "meta" or "links" or "tables" or "outline" or "feed" or "cdp_tabs" or "deep_search"
+                    or "obs_status" or "git_status" or "git_diff" or "git_log" or "project_info" or "folder_summary" or "find_duplicates")
+                    return new Verdict.Allow();
+                if (at.Action is "bulk_rename" or "organize")
+                {
+                    if (Regex.IsMatch(at.Args, @"(?i)\bapply\s*=\s*(true|1|yes)\b", O))
+                        return new Verdict.Confirm($"Apply {Shown(at.Action)} file changes: “{Shown(Core.Text.Prefix(at.Args, 60))}”?");
+                    return new Verdict.Allow();
+                }
+                if (at.Action == "playwright")
+                    return ConnectorCatalog.IsWriteAction(at.Args)
+                        ? new Verdict.Confirm($"Run Playwright web action: “{Shown(Core.Text.Prefix(at.Args, 65))}”?")
+                        : new Verdict.Allow();
+                if (at.Action == "generate")
+                {
+                    if (Regex.IsMatch(at.Args, @"(?i)(dry_run|estimate_only)\s*=\s*(true|1|yes)", O))
+                        return new Verdict.Allow();
+                    return new Verdict.Confirm($"Generate AI media ({Shown(Core.Text.Prefix(at.Args, 60))})? May use provider credits.");
+                }
+                if (at.Action is "jsx" or "ai_jsx")
+                {
+                    if (UnsafeJsx.IsMatch(at.Args))
+                        return new Verdict.Deny("Blocked unsafe script call inside Adobe JSX.");
+                    return new Verdict.Confirm($"Run {Shown(at.Domain)} script: “{Shown(Core.Text.Prefix(at.Args, 65))}”?");
+                }
+                if (at.Action is "delete" or "remove" or "flatten" or "batch" or "export" or "ae_render" or "resolve_render"
+                    or "blender_py" or "unity_batch" or "unreal_py" or "ai_export"
+                    or "word_replace" or "word_export_pdf" or "excel_export_pdf" or "ppt_export_pdf" or "office_pdf"
+                    or "delete_macro"
+                    or "obs_record" or "obs_stream" or "zip_extract"
+                    || Regex.IsMatch(at.Args, @"(?i)(overwrite\s*=\s*(true|1|yes)|\bdelete\b)", O))
+                    return new Verdict.Confirm($"Run {Shown(at.Domain)} {Shown(at.Action)}: “{Shown(Core.Text.Prefix(at.Args, 60))}”?");
+                if (at.Action is "camera_raw" or "freq_sep" or "dodge_burn" or "grade" or "adjust" or "layer" or "xmp" or "retouch" or "auto_retouch"
+                    or "trim" or "cut_silence" or "reframe" or "proxy" or "normalize" or "extract_audio" or "thumbnail" or "gif" or "concat" or "srt" or "edl" or "resolve_markers"
+                    or "blender_convert" or "blender_render" or "openscad" or "cad_template" or "unity_package" or "unity_script"
+                    or "svg_recolor" or "svg_clean" or "svg_create" or "canvas_render" or "inkscape_export" or "ai_shape" or "ai_trace"
+                    or "docx_create" or "xlsx_create" or "pptx_create" or "csv_to_xlsx" or "vault_daily" or "word_insert" or "excel_write" or "ppt_add_slide"
+                    or "look" or "combo" or "repeat_key" or "wait_pixel" or "save_macro" or "run_macro"
+                    or "clean" or "convert" or "fade" or "tempo" or "obs_scene" or "zip_create")
+                    return new Verdict.Allow();
+                return new Verdict.Confirm($"Run {Shown(at.Domain)} {Shown(at.Action)}?");
+            }
             case Step.Schedule { IsDirective: false }: return new Verdict.Allow();
             case Step.Schedule sc:
                 return Risky.IsMatch(sc.Payload) || Shell.IsMatch(sc.Payload)

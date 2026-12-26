@@ -49,6 +49,8 @@ internal sealed class OpenMic : IDisposable
     private readonly List<float> loopScratch = new();
     private readonly List<float> rmsBuf = new();
     private bool active, open, muted, playbackActive, standbyMode;
+    private bool hardwareAecEnabled = true;
+    private bool aecActive;
     private volatile float speakerRms;
     private double clockSec, onsetSec, lastVoiceSec;
     private float loudest;
@@ -68,6 +70,10 @@ internal sealed class OpenMic : IDisposable
     public bool KwsHandlingStandby { get { lock (gate) return kws is not null && standbyMode && !UseUkrainianFallback; } }
     /// <summary>When true (Ukrainian-only mode), Standby still routes utterances to Parakeet so "Привіт Джарвіс" works.</summary>
     public bool UseUkrainianFallback { get; set; }
+    /// <summary>True to attempt Windows 11 22H2+ WASAPI Hardware Acoustic Echo Cancellation when supported.</summary>
+    public bool HardwareAecEnabled { get => hardwareAecEnabled; set => hardwareAecEnabled = value; }
+    /// <summary>True when Hardware Acoustic Echo Cancellation is currently active on the open capture stream.</summary>
+    public bool HardwareAecActive { get { lock (gate) return aecActive; } }
 
     public void SetStandbyMode(bool value)
     {
@@ -164,6 +170,7 @@ internal sealed class OpenMic : IDisposable
             active = false;
             playbackActive = false;
             speakerRms = 0;
+            aecActive = false;
             wasOpen = open;
             open = false;
             rec = recorder; leg = legacyCapture; lb = loopback; d = device; rd = aecRenderDevice; localVad = vad; localKws = kws; localKwsStream = kwsStream;
@@ -266,6 +273,8 @@ internal sealed class OpenMic : IDisposable
                 return false;
             }
             var isHeadset = AudioQuirks.IsBluetoothOrHeadset(d.FriendlyName, d.ID);
+            var winBuild = Environment.OSVersion.Version.Build;
+            var tryAec = AudioQuirks.ShouldTryHardwareAec(hardwareAecEnabled, isHeadset, winBuild);
             WasapiRecorder? rec = null;
             WasapiCapture? leg = null;
             MMDevice? rd = null;
@@ -273,14 +282,13 @@ internal sealed class OpenMic : IDisposable
             try
             {
                 var targetFmt = WaveFormat.CreateIeeeFloatWaveFormat(16000, 1);
-                if (isHeadset)
+                var vadName = TryLoadLocalVadLocked();
+                var kwsLoaded = TryLoadLocalKwsLocked();
+
+                // Tier 1: Win11 22H2+ native WASAPI Acoustic Echo Cancellation + OS 16 kHz mono auto-convert.
+                // Build AND StartRecording() run inside this try/catch because Win10 only throws NotSupportedException on StartRecording().
+                if (tryAec)
                 {
-                    // Bluetooth HFP/Hands-Free headsets cannot run A2DP stereo + AEC render-ref simultaneously; open capture directly.
-                    leg = new WasapiCapture(d, true, 20);
-                }
-                else
-                {
-                    // Tier 1: Win11 native WASAPI Acoustic Echo Cancellation + OS 16 kHz mono auto-convert
                     try
                     {
                         if (en.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Console, out var renderDev))
@@ -294,82 +302,115 @@ internal sealed class OpenMic : IDisposable
                                 .WithEchoCancellationReferenceEndpoint(rd)
                                 .WithFormat(targetFmt)
                                 .Build();
+                            var f1 = rec.WaveFormat;
+                            if (Kind(f1) is not { } k1) throw new NotSupportedException("Recording format " + f1);
+                            kind = k1; channels = f1.Channels; rate = f1.SampleRate;
+                            recorder = rec; aecRenderDevice = rd; device = d; openId = d.ID;
+                            rec.DataAvailable += OnRecorderData;
+                            rec.StartRecording();
+                            var startedRec = rec;
+                            startedRec.RecordingStopped += (_, e) =>
+                            {
+                                if (e.Exception is not null)
+                                {
+                                    Native.Log("openmic stopped", e.Exception);
+                                    lock (gate) { if (!ReferenceEquals(recorder, startedRec)) return; active = false; open = false; aecActive = false; recorder = null; device = null; aecRenderDevice = null; openId = null; }
+                                    Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
+                                }
+                            };
                             aecOn = true;
                         }
                     }
                     catch (Exception ex)
                     {
                         Native.Log("openmic aec fallback", ex);
-                        try { rec?.Dispose(); } catch { }
-                        rec = null;
-                        try { rd?.Dispose(); } catch { }
-                        rd = null;
-                    }
-                    // Tier 2: Communications mode + 16 kHz mono auto-convert
-                    if (rec is null)
-                    {
-                        try
+                        if (rec is not null)
                         {
-                            rec = new WasapiRecorderBuilder()
-                                .WithDevice(d)
-                                .WithEventSync()
-                                .WithBufferLength(20)
-                                .WithCommunicationsMode()
-                                .WithFormat(targetFmt)
-                                .Build();
-                        }
-                        catch (Exception ex)
-                        {
-                            Native.Log("openmic comm fallback", ex);
-                            try { rec?.Dispose(); } catch { }
+                            try { rec.DataAvailable -= OnRecorderData; } catch { }
+                            try { rec.Dispose(); } catch { }
                             rec = null;
                         }
+                        if (rd is not null)
+                        {
+                            try { rd.Dispose(); } catch { }
+                            rd = null;
+                        }
+                        recorder = null; aecRenderDevice = null; aecOn = false;
                     }
-                    // Tier 3: Classic WasapiCapture fallback
-                    if (rec is null) leg = new WasapiCapture(d, true, 20);
                 }
 
-                var f = rec is not null ? rec.WaveFormat : leg!.WaveFormat;
-                if (Kind(f) is not { } k) throw new NotSupportedException("Recording format " + f);
-                kind = k; channels = f.Channels; rate = f.SampleRate;
-                recorder = rec; legacyCapture = leg; device = d; aecRenderDevice = rd; openId = d.ID;
-                var vadName = TryLoadLocalVadLocked();
-                var kwsLoaded = TryLoadLocalKwsLocked();
-                if (rec is not null)
+                // Tier 2: Communications mode + 16 kHz mono auto-convert (no hardware AEC loopback reference).
+                if (!isHeadset && rec is null)
                 {
-                    rec.DataAvailable += OnRecorderData;
-                    rec.RecordingStopped += (_, e) =>
+                    try
                     {
-                        if (e.Exception is not null)
+                        rec = new WasapiRecorderBuilder()
+                            .WithDevice(d)
+                            .WithEventSync()
+                            .WithBufferLength(20)
+                            .WithCommunicationsMode()
+                            .WithFormat(targetFmt)
+                            .Build();
+                        var f2 = rec.WaveFormat;
+                        if (Kind(f2) is not { } k2) throw new NotSupportedException("Recording format " + f2);
+                        kind = k2; channels = f2.Channels; rate = f2.SampleRate;
+                        recorder = rec; device = d; openId = d.ID;
+                        rec.DataAvailable += OnRecorderData;
+                        rec.StartRecording();
+                        var startedRec = rec;
+                        startedRec.RecordingStopped += (_, e) =>
                         {
-                            Native.Log("openmic stopped", e.Exception);
-                            lock (gate) { if (!ReferenceEquals(recorder, rec)) return; active = false; open = false; recorder = null; device = null; aecRenderDevice = null; openId = null; }
-                            Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
+                            if (e.Exception is not null)
+                            {
+                                Native.Log("openmic stopped", e.Exception);
+                                lock (gate) { if (!ReferenceEquals(recorder, startedRec)) return; active = false; open = false; aecActive = false; recorder = null; device = null; aecRenderDevice = null; openId = null; }
+                                Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
+                            }
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        Native.Log("openmic comm fallback", ex);
+                        if (rec is not null)
+                        {
+                            try { rec.DataAvailable -= OnRecorderData; } catch { }
+                            try { rec.Dispose(); } catch { }
+                            rec = null;
                         }
-                    };
-                    rec.StartRecording();
+                        recorder = null;
+                    }
                 }
-                else
+
+                // Tier 3: Classic WasapiCapture fallback (used for Bluetooth HFP headsets and Win10 / fallback endpoints).
+                if (rec is null)
                 {
-                    leg!.DataAvailable += OnData;
-                    leg.RecordingStopped += (_, e) =>
-                    {
-                        if (e.Exception is not null)
-                        {
-                            Native.Log("openmic stopped", e.Exception);
-                            lock (gate) { if (!ReferenceEquals(legacyCapture, leg)) return; active = false; open = false; legacyCapture = null; device = null; openId = null; }
-                            Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
-                        }
-                    };
+                    leg = new WasapiCapture(d, true, 20);
+                    var f3 = leg.WaveFormat;
+                    if (Kind(f3) is not { } k3) throw new NotSupportedException("Recording format " + f3);
+                    kind = k3; channels = f3.Channels; rate = f3.SampleRate;
+                    legacyCapture = leg; device = d; openId = d.ID;
+                    leg.DataAvailable += OnData;
                     leg.StartRecording();
+                    var startedLeg = leg;
+                    startedLeg.RecordingStopped += (_, e) =>
+                    {
+                        if (e.Exception is not null)
+                        {
+                            Native.Log("openmic stopped", e.Exception);
+                            lock (gate) { if (!ReferenceEquals(legacyCapture, startedLeg)) return; active = false; open = false; aecActive = false; legacyCapture = null; device = null; openId = null; }
+                            Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
+                        }
+                    };
                 }
-                AppLog.Info("openmic", $"opened dev=\"{d.FriendlyName}\" headset={isHeadset} aec={aecOn} rate={rate} ch={channels} vad={vadName ?? "off"} kws={(kwsLoaded ? "on" : "off")}");
+
+                aecActive = aecOn;
+                AppLog.Info("openmic", $"opened dev=\"{d.FriendlyName}\" headset={isHeadset} aec={aecOn} aecPref={hardwareAecEnabled} build={winBuild} rate={rate} ch={channels} vad={vadName ?? "off"} kws={(kwsLoaded ? "on" : "off")}");
                 if (!isHeadset) TryStartLoopbackLocked();
                 return true;
             }
             catch
             {
-                recorder = null; legacyCapture = null; device = null; aecRenderDevice = null; openId = null;
+                recorder = null; legacyCapture = null; device = null; aecRenderDevice = null; openId = null; aecActive = false;
                 try { vad?.Dispose(); } catch { }
                 vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
                 try { rec?.Dispose(); } catch { }

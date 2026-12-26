@@ -57,6 +57,10 @@ public class Phase4Tests
             Assert.Equal("gpt-5.4-mini", ((CodexSession)codex.Fast).Model);
             Assert.Equal("gpt-5.4", ((CodexSession)codex.Strong).Model);
 
+            var codexDefault = new ModelChoice(ModelKind.ChatGpt).Brains(folder, apps, null);
+            Assert.Equal("auto", ((CodexSession)codexDefault.Fast).Model);
+            Assert.Equal("auto", ((CodexSession)codexDefault.Strong).Model);
+
             var local = new ModelChoice(ModelKind.Local, "http://localhost:1234/v1", "qwen2.5-vl").Brains(folder, apps, null);
             Assert.IsType<ServerSession>(local.Fast);
             Assert.IsType<ServerSession>(local.Strong);

@@ -4,6 +4,7 @@ using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Conditions;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
+using JARVIS.Core;
 
 namespace JARVIS.App;
 
@@ -36,23 +37,74 @@ internal static class NativeBridge
         if (front.Hwnd == 0 || string.IsNullOrEmpty(front.Exe)) return null;
         var exe = System.IO.Path.GetFileName(front.Exe).ToLowerInvariant();
         var isBrowser = ChromiumBrowsers.Contains(exe);
-        if (!isBrowser && exe is not ("explorer.exe" or "obs64.exe" or "winword.exe" or "excel.exe" or "powerpnt.exe"))
+        var isPhotoshop = exe is "photoshop.exe" or "photoshopbeta.exe";
+        var isIllustrator = exe == "illustrator.exe";
+        var isPhotoApp = isPhotoshop
+            || exe is "lightroom.exe" or "lightroomcc.exe" or "affinityphoto2.exe" or "photo.exe" or "gimp-2.10.exe" or "gimp-3.0.exe" or "paintdotnet.exe";
+        var isVideoApp = exe is "capcut.exe" or "afterfx.exe" or "adobe premiere pro.exe" or "resolve.exe" or "kdenlive.exe" or "shotcut.exe";
+        var is3dApp = exe is "blender.exe" or "unity.exe" or "unrealeditor.exe" or "ue4editor.exe" or "fusion360.exe" or "inventor.exe" or "acad.exe" or "sldworks.exe" or "freecad.exe" or "openscad.exe" or "rhino.exe";
+        var isDrawApp = isIllustrator
+            || exe is "mspaint.exe" or "inkscape.exe" or "krita.exe" or "designer.exe" or "affinitydesigner2.exe" or "figma.exe" or "canva.exe" or "artcraft.exe";
+        var isOfficeApp = exe is "winword.exe" or "excel.exe" or "powerpnt.exe" or "obsidian.exe" or "notion.exe" or "soffice.bin";
+        var isAudioApp = exe is "fl64.exe" or "fl.exe" or "audacity.exe" or "reaper.exe";
+        var isDevApp = exe is "code.exe" or "cursor.exe" or "windsurf.exe" or "vscodium.exe"
+            or "rider64.exe" or "pycharm64.exe" or "idea64.exe" or "webstorm64.exe" or "clion64.exe" or "goland64.exe"
+            or "windowsterminal.exe" or "wt.exe";
+        var isCommsApp = exe is "telegram.exe" or "discord.exe" or "slack.exe";
+        if (!isBrowser && !isPhotoApp && !isVideoApp && !is3dApp && !isDrawApp && !isOfficeApp && !isAudioApp && !isDevApp && !isCommsApp && exe is not ("explorer.exe" or "obs64.exe"))
             return null;
 
         try
         {
+            var timeout = (isPhotoshop || isIllustrator || isOfficeApp) ? 220 : TimeoutMs;
             var task = Task.Run(() => isBrowser
                 ? ReadBrowser(front.Hwnd, front.Title)
                 : exe switch
                 {
                     "explorer.exe" => ReadExplorer(front.Hwnd),
                     "obs64.exe" => ReadObs(front.Title),
-                    "winword.exe" => ReadOffice("Word", front.Title),
-                    "excel.exe" => ReadOffice("Excel", front.Title),
-                    "powerpnt.exe" => ReadOffice("PowerPoint", front.Title),
+                    "winword.exe" => OfficeBridge.TryReadWordContext() ?? ReadOffice("Word", front.Title),
+                    "excel.exe" => OfficeBridge.TryReadExcelContext() ?? ReadOffice("Excel", front.Title),
+                    "powerpnt.exe" => OfficeBridge.TryReadPowerPointContext() ?? ReadOffice("PowerPoint", front.Title),
+                    "obsidian.exe" => $"Obsidian active: {front.Title} (apptool office vault_search/vault_daily | MCP: obsidian)",
+                    "notion.exe" => $"Notion active: {front.Title} (MCP: notion)",
+                    "soffice.bin" => $"LibreOffice active: {front.Title} (apptool office docx_read/xlsx_read/office_pdf)",
+                    "photoshop.exe" or "photoshopbeta.exe" => PhotoBridge.TryReadPhotoshopContext(),
+                    "lightroom.exe" or "lightroomcc.exe" => ReadLightroom(front.Title),
+                    "affinityphoto2.exe" or "photo.exe" => ReadPhotoEditor("Affinity Photo", front.Title),
+                    "gimp-2.10.exe" or "gimp-3.0.exe" => ReadPhotoEditor("GIMP", front.Title),
+                    "paintdotnet.exe" => ReadPhotoEditor("Paint.NET", front.Title),
+                    "capcut.exe" => ReadCapCut(front.Title),
+                    "afterfx.exe" => $"After Effects active: {front.Title} (MCP: after-effects | apptool video ae_expr/ae_render)",
+                    "adobe premiere pro.exe" => $"Premiere Pro active: {front.Title} (MCP: premiere-pro | apptool video cut_silence/reframe/edl/srt)",
+                    "resolve.exe" => $"DaVinci Resolve active: {front.Title} (Studio API: apptool video resolve_info; Free/Universal: apptool video edl/srt/cut_silence)",
+                    "kdenlive.exe" => $"Kdenlive active: {front.Title} (apptool video FFmpeg pipeline ready)",
+                    "shotcut.exe" => $"Shotcut active: {front.Title} (apptool video FFmpeg pipeline ready)",
+                    "blender.exe" => $"Blender active: {front.Title} (MCP: blender | apptool 3d blender_recipes/blender_convert/blender_render)",
+                    "unity.exe" => $"Unity active: {front.Title} (apptool 3d unity_info/unity_package/unity_script)",
+                    "unrealeditor.exe" or "ue4editor.exe" => $"Unreal Editor active: {front.Title} (apptool 3d unreal_info/unreal_py)",
+                    "fusion360.exe" or "inventor.exe" or "acad.exe" or "sldworks.exe" or "freecad.exe" or "openscad.exe" or "rhino.exe"
+                        => $"CAD active ({exe}): {front.Title} (MCP: cad | apptool 3d inspect/openscad/cad_template)",
+                    "illustrator.exe" => DrawBridge.TryReadIllustratorContext(),
+                    "mspaint.exe" => $"MS Paint active: {front.Title} (tip: avoid Edit Colors modal; use apptool draw canvas_render clipboard=true + Ctrl+V for exact colors/text)",
+                    "inkscape.exe" => $"Inkscape active: {front.Title} (apptool draw svg_info/svg_recolor/svg_clean/inkscape_export)",
+                    "krita.exe" => $"Krita active: {front.Title} (apptool draw palette_swatch/canvas_render)",
+                    "designer.exe" or "affinitydesigner2.exe" => $"Affinity Designer active: {front.Title} (apptool draw svg_create/svg_clean/palette_swatch)",
+                    "figma.exe" => $"Figma active: {front.Title} (MCP: figma | Ctrl+/ Quick Actions)",
+                    "canva.exe" => $"Canva active: {front.Title} (MCP: canva)",
+                    "artcraft.exe" => $"ArtCraft active: {front.Title} (apptool draw palette_swatch/canvas_render)",
+                    "fl64.exe" or "fl.exe" => $"FL Studio active: {front.Title} (apptool audio probe/clean/normalize/convert/trim/fade/tempo)",
+                    "audacity.exe" => $"Audacity active: {front.Title} (apptool audio clean/normalize/convert/trim/fade/tempo)",
+                    "reaper.exe" => $"Reaper active: {front.Title} (apptool audio probe/clean/normalize/convert)",
+                    "code.exe" or "cursor.exe" or "windsurf.exe" or "vscodium.exe" => $"Editor active ({exe}): {front.Title} (apptool dev git_status/git_diff/git_log/project_info | MCP: github)",
+                    "rider64.exe" or "pycharm64.exe" or "idea64.exe" or "webstorm64.exe" or "clion64.exe" or "goland64.exe" => $"JetBrains IDE active ({exe}): {front.Title} (apptool dev git_status/git_diff/git_log/project_info)",
+                    "windowsterminal.exe" or "wt.exe" => $"Windows Terminal active: {front.Title} (prefer read-only apptool dev / apptool files)",
+                    "telegram.exe" => $"Telegram active: {front.Title} (MCP: telegram)",
+                    "discord.exe" => $"Discord active: {front.Title} (MCP: discord)",
+                    "slack.exe" => $"Slack active: {front.Title} (MCP: slack)",
                     _ => null,
                 });
-            return task.Wait(TimeoutMs) ? task.Result : null;
+            return task.Wait(timeout) ? task.Result : null;
         }
         catch
         {
@@ -218,12 +270,30 @@ internal static class NativeBridge
         }
         catch { }
         return wsOpen
-            ? $"OBS Studio active (WebSocket v5 ready on 127.0.0.1:4455). Window: {title}"
-            : null;
+            ? $"OBS Studio active (WebSocket v5 ready on 127.0.0.1:4455 — use apptool audio obs_status/obs_scene/obs_record/obs_stream). Window: {title}"
+            : $"OBS Studio active (enable Tools -> WebSocket Server Settings on 4455 for apptool audio obs_*). Window: {title}";
     }
 
     private static string? ReadOffice(string app, string title) =>
         string.IsNullOrWhiteSpace(title) ? null : $"{app} document: {title}";
+
+    private static string? ReadLightroom(string title) =>
+        string.IsNullOrWhiteSpace(title) ? null : $"Lightroom active: {title} (tip: use apptool photo xmp for non-destructive Develop edits)";
+
+    private static string? ReadPhotoEditor(string app, string title) =>
+        string.IsNullOrWhiteSpace(title) ? null : $"{app} document: {title}";
+
+    private static string? ReadCapCut(string title)
+    {
+        try
+        {
+            var latest = CapCutDraftInspector.ListDrafts(max: 1).FirstOrDefault();
+            if (latest is not null)
+                return $"CapCut active: {title} | Latest draft: '{latest.Name}' ({latest.DurationSec:0.#}s, {latest.Width}x{latest.Height}@{latest.Fps:0.#}fps, {latest.TotalSegments} segs) | MCP: capcut";
+        }
+        catch { }
+        return $"CapCut active: {title} (MCP: capcut | apptool video capcut_drafts)";
+    }
 
     private static void ReleaseCom(object? o)
     {

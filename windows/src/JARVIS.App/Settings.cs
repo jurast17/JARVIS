@@ -74,6 +74,8 @@ internal sealed class Settings
     [JsonPropertyName("hudTheme")] public string HudTheme { get; set; } = "stark";
     /// <summary>True: automatically mute other PC audio apps while a voice session is active (Whispr-style), keeping JARVIS audible.</summary>
     [JsonPropertyName("autoMuteMedia")] public bool AutoMuteMedia { get; set; } = true;
+    /// <summary>True: use Windows 11 22H2+ WASAPI Hardware Acoustic Echo Cancellation when available (automatically skipped on Windows 10).</summary>
+    [JsonPropertyName("hardwareAec")] public bool HardwareAec { get; set; } = true;
     /// <summary>Global hotkey to mute all other PC apps while keeping JARVIS audible: an id from <see cref="Desktop.MuteOthersCombos"/>.</summary>
     [JsonPropertyName("muteOthersHotkey")] public string MuteOthersHotkey { get; set; } = Desktop.MuteOthersCombos[0].Id;
     /// <summary>Global hotkey to stop JARVIS's spoken reply or active task: an id from <see cref="Desktop.StopCombos"/>.</summary>
@@ -139,8 +141,10 @@ internal sealed class Settings
                         if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = AntigravitySession.DefaultStrongModel;
                         break;
                     case ModelKind.ChatGpt:
-                        if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = CodexSession.DefaultFastModel;
-                        if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = CodexSession.DefaultStrongModel;
+                        if (string.IsNullOrWhiteSpace(s.Model.Model) || s.Model.Model is "gpt-5.4-mini" or "gpt-5.3-codex")
+                            s.Model.Model = CodexSession.DefaultFastModel;
+                        if (string.IsNullOrWhiteSpace(s.Model.Strong) || s.Model.Strong is "gpt-5.4-mini" or "gpt-5.3-codex")
+                            s.Model.Strong = CodexSession.DefaultStrongModel;
                         break;
                     case ModelKind.Claude:
                         if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = "claude-sonnet-5-5";
