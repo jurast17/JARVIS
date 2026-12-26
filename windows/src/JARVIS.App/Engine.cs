@@ -84,13 +84,18 @@ internal sealed class Engine
     public event Action<string>? UiLanguageChanged;
     /// <summary>Raised when voice commands request muting or unmuting all other PC apps.</summary>
     public event Action<bool>? MuteOthersRequested;
+    /// <summary>Raised when the floating desktop HUD status widget should be shown or hidden.</summary>
+    public event Action<bool>? WidgetVisibilityRequested;
+    /// <summary>Raised when pinned widget data or live notifications update.</summary>
+    public event Action? WidgetDataChanged;
+    /// <summary>Raised when a new Windows desktop notification arrives.</summary>
+    public event Action<LiveNotification>? LiveNotificationArrived;
     private readonly SynchronizationContext? uiContext;
     private readonly ScreenWatch watcher = new();
     private string? watchLastReport;
     private int watchBusyFlag;
     private bool WatchBusy => Volatile.Read(ref watchBusyFlag) != 0;
     private static readonly Front DesktopFront = new(0, 0, 0, "explorer.exe", "Desktop");
-    private const int MaxJobPictures = 24;
     private long lastCommentMs;
 
     public bool Watching => watcher.Active;
@@ -138,11 +143,13 @@ internal sealed class Engine
     public int Generation { get; private set; }
 
     private readonly Settings settings;
+    private readonly ISecretStore secrets;
     // Made on a worker (MTA) thread: UI Automation calls must never wait on the UI thread, which may be the one they read.
     private readonly Screen screen = Task.Run(() => new Screen()).GetAwaiter().GetResult();
     private Apps? apps;
     private IBrain? fast, spare, strong;
-    private string? fastModelId, strongModelId;
+    private string? fastModelId, strongModelId, activeAddress;
+    private ModelKind? activeKind;
     private readonly object checkGate = new();
     private CancellationTokenSource? checkCts;
     private int checkGen;
@@ -151,6 +158,19 @@ internal sealed class Engine
     private readonly MemoryStore memory;
     /// <summary>App-scoped procedural playbooks (in %AppData%\JARVIS\playbooks\&lt;app&gt;.json).</summary>
     private readonly PlaybookStore playbooks;
+    /// <summary>Persistent transcript &amp; answer history (independent of MemoryEnabled).</summary>
+    private readonly HistoryStore historyStore;
+    /// <summary>Persistent timers, alarms, reminders, and recurring scheduled tasks.</summary>
+    private readonly SchedulerStore scheduler;
+    /// <summary>Persistent owner to-do list.</summary>
+    private readonly TodoStore todos;
+    /// <summary>Persistent plain-text custom instructions.</summary>
+    private readonly InstructionsStore instructions;
+    private readonly System.Threading.Timer scheduleTimer;
+    private readonly NotificationWatcher notifWatcher = new();
+    private readonly List<(string Key, string Value)> pinnedWidgets = new();
+    private IReadOnlyList<ConnectorInfo> connectors = Array.Empty<ConnectorInfo>();
+    private int connectorsVersion;
     /// <summary>Live window handles for recent jobs in this session so Step.Back can refocus them.</summary>
     private readonly Dictionary<int, Front> homes = new();
     private readonly List<string> waiting = new();
@@ -159,8 +179,9 @@ internal sealed class Engine
     private int count;
     private TaskCompletionSource<bool>? answer;
     private CancellationTokenSource? hide;
-    private long grace;
+    private long grace, earlyAtMs;
     private Task<Shot?>? early;
+    private Glimpse? pendingAttachment;
     /// <summary>The last app in front that was not JARVIS.</summary>
     public nint LastApp { get; set; }
 
@@ -199,13 +220,301 @@ internal sealed class Engine
         Changed?.Invoke();
     }
 
-    public Engine(Settings settings)
+    public int HistoryVersion => historyStore.Version;
+    public IReadOnlyList<HistoryEntry> HistoryEntries(int max = HistoryStore.MaxEntries) => historyStore.Snapshot(max);
+    public string? LatestAnswer => historyStore.LatestAnswer();
+
+    public void ClearHistory()
+    {
+        historyStore.Clear();
+        Changed?.Invoke();
+    }
+
+    public string RepeatLastAnswer()
+    {
+        var ans = historyStore.LatestAnswer();
+        var uk = EffectiveReplyLang(settings.Language) == "uk";
+        if (string.IsNullOrWhiteSpace(ans))
+            return uk ? "Попередніх відповідей ще немає." : "No previous answer yet.";
+        Spoken?.Invoke(ans);
+        return ans;
+    }
+
+    public string CopyLastAnswer()
+    {
+        var ans = historyStore.LatestAnswer();
+        var uk = EffectiveReplyLang(settings.Language) == "uk";
+        if (string.IsNullOrWhiteSpace(ans))
+            return uk ? "Попередніх відповідей ще немає." : "No previous answer yet.";
+        WriteClipboard(ans);
+        return uk ? "Останню відповідь скопійовано." : "Copied last answer.";
+    }
+
+    public string CustomInstructions => instructions.Get();
+
+    public void SaveCustomInstructions(string text)
+    {
+        instructions.Save(text);
+        fast?.Forget();
+        if (!ReferenceEquals(strong, fast)) strong?.Forget();
+        Changed?.Invoke();
+    }
+
+    public int TodoVersion => todos.Version;
+    public IReadOnlyList<TodoItem> TodoItems() => todos.Snapshot();
+
+    public void AddTodo(string text)
+    {
+        if (todos.Add(text) is not null)
+            Changed?.Invoke();
+    }
+
+    public void ToggleTodo(string id, bool done)
+    {
+        if (todos.SetDone(id, done))
+            Changed?.Invoke();
+    }
+
+    public void RemoveTodo(string id)
+    {
+        if (todos.Remove(id))
+            Changed?.Invoke();
+    }
+
+    public void ClearCompletedTodos()
+    {
+        if (todos.ClearCompleted() > 0)
+            Changed?.Invoke();
+    }
+
+    public int ScheduleVersion => scheduler.Version;
+    public IReadOnlyList<ScheduledItem> ScheduledItems() => scheduler.Snapshot();
+
+    public void AddSchedule(ScheduledItem item)
+    {
+        scheduler.Add(item);
+        Changed?.Invoke();
+    }
+
+    public void RemoveSchedule(string id)
+    {
+        if (scheduler.Remove(id))
+            Changed?.Invoke();
+    }
+
+    public void ToggleSchedule(string id, bool enabled)
+    {
+        if (scheduler.SetEnabled(id, enabled))
+            Changed?.Invoke();
+    }
+
+    public async Task<IReadOnlyList<string>> ImportTutorialAsync(IReadOnlyList<string> filePaths, string appName, string goal, IProgress<string>? progress, CancellationToken ct)
+    {
+        var brain = strong ?? fast ?? throw new DiveError("JARVIS is still starting. Try again in a moment.");
+        var learned = await TutorialImporter.ImportAsync(filePaths, appName, goal, brain, playbooks, progress, ct);
+        if (learned.Count > 0)
+            PostToUi(() => Changed?.Invoke());
+        return learned;
+    }
+
+    public void HandleWithAttachment(string raw, string? filePath)
+    {
+        var text = (raw ?? "").Trim();
+        if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+        {
+            if (TutorialImporter.IsImage(filePath))
+            {
+                try
+                {
+                    pendingAttachment = TutorialImporter.BuildImageGlimpse(filePath);
+                    if (text.Length == 0) text = "Describe and analyze the attached image.";
+                }
+                catch (Exception e) { Native.Log("attach image", e); }
+            }
+            else
+            {
+                text = text.Length == 0
+                    ? $"Inspect attached file: {filePath}"
+                    : $"{text} [Attached file: {filePath}]";
+            }
+        }
+        Handle(text);
+    }
+
+    private string ReadClipboardSafe(int maxChars = 1200)
+    {
+        string result = "";
+        void Read()
+        {
+            try
+            {
+                if (System.Windows.Clipboard.ContainsText())
+                    result = Native.Prefix((System.Windows.Clipboard.GetText() ?? "").Trim(), maxChars);
+            }
+            catch { }
+        }
+        try
+        {
+            if (System.Windows.Application.Current?.Dispatcher is { } d)
+            {
+                if (d.CheckAccess()) Read();
+                else d.Invoke(Read);
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    private static void WriteClipboard(string text)
+    {
+        void Write()
+        {
+            try { System.Windows.Clipboard.SetText(text); } catch { }
+        }
+        try
+        {
+            if (System.Windows.Application.Current?.Dispatcher is { } d)
+            {
+                if (d.CheckAccess()) Write();
+                else d.Invoke(Write);
+            }
+        }
+        catch { }
+    }
+
+    private void CheckSchedules()
+    {
+        try
+        {
+            var due = scheduler.PopDue(DateTimeOffset.UtcNow, TimeZoneInfo.Local);
+            if (due.Count == 0) return;
+            PostToUi(() =>
+            {
+                foreach (var item in due)
+                {
+                    if (item.Kind == ScheduleKind.Directive)
+                    {
+                        Chime.Play(subtle: true);
+                        Handle(item.Payload);
+                    }
+                    else
+                    {
+                        Chime.Play(subtle: false);
+                        var uk = EffectiveReplyLang(settings.Language, item.Label) == "uk";
+                        var msg = item.Kind switch
+                        {
+                            ScheduleKind.Timer => uk ? $"Таймер завершено: {item.Label}." : $"Timer finished: {item.Label}.",
+                            ScheduleKind.Alarm => uk ? $"Будильник: {item.Label}." : $"Alarm: {item.Label}.",
+                            _ => uk ? $"Нагадування: {item.Payload}." : $"Reminder: {item.Payload}.",
+                        };
+                        Finish(msg, longer: true);
+                        Spoken?.Invoke(msg);
+                    }
+                }
+                Changed?.Invoke();
+            });
+        }
+        catch (Exception e) { Native.Log("scheduler tick", e); }
+    }
+
+    public int ConnectorsVersion => connectorsVersion;
+    public IReadOnlyList<ConnectorInfo> Connectors => connectors;
+    public int ConnectedConnectorCount => connectors.Count(c => c.Status == ConnectorStatus.Connected);
+    public int NotificationsVersion => notifWatcher.Version;
+
+    public void RefreshConnectors()
+    {
+        _ = Task.Run(() =>
+        {
+            var found = ConnectorCatalog.Discover();
+            connectors = found;
+            Interlocked.Increment(ref connectorsVersion);
+            PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        });
+    }
+
+    public void SetLiveNotificationsEnabled(bool enabled)
+    {
+        if (enabled) notifWatcher.Start();
+        else notifWatcher.Stop();
+        WidgetDataChanged?.Invoke();
+        Changed?.Invoke();
+    }
+
+    public IReadOnlyList<LiveNotification> RecentNotifications(int max = 15) => notifWatcher.Snapshot(max);
+    public void ClearNotifications() { notifWatcher.Clear(); WidgetDataChanged?.Invoke(); Changed?.Invoke(); }
+
+    public string ReadLatestNotifications()
+    {
+        var uk = EffectiveReplyLang(settings.Language) == "uk";
+        var list = notifWatcher.Snapshot(4);
+        if (list.Count == 0)
+        {
+            var empty = uk ? "Нових сповіщень немає." : "No recent notifications.";
+            Spoken?.Invoke(empty);
+            return empty;
+        }
+        var summary = string.Join(". ", list.Select(n =>
+            string.IsNullOrWhiteSpace(n.Body) ? $"{n.AppName}: {n.Title}" : $"{n.AppName}: {n.Title} — {n.Body}"));
+        summary = Native.Prefix(summary, 380);
+        Spoken?.Invoke(summary);
+        return summary;
+    }
+
+    public IReadOnlyList<(string Key, string Value)> PinnedWidgets()
+    {
+        lock (pinnedWidgets) return pinnedWidgets.ToList();
+    }
+
+    public void PinWidget(string key, string value)
+    {
+        var k = Native.Prefix((key ?? "").Trim(), 28);
+        var v = Native.Prefix((value ?? "").Trim(), 48);
+        if (k.Length == 0) return;
+        lock (pinnedWidgets)
+        {
+            var idx = pinnedWidgets.FindIndex(p => string.Equals(p.Key, k, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0) pinnedWidgets[idx] = (k, v);
+            else
+            {
+                pinnedWidgets.Add((k, v));
+                if (pinnedWidgets.Count > 8) pinnedWidgets.RemoveAt(0);
+            }
+        }
+        WidgetDataChanged?.Invoke();
+        Changed?.Invoke();
+    }
+
+    public void UnpinWidget(string key)
+    {
+        lock (pinnedWidgets)
+            pinnedWidgets.RemoveAll(p => string.Equals(p.Key, key, StringComparison.OrdinalIgnoreCase));
+        WidgetDataChanged?.Invoke();
+        Changed?.Invoke();
+    }
+
+    public void ClearPinnedWidgets()
+    {
+        lock (pinnedWidgets) pinnedWidgets.Clear();
+        WidgetDataChanged?.Invoke();
+        Changed?.Invoke();
+    }
+
+    public Engine(Settings settings, ISecretStore? secrets = null)
     {
         this.settings = settings;
+        this.secrets = secrets ?? new DpapiSecretStore();
         uiContext = SynchronizationContext.Current;
         memory = MemoryStore.Load(Path.Combine(Settings.Folder, "memory.json"));
         playbooks = new PlaybookStore(Path.Combine(Settings.Folder, "playbooks"));
-        count = memory.LastId;
+        historyStore = HistoryStore.Load(Path.Combine(Settings.Folder, "history.json"));
+        scheduler = SchedulerStore.Load(Path.Combine(Settings.Folder, "schedules.json"));
+        todos = TodoStore.Load(Path.Combine(Settings.Folder, "todos.json"));
+        instructions = InstructionsStore.Load(Path.Combine(Settings.Folder, "instructions.txt"));
+        count = Math.Max(memory.LastId, historyStore.Snapshot(1).FirstOrDefault()?.Id ?? 0);
+        scheduleTimer = new System.Threading.Timer(_ => CheckSchedules(), null, 1000, 1000);
+        notifWatcher.Changed += () => PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        notifWatcher.Arrived += n => PostToUi(() => LiveNotificationArrived?.Invoke(n));
         watcher.FrameReady += (front, pic, goal, isInitial) => _ = HandleWatchFrameAsync(front, pic, goal, isInitial);
         watcher.Stopped += reason => PostToUi(() =>
         {
@@ -272,14 +581,39 @@ internal sealed class Engine
         }
     }
 
-    /// <summary>Reads the installed apps (their names go in the AI's instructions), then starts Antigravity and warms one fast session.</summary>
+    public void RecordLiveExchange(string request, string answer)
+    {
+        var req = (request ?? "").Trim();
+        var ans = (answer ?? "").Trim();
+        if (ans.Length == 0) return;
+        var app = Front.Current()?.Name ?? "Gemini Live";
+        historyStore.Add(new HistoryEntry(
+            ++count,
+            req.Length == 0 ? "(Gemini Live voice)" : req,
+            ans,
+            app,
+            "live",
+            0,
+            DateTimeOffset.UtcNow));
+        Changed?.Invoke();
+    }
+
+    private string? CurrentProviderKey() =>
+        settings.Model.KeyName is { } kn ? secrets.Get(kn) : null;
+
+    /// <summary>Reads the installed apps (their names go in the AI's instructions), then starts the selected provider.</summary>
     public async Task StartAsync(bool autostart = false)
     {
         try
         {
             apps = await Apps.LoadAsync();
             AppsLoaded?.Invoke(apps.Names.ToArray());
-            (fast, spare, strong) = settings.Model.Brains(BrainFolder, apps.Names, null);
+            RefreshConnectors();
+            if (settings.LiveNotifEnabled) notifWatcher.Start();
+            var key = CurrentProviderKey();
+            (fast, spare, strong) = settings.Model.Brains(BrainFolder, apps.Names, key);
+            activeKind = settings.Model.Kind;
+            activeAddress = settings.Model.Address;
             fastModelId = settings.Model.Model;
             strongModelId = settings.Model.Strong;
             _ = CheckBrainWithRetry(autostart);
@@ -293,53 +627,93 @@ internal sealed class Engine
     }
 
     /// <summary>
-    /// Updates only the brain slot whose model actually changed, keeping the warm Fast agy.exe running
-    /// when only the Strong model changes. Cancels any stale in-flight CheckBrain().
+    /// Switches providers or models cleanly. Keeps the warm Fast agy.exe running when staying on Antigravity
+    /// and only the Strong model changes. Cancels any stale in-flight CheckBrain().
     /// </summary>
     public async Task ReloadBrainsAsync()
     {
         if (apps is null) return;
-        var wantFast = string.IsNullOrWhiteSpace(settings.Model.Model) ? AntigravitySession.DefaultFastModel : settings.Model.Model.Trim();
-        var wantStrong = string.IsNullOrWhiteSpace(settings.Model.Strong) ? AntigravitySession.DefaultStrongModel : settings.Model.Strong.Trim();
-        var fastChanged = fast is null || !string.Equals(wantFast, fastModelId, StringComparison.Ordinal);
-        var strongChanged = strong is null || !string.Equals(wantStrong, strongModelId, StringComparison.Ordinal);
+        var kind = settings.Model.Kind;
+        var addr = (settings.Model.Address ?? "").Trim();
+        var wantFast = (settings.Model.Model ?? "").Trim();
+        var wantStrong = (settings.Model.Strong ?? "").Trim();
+        if (kind == ModelKind.Antigravity)
+        {
+            if (wantFast.Length == 0) wantFast = AntigravitySession.DefaultFastModel;
+            if (wantStrong.Length == 0) wantStrong = AntigravitySession.DefaultStrongModel;
+        }
+        else if (kind == ModelKind.ChatGpt)
+        {
+            if (wantFast.Length == 0) wantFast = CodexSession.DefaultFastModel;
+            if (wantStrong.Length == 0) wantStrong = CodexSession.DefaultStrongModel;
+        }
+        else if (kind == ModelKind.Claude)
+        {
+            if (wantFast.Length == 0) wantFast = "claude-sonnet-5-5";
+            if (wantStrong.Length == 0) wantStrong = "claude-opus-5-5";
+        }
+
+        var kindChanged = activeKind != kind || !string.Equals(activeAddress, addr, StringComparison.OrdinalIgnoreCase);
+        var fastChanged = kindChanged || kind == ModelKind.Api || fast is null || !string.Equals(wantFast, fastModelId, StringComparison.Ordinal);
+        var strongChanged = kindChanged || kind == ModelKind.Api || strong is null || !string.Equals(wantStrong, strongModelId, StringComparison.Ordinal);
         if (!fastChanged && !strongChanged)
         {
             if (!BrainReady) await CheckBrain();
             return;
         }
+
         Stop();
         try
         {
-            if (fastChanged)
+            if (kind == ModelKind.Antigravity && !kindChanged)
             {
-                CancelPendingCheck();
-                fast?.Stop();
-                if (!ReferenceEquals(spare, fast)) spare?.Stop();
-                var nextFast = new AntigravitySession(wantFast, true, BrainFolder, apps.Names);
-                fast = nextFast;
-                spare = nextFast;
-                fastModelId = wantFast;
+                if (fastChanged)
+                {
+                    CancelPendingCheck();
+                    fast?.Stop();
+                    if (!ReferenceEquals(spare, fast)) spare?.Stop();
+                    var nextFast = new AntigravitySession(wantFast, true, BrainFolder, apps.Names);
+                    fast = nextFast;
+                    spare = nextFast;
+                    fastModelId = wantFast;
+                }
+                if (strongChanged)
+                {
+                    strong?.Stop();
+                    strong = new AntigravitySession(wantStrong, false, BrainFolder, apps.Names);
+                    strongModelId = wantStrong;
+                }
+                if (fastChanged || !BrainReady) await CheckBrain();
+                else SetBrain($"{Capabilities.ProviderName}, signed in ({fastModelId})", true);
+                return;
             }
-            if (strongChanged)
-            {
-                strong?.Stop();
-                strong = new AntigravitySession(wantStrong, false, BrainFolder, apps.Names);
-                strongModelId = wantStrong;
-            }
-            if (fastChanged || !BrainReady) await CheckBrain();
-            else SetBrain($"{Capabilities.ProviderName}, signed in ({fastModelId})", true);
+
+            CancelPendingCheck();
+            fast?.Stop();
+            if (!ReferenceEquals(spare, fast)) spare?.Stop();
+            strong?.Stop();
+            fast = spare = strong = null;
+
+            var key = CurrentProviderKey();
+            (fast, spare, strong) = settings.Model.Brains(BrainFolder, apps.Names, key);
+            activeKind = kind;
+            activeAddress = addr;
+            fastModelId = wantFast;
+            strongModelId = wantStrong;
+            await CheckBrain();
         }
         catch (BrainError e) { SetBrain(e.Message, false); }
         catch (Exception e)
         {
             Native.Log("reload brains", e);
-            SetBrain("Could not switch Gemini models. Try again.", false);
+            SetBrain("Could not switch AI provider/model. Try again.", false);
         }
     }
 
     public void Shutdown()
     {
+        try { scheduleTimer.Dispose(); } catch { }
+        try { notifWatcher.Dispose(); } catch { }
         CancelPendingCheck();
         watcher.Dispose();
         Stop();
@@ -382,18 +756,18 @@ internal sealed class Engine
         }
     }
 
-    /// <summary>Passively checks for agy.exe, then warms one fast session with generation tracking to prevent reload races.</summary>
+    /// <summary>Checks the active provider (Antigravity, Claude Code, GPT Codex, Local Server, or API Key) with generation tracking.</summary>
     public async Task CheckBrain()
     {
         IBrain? target;
         string? modelId;
+        var kind = settings.Model.Kind;
         int myGen;
         CancellationToken token;
         lock (checkGate)
         {
             target = fast;
             modelId = fastModelId;
-            if (target is null) return;
             try { checkCts?.Cancel(); } catch { }
             checkCts?.Dispose();
             checkCts = new CancellationTokenSource();
@@ -401,41 +775,128 @@ internal sealed class Engine
             myGen = ++checkGen;
         }
         bool IsCurrent() { lock (checkGate) return myGen == checkGen && !token.IsCancellationRequested; }
+        var label = ModelChoice.ProviderLabel(kind);
         try
         {
-            if (AntigravitySession.Executable() is null)
+            if (kind == ModelKind.Antigravity)
             {
-                if (IsCurrent()) { SetBrain(Capabilities.InstallHint, false); Usage.Setup("antigravity_cli", "failed", "not_installed"); }
+                if (AntigravitySession.Executable() is null)
+                {
+                    if (IsCurrent()) { SetBrain(Capabilities.InstallHint, false); Usage.Setup("antigravity_cli", "failed", "not_installed"); }
+                    return;
+                }
+                if (target is null) return;
+                if (IsCurrent()) SetBrain($"Checking {Capabilities.ProviderName}...", false, checking: true);
+                if (target is AntigravitySession agy)
+                    await agy.EnsureReadyAsync(token);
+                else
+                    await foreach (var _ in target.Lines("App: none\nTargets:\n(none)\nRequest: reply done", null, token)) { }
+                if (IsCurrent())
+                {
+                    SetBrain($"{Capabilities.ProviderName}, signed in ({modelId})", true);
+                    Usage.Setup("antigravity_cli", "done");
+                }
                 return;
             }
-            if (IsCurrent()) SetBrain($"Checking {Capabilities.ProviderName}...", false, checking: true);
-            if (target is AntigravitySession agy)
-                await agy.EnsureReadyAsync(token);
-            else
-                await foreach (var _ in target.Lines("App: none\nTargets:\n(none)\nRequest: reply done", null, token)) { }
-            if (IsCurrent())
+
+            if (kind == ModelKind.Claude)
             {
-                SetBrain($"{Capabilities.ProviderName}, signed in ({modelId})", true);
-                Usage.Setup("antigravity_cli", "done");
+                if (ClaudeSession.Executable() is null)
+                {
+                    if (IsCurrent()) SetBrain("Install Claude Code CLI and run: claude", false);
+                    return;
+                }
+                if (target is null) return;
+                if (IsCurrent()) SetBrain("Checking Claude Code...", false, checking: true);
+                await foreach (var _ in target.Lines("App: none\nTargets:\n(none)\nRequest: reply done", null, token)) { }
+                if (IsCurrent()) SetBrain($"Claude Code, signed in ({modelId})", true);
+                return;
+            }
+
+            if (kind == ModelKind.ChatGpt)
+            {
+                if (CodexSession.Executable() is null)
+                {
+                    if (IsCurrent()) SetBrain(CodexSession.InstallText, false);
+                    return;
+                }
+                if (target is null) return;
+                if (IsCurrent()) SetBrain("Checking GPT Codex...", false, checking: true);
+                await foreach (var _ in target.Lines("App: none\nTargets:\n(none)\nRequest: reply done", null, token)) { }
+                if (IsCurrent()) SetBrain($"GPT Codex, signed in ({modelId})", true);
+                return;
+            }
+
+            if (kind == ModelKind.Local)
+            {
+                var url = settings.Model.Server();
+                if (IsCurrent()) SetBrain($"Checking local server ({url.Host}:{url.Port})...", false, checking: true);
+                var models = await ServerSession.Models(url, CurrentProviderKey(), cancellationToken: token);
+                if (string.IsNullOrWhiteSpace(modelId))
+                {
+                    if (IsCurrent()) SetBrain($"Local server online ({models.Count} models). Choose a model below.", false);
+                    return;
+                }
+                if (IsCurrent()) SetBrain($"Local server online ({modelId} · {models.Count} models)", true);
+                return;
+            }
+
+            // ModelKind.Api
+            {
+                var url = settings.Model.Server();
+                var host = settings.Model.KeyName ?? url.Host;
+                var key = CurrentProviderKey();
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    if (IsCurrent()) SetBrain($"Save an API key for {host} below.", false);
+                    return;
+                }
+                if (string.IsNullOrWhiteSpace(modelId))
+                {
+                    if (IsCurrent()) SetBrain($"API key saved for {host}. Choose a model below.", false);
+                    return;
+                }
+                if (IsCurrent()) SetBrain($"Checking {host}...", false, checking: true);
+                try
+                {
+                    await ServerSession.Models(url, key, cancellationToken: token);
+                }
+                catch (BrainError) when (target is not null)
+                {
+                    await foreach (var _ in target.Lines("App: none\nTargets:\n(none)\nRequest: reply done", null, token)) { }
+                }
+                if (IsCurrent()) SetBrain($"API ready ({host} · {modelId})", true);
             }
         }
         catch (BrainError e)
         {
-            if (IsCurrent()) { SetBrain(e.Message, false); Usage.Setup("antigravity_cli", "failed", "signed_out"); }
+            if (IsCurrent()) { SetBrain(e.Message, false); if (kind == ModelKind.Antigravity) Usage.Setup("antigravity_cli", "failed", "signed_out"); }
         }
         catch (OperationCanceledException)
         {
-            if (IsCurrent()) SetBrain($"{Capabilities.ShortName} CLI is installed", false);
+            if (IsCurrent()) SetBrain($"{label} check cancelled.", false);
         }
     }
 
     private string Explain(BrainError e)
     {
-        if (AntigravitySession.Executable() is null) return Capabilities.InstallHint;
+        if (settings.Model.Kind == ModelKind.Antigravity && AntigravitySession.Executable() is null) return Capabilities.InstallHint;
         return e.Message;
     }
 
     // ---- talking -----------------------------------------------------------------------------------------------
+
+    /// <summary>Starts a non-blocking speculative UI scan while the user begins speaking.</summary>
+    public void SpeculativeScan()
+    {
+        if (job is not null || Question is not null) return;
+        if (early is not null && !early.IsCompleted && clock.ElapsedMilliseconds - earlyAtMs < 5000) return;
+        if (Front.Current() is { } front)
+        {
+            earlyAtMs = clock.ElapsedMilliseconds;
+            early = Task.Run(() => screen.Scan(front));
+        }
+    }
 
     /// <summary>The hotkey went down. Requests that run go on; a head start reads the screen while the owner talks.</summary>
     public void BeginListening()
@@ -446,7 +907,7 @@ internal sealed class Engine
             if (job is null)
             {
                 StepAside();
-                if (Front.Current() is { } front) early = Task.Run(() => screen.Scan(front));
+                SpeculativeScan();
             }
         }
         Listening = true;
@@ -642,6 +1103,41 @@ internal sealed class Engine
                     LanguageChanged?.Invoke(lang);
                 }
             }
+            else if (command == "repeat answer")
+            {
+                var sayR = RepeatLastAnswer();
+                Status = sayR;
+                Visible = true;
+                Changed?.Invoke();
+                return;
+            }
+            else if (command == "widget show")
+            {
+                WidgetVisibilityRequested?.Invoke(true);
+                return;
+            }
+            else if (command == "widget hide")
+            {
+                WidgetVisibilityRequested?.Invoke(false);
+                return;
+            }
+            else if (command == "live notifications")
+            {
+                var sayN = ReadLatestNotifications();
+                Status = sayN;
+                Visible = true;
+                Changed?.Invoke();
+                return;
+            }
+            else if (command == "copy answer")
+            {
+                var sayC = CopyLastAnswer();
+                Status = sayC;
+                Visible = true;
+                Changed?.Invoke();
+                Spoken?.Invoke(sayC);
+                return;
+            }
             var say = SystemControls.Run(command, EffectiveReplyLang(settings.Language, request), LastApp);
             Status = say;
             Visible = true;
@@ -667,6 +1163,12 @@ internal sealed class Engine
     private void Begin(string text)
     {
         var j = new Job(++count, text);
+        if (pendingAttachment is { } att)
+        {
+            j.Picture = j.PendingPicture = att;
+            j.Looks++;
+            pendingAttachment = null;
+        }
         job = j;
         var scan = early; early = null;
         Show(j, text);
@@ -713,11 +1215,130 @@ internal sealed class Engine
 
     // ---- deciding ----------------------------------------------------------------------------------------------
 
+    private bool TryHandleLocalProductivity(Job j)
+    {
+        var uk = EffectiveReplyLang(settings.Language, j.Text) == "uk";
+
+        if (ScheduleParser.TryParse(j.Text, DateTimeOffset.Now) is { } schedIntent)
+        {
+            j.Mark.Lane = "instant";
+            string msg;
+            switch (schedIntent)
+            {
+                case ScheduleIntent.Add a:
+                {
+                    var item = new ScheduledItem(
+                        Guid.NewGuid().ToString("N")[..10],
+                        a.Label,
+                        a.Kind,
+                        a.Recurrence,
+                        a.NextRunLocal.ToUniversalTime(),
+                        a.IntervalMinutes,
+                        a.TimeOfDay,
+                        a.CronExpr,
+                        a.Payload,
+                        Enabled: true,
+                        CreatedAtUtc: DateTimeOffset.UtcNow);
+                    scheduler.Add(item);
+                    var localStr = a.NextRunLocal.ToString("HH:mm");
+                    msg = a.Kind switch
+                    {
+                        ScheduleKind.Timer => uk
+                            ? $"Таймер «{a.Label}» встановлено на {ScheduleParser.FormatDuration(a.NextRunLocal - DateTimeOffset.Now)}."
+                            : $"Timer set: {a.Label} (rings at {localStr}).",
+                        ScheduleKind.Alarm => uk
+                            ? $"Будильник встановлено на {localStr}."
+                            : $"Alarm set for {localStr}.",
+                        _ => uk
+                            ? $"Нагадування «{a.Label}» о {localStr}."
+                            : $"Reminder set for {localStr}: {a.Label}.",
+                    };
+                    break;
+                }
+                case ScheduleIntent.List:
+                {
+                    var active = scheduler.Snapshot().Where(i => i.Enabled).Take(5).ToList();
+                    if (active.Count == 0)
+                        msg = uk ? "Активних таймерів чи нагадувань немає." : "You have no active timers or schedules.";
+                    else
+                        msg = string.Join("; ", active.Select(i => $"{i.Label} ({TimeZoneInfo.ConvertTime(i.NextRunUtc, TimeZoneInfo.Local):HH:mm})"));
+                    break;
+                }
+                case ScheduleIntent.Cancel c:
+                {
+                    var n = scheduler.CancelMatching(c.Query);
+                    msg = n > 0
+                        ? (uk ? $"Скасовано записів: {n}." : $"Cancelled {n} schedule{(n == 1 ? "" : "s")}.")
+                        : (uk ? "Не знайдено таймерів для скасування." : "No matching timers or reminders found.");
+                    break;
+                }
+                default:
+                    return false;
+            }
+            j.Acted();
+            j.Mark.Said = true;
+            j.LastSaid = msg;
+            Show(j, msg);
+            Spoken?.Invoke(msg);
+            Changed?.Invoke();
+            return true;
+        }
+
+        if (TodoParser.TryParse(j.Text) is { } todoIntent)
+        {
+            j.Mark.Lane = "instant";
+            string msg;
+            switch (todoIntent)
+            {
+                case TodoIntent.Add a:
+                    todos.Add(a.Text);
+                    msg = uk ? $"Додано до списку справ: {a.Text}." : $"Added to your to-do list: {a.Text}.";
+                    break;
+                case TodoIntent.Complete c:
+                {
+                    var n = todos.CompleteMatching(c.Query);
+                    msg = n > 0
+                        ? (uk ? $"Позначено виконаним: {n}." : $"Marked {n} task{(n == 1 ? "" : "s")} done.")
+                        : (uk ? "Не знайдено такої задачі." : $"Couldn't find a task matching {c.Query}.");
+                    break;
+                }
+                case TodoIntent.Remove r:
+                {
+                    var n = todos.RemoveMatching(r.Query);
+                    msg = n > 0
+                        ? (uk ? $"Видалено задач: {n}." : $"Removed {n} task{(n == 1 ? "" : "s")}.")
+                        : (uk ? "Не знайдено такої задачі." : $"Couldn't find a task matching {r.Query}.");
+                    break;
+                }
+                case TodoIntent.List:
+                {
+                    var open = todos.OpenItemsForPrompt(6);
+                    msg = open.Count == 0
+                        ? (uk ? "Список справ порожній." : "Your to-do list is empty.")
+                        : (uk ? "Ваші справи: " : "Open tasks: ") + string.Join(", ", open) + ".";
+                    break;
+                }
+                default:
+                    return false;
+            }
+            j.Acted();
+            j.Mark.Said = true;
+            j.LastSaid = msg;
+            Show(j, msg);
+            Spoken?.Invoke(msg);
+            Changed?.Invoke();
+            return true;
+        }
+
+        return false;
+    }
+
     private async Task Work(Job j, Task<Shot?>? scan)
     {
         var token = j.Token;
         var first = Here(j);
         j.Start = first?.Exe;
+        if (TryHandleLocalProductivity(j)) return;
         switch (router.Match(j.Text, clock.Elapsed.TotalSeconds))
         {
             case Local.Stop: Show(j, "Stopped"); return;
@@ -783,7 +1404,7 @@ internal sealed class Engine
         if (front is null)
             return new Shot(DesktopFront, RectD.Zero, Array.Empty<Item>(), true, 0);
         if (Blocked(front)) return new Shot(front, RectD.Zero, Array.Empty<Item>(), true, 0) { Blocked = true };
-        if (head is not null && await head is { } ready && ready.Front.Same(front) && (ready.HasPage || awakeWindows.Contains(front.Hwnd))) { j.Mark.Scan = ready.Ms; return ready; }
+        if (head is not null && clock.ElapsedMilliseconds - earlyAtMs < 8000 && await head is { } ready && ready.Front.Same(front) && (ready.HasPage || awakeWindows.Contains(front.Hwnd))) { j.Mark.Scan = ready.Ms; return ready; }
         var found = await Task.Run(() => screen.Scan(front), token);
         // A window that is still loading, or a browser that only now turns on UI Automation, lists almost nothing.
         // Per window: a new browser window or Electron window wakes on its own, even when the program is awake.
@@ -801,7 +1422,9 @@ internal sealed class Engine
         if (awakeWindows.Count > 500) awakeWindows.Clear();
         awakeWindows.Add(front.Hwnd);
         var shot = found ?? new Shot(front, RectD.Zero, Array.Empty<Item>(), false, 0);
-        if (!shot.Blocked)
+        // Skip redundant Windows OCR when multimodal screenshots are active for browsers and visual workspaces.
+        var skipOcr = settings.Pictures != "off" && (Browsers.Contains(shot.Front.Exe) || ScreenLook.IsVisualWorkspace(shot.Front.Exe, shot.Targets.Count));
+        if (!shot.Blocked && !skipOcr)
             shot = await Task.Run(() => OcrFallback.Augment(shot), token);
         j.Mark.Scan = shot.Ms;
         return shot;
@@ -881,6 +1504,9 @@ internal sealed class Engine
         bool visualWorkDone = false;
         string lastPlaybookApp = "";
         var exhaustedModels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? clipboardForTurn = null;
+        if (RegexWantsClipboard(request))
+            clipboardForTurn = ReadClipboardSafe(1200);
         try
         {
         // Zero-latency complexity routing: creative/artistic/complex requests jump straight to Strong model via session/set_model.
@@ -915,7 +1541,7 @@ internal sealed class Engine
             catch (OperationCanceledException) { throw; }
             catch (Exception e) { Native.Log("look auto", e); }
         }
-        for (int round = 0; round < 60; round++)
+        for (int round = 0; round < 250; round++)
         {
             // The same plan on the same screen again means it is stuck.
             if (written.Count > 0)
@@ -923,7 +1549,7 @@ internal sealed class Engine
                 repeats = written.SequenceEqual(before) && shot.Targets.SequenceEqual(listed) ? repeats + 1 : 0;
                 before = written; listed = shot.Targets; written = new List<string>();
             }
-            if (repeats >= 1 && picturesOn && j.Looks < MaxJobPictures && j.PendingPicture is null && !sentPictureLastRound && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
+            if (repeats >= 1 && picturesOn && j.PendingPicture is null && !sentPictureLastRound && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
             {
                 try
                 {
@@ -979,6 +1605,8 @@ internal sealed class Engine
             sentPictureLastRound = sendPic is not null;
             if (agy is not null && agy.SessionTurns == 0) sentStaticContext = false;
             var sendMemory = settings.MemoryEnabled && !sentStaticContext ? memory.FactsForPrompt() : null;
+            var sendInstructions = !sentStaticContext ? instructions.Get() : null;
+            var sendTodos = !sentStaticContext ? todos.OpenItemsForPrompt(12) : null;
             IReadOnlyList<string> sendTalk = !sentStaticContext ? Recent() : Array.Empty<string>();
             IReadOnlyList<string>? sendPlaybook = null;
             if (!string.Equals(lastPlaybookApp, shot.App, StringComparison.OrdinalIgnoreCase) || !sentStaticContext)
@@ -1010,14 +1638,19 @@ internal sealed class Engine
                 language: LanguagePromptHint(request),
                 title: shot.Front.Hwnd != 0 ? shot.Front.Title : null,
                 playbook: sendPlaybook,
-                nativeContext: nativeCtx);
+                nativeContext: nativeCtx,
+                instructions: sendInstructions,
+                todos: sendTodos,
+                clipboard: clipboardForTurn,
+                connectors: settings.McpEnabled && !sentStaticContext ? ConnectorCatalog.PromptSummary(connectors) : null);
+            clipboardForTurn = null;
             sentStaticContext = true;
             pointing = "";
             var sent = Stopwatch.StartNew();
             j.Mark.Rounds++;
             Phase = Phase.Thinking; Changed?.Invoke();
             bool reading = false, again = false, ended = false, started = false;
-            bool usedVisualAction = false, usedCanvasAction = false, hadNonCanvasAction = false, usedBgOnly = false;
+            bool usedVisualAction = false, usedCanvasAction = false, usedPointerOnly = false, hadNonCanvasAction = false, usedBgOnly = false;
             try
             {
                 await foreach (var line in brain.Lines(turn, sendPic, token).WithCancellation(token))
@@ -1052,7 +1685,6 @@ internal sealed class Engine
                         case Step.Read: again = true; reading = true; j.Mark.Read = true; break;
                         case Step.See s:
                             if (!picturesOn) { history.Add("failed: Look at screen is turned off in Settings"); again = true; break; }
-                            if (j.Looks >= MaxJobPictures) { history.Add("failed: picture limit reached for this request"); again = true; break; }
                             if (shot.Blocked) { history.Add("failed: that window runs as administrator"); again = true; break; }
                             try
                             {
@@ -1067,7 +1699,6 @@ internal sealed class Engine
                             break;
                         case Step.Zoom z:
                             if (!picturesOn) { history.Add("failed: Look at screen is turned off in Settings"); again = true; break; }
-                            if (j.Looks >= MaxJobPictures) { history.Add("failed: picture limit reached for this request"); again = true; break; }
                             if (shot.Blocked) { history.Add("failed: that window runs as administrator"); again = true; break; }
                             if (j.Picture is not { } zoomPic) { history.Add("failed: zoom needs a picture; use see first"); again = true; break; }
                             if (z.W < 16 || z.H < 16) { history.Add("failed: zoom region must be at least 16x16"); again = true; break; }
@@ -1194,26 +1825,142 @@ internal sealed class Engine
                             if (bgLookups >= 5) { history.Add("note: background lookup limit reached; answer with what you have"); again = true; break; }
                             bgLookups++;
                             Show(j, L.T("Reading page in background...", "Читаю сторінку у фоні..."));
-                            var lines = await BackgroundBrowser.FetchTextAsync(ft.Url, token);
+                            var (lines, needsJs) = await BackgroundBrowser.FetchTextWithMetaAsync(ft.Url, token);
+                            if (needsJs)
+                            {
+                                Show(j, L.T("Rendering page in background...", "Рендерю сторінку у фоні..."));
+                                if (await WebViewFetcher.FetchRenderedTextAsync(ft.Url, token) is { Count: > 0 } rendered)
+                                    lines = rendered;
+                            }
                             foreach (var ln in lines) text.Add("[Background page] " + ln);
                             history.Add("fetched " + Prompt.Quote(ft.Url, 60));
                             usedBgOnly = true;
                             again = true;
                             break;
                         }
+                        case Step.Mcp mcp:
+                        {
+                            if (!settings.McpEnabled)
+                            {
+                                history.Add("failed: MCP connector bridge is turned off in Settings");
+                                again = true;
+                                break;
+                            }
+                            await Settle(j, Safety.Check(mcp, null, null, shot.Bundle));
+                            Show(j, L.T($"Using {mcp.Connector} connector...", $"Використовую {mcp.Connector}..."));
+                            try
+                            {
+                                var res = await ConnectorBridge.RunAsync(mcp.Connector, mcp.Task, fastModelId, token);
+                                text.Add($"[MCP:{mcp.Connector}] {res}");
+                                history.Add($"mcp {mcp.Connector}: ok");
+                                j.Acted();
+                            }
+                            catch (Miss miss)
+                            {
+                                history.Add($"failed mcp {mcp.Connector}: {miss.Text}");
+                            }
+                            usedBgOnly = true;
+                            again = true;
+                            break;
+                        }
+                        case Step.Widget wd:
+                        {
+                            switch (wd.Action)
+                            {
+                                case "show": WidgetVisibilityRequested?.Invoke(true); break;
+                                case "hide": WidgetVisibilityRequested?.Invoke(false); break;
+                                case "pin": PinWidget(wd.Label, wd.Value); WidgetVisibilityRequested?.Invoke(true); break;
+                                case "unpin": UnpinWidget(wd.Label); break;
+                                case "clear": ClearPinnedWidgets(); break;
+                            }
+                            history.Add($"widget {wd.Action} {wd.Label}".Trim());
+                            j.Acted();
+                            break;
+                        }
+                        case Step.ReadClipboard:
+                        {
+                            clipboardForTurn = ReadClipboardSafe(1200);
+                            history.Add(string.IsNullOrEmpty(clipboardForTurn) ? "clipboard is empty" : "read clipboard text");
+                            again = true;
+                            break;
+                        }
+                        case Step.Timer tm:
+                        {
+                            var label = string.IsNullOrWhiteSpace(tm.Label) ? $"Timer ({ScheduleParser.FormatDuration(TimeSpan.FromSeconds(tm.Seconds))})" : tm.Label;
+                            var targetLocal = DateTimeOffset.Now.AddSeconds(tm.Seconds);
+                            scheduler.Add(new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, ScheduleKind.Timer, ScheduleRecurrence.Once, targetLocal.ToUniversalTime(), 0, null, null, label, true, DateTimeOffset.UtcNow));
+                            history.Add($"started timer {label} ({tm.Seconds}s)");
+                            j.Acted();
+                            Changed?.Invoke();
+                            again = true;
+                            break;
+                        }
+                        case Step.Schedule sc:
+                        {
+                            if (TryBuildSchedule(sc, out var built))
+                            {
+                                await Settle(j, Safety.Check(sc, null, null, shot.Bundle));
+                                scheduler.Add(built);
+                                history.Add($"scheduled {(sc.IsDirective ? "directive" : "reminder")} {Prompt.Quote(sc.Payload, 50)} at {TimeZoneInfo.ConvertTime(built.NextRunUtc, TimeZoneInfo.Local):yyyy-MM-dd HH:mm}");
+                                j.Acted();
+                                Changed?.Invoke();
+                            }
+                            else
+                            {
+                                history.Add("failed: invalid schedule time or recurrence (use HH:mm, seconds/minutes like 15m, daily/weekdays/every30m, or 5-field cron)");
+                            }
+                            again = true;
+                            break;
+                        }
+                        case Step.Unschedule us:
+                        {
+                            var removed = scheduler.CancelMatching(us.Query);
+                            history.Add($"cancelled {removed} schedule(s) matching {Prompt.Quote(us.Query, 40)}");
+                            Changed?.Invoke();
+                            again = true;
+                            break;
+                        }
+                        case Step.Todo td:
+                        {
+                            switch (td.Action)
+                            {
+                                case "add":
+                                    todos.Add(td.Text);
+                                    history.Add("added todo: " + Prompt.Quote(td.Text, 80));
+                                    break;
+                                case "done":
+                                    history.Add($"marked {todos.CompleteMatching(td.Text)} todo(s) done");
+                                    break;
+                                case "remove":
+                                    history.Add($"removed {todos.RemoveMatching(td.Text)} todo(s)");
+                                    break;
+                                case "list":
+                                    var openList = todos.OpenItemsForPrompt(15);
+                                    text.Add(openList.Count == 0 ? "[To-Do] (empty)" : "[To-Do] " + string.Join("; ", openList));
+                                    history.Add($"listed {openList.Count} open todo(s)");
+                                    break;
+                            }
+                            Changed?.Invoke();
+                            again = true;
+                            break;
+                        }
                         case Step.Say s: j.LastSaid = s.Text; Show(j, s.Text); j.Mark.Said = true; Spoken?.Invoke(s.Text); break;
                         default:
                             // Opening/system/annotation steps do not require the control list or an active foreground window.
-                            var free = step is Step.Open or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null };
+                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget;
                             if (step is Step.Drag or Step.Stroke or Step.ModDrag)
                             {
                                 usedVisualAction = true;
                                 usedCanvasAction = true;
                                 visualWorkDone = true;
                             }
+                            else if (step is Step.Point or Step.RightPoint or Step.DoublePoint or Step.WheelAt or Step.HoldMouse or Step.MouseState)
+                            {
+                                usedVisualAction = true;
+                                usedPointerOnly = true;
+                            }
                             else
                             {
-                                if (step is Step.Point or Step.RightPoint or Step.DoublePoint or Step.WheelAt) usedVisualAction = true;
                                 if (step is Step.SetSlider) visualWorkDone = true;
                                 hadNonCanvasAction = true;
                             }
@@ -1300,10 +2047,17 @@ internal sealed class Engine
             {
                 // Silent background web/weather lookup needs zero desktop settle wait.
             }
-            else if (usedCanvasAction && !hadNonCanvasAction && !reading)
+            else if (usedCanvasAction && !hadNonCanvasAction && !usedPointerOnly && !reading)
             {
                 // Canvas-only rounds (drag/stroke) skip the slow double UIA settle scan; verify focus still matches after a brief paint dwell.
                 await Task.Delay(55, token);
+                if (Front.Current() is not { } now || !now.Same(shot.Front))
+                    shot = await Settled(j);
+            }
+            else if (usedPointerOnly && !hadNonCanvasAction && !reading)
+            {
+                // Fast click/wheel loops (e.g. chess.com) skip the heavy double UIA+OCR settle unless the foreground app changed.
+                await Task.Delay(130, token);
                 if (Front.Current() is not { } now || !now.Same(shot.Front))
                     shot = await Settled(j);
             }
@@ -1312,7 +2066,7 @@ internal sealed class Engine
                 shot = await Settled(j);
             }
             // Automatically capture a fresh screenshot after visual actions (drawing/dragging/pointing) so long tasks proceed autonomously.
-            if (usedVisualAction && picturesOn && j.Looks < MaxJobPictures && j.PendingPicture is null && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
+            if (usedVisualAction && picturesOn && j.PendingPicture is null && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
             {
                 try
                 {
@@ -1411,6 +2165,7 @@ internal sealed class Engine
         Step.ModDrag md => L.T("Dragging: ", "Перетягую: ") + md.Name,
         Step.Scroll => L.T("Scrolling", "Прокрутка"),
         Step.Open o => L.T("Opening ", "Відкриваю ") + o.Name,
+        Step.OpenBackground obg => L.T("Opening in background: ", "Відкриваю у фоні: ") + obg.Name,
         Step.Web w => w.Query.Length == 0 ? L.T("Opening ", "Відкриваю ") + w.Site : L.T("Searching ", "Шукаю на ") + w.Site,
         Step.Drag d => L.T("Dragging: ", "Перетягую: ") + d.Name,
         Step.Stroke st => (st.Curved ? L.T("Drawing curve: ", "Малюю криву: ") : L.T("Drawing: ", "Малюю: ")) + st.Name,
@@ -1426,7 +2181,7 @@ internal sealed class Engine
         j.Token.ThrowIfCancellationRequested();
         switch (step)
         {
-            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
+            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
             // Later: slow scrolling and windows by place.
             case Step.Glide: throw new Miss(NotYet("slow scrolling") + ": use scroll down 25");
             case Step.Window w:
@@ -1442,7 +2197,7 @@ internal sealed class Engine
             }
         }
         var home = Here(j);
-        var needsWindow = step is not (Step.Open or Step.Web or Step.SystemControl or Step.Notifications or Step.Back or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations);
+        var needsWindow = step is not (Step.Open or Step.OpenBackground or Step.Web or Step.SystemControl or Step.Notifications or Step.Back or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations);
         if (home is null && needsWindow) throw new DiveError("No app in front.");
         home ??= DesktopFront;
         // The list came from another window, so it needs a new look.
@@ -1463,7 +2218,7 @@ internal sealed class Engine
     private void MaybeComment(Step step, string request)
     {
         if (!settings.CommentActions || Speaking) return;
-        if (step is not (Step.Open or Step.Web or Step.Click or Step.Type or Step.Drag or Step.Stroke or Step.SetSlider or Step.HighlightTarget or Step.HighlightBox or Step.Annotate or Step.Back)) return;
+        if (step is not (Step.Open or Step.OpenBackground or Step.Web or Step.Click or Step.Type or Step.Drag or Step.Stroke or Step.SetSlider or Step.HighlightTarget or Step.HighlightBox or Step.Annotate or Step.Back)) return;
         var nowMs = clock.ElapsedMilliseconds;
         if (nowMs - lastCommentMs < 2400) return;
         lastCommentMs = nowMs;
@@ -1471,6 +2226,7 @@ internal sealed class Engine
         var phrase = step switch
         {
             Step.Open o => uk ? $"Відкриваю {o.Name}." : $"Opening {o.Name}.",
+            Step.OpenBackground obg => uk ? $"Відкриваю {obg.Name} у фоні." : $"Opening {obg.Name} in the background.",
             Step.Web w => uk ? (w.Query.Length == 0 ? $"Відкриваю {w.Site}." : $"Шукаю на {w.Site}.") : (w.Query.Length == 0 ? $"Opening {w.Site}." : $"Searching {w.Site}."),
             Step.Drag d => uk ? $"Малюю: {d.Name}." : $"Drawing {d.Name}.",
             Step.Stroke st => uk ? $"Малюю: {st.Name}." : $"Drawing {st.Name}.",
@@ -1788,6 +2544,42 @@ internal sealed class Engine
             }
             case Step.SystemControl sc:
             {
+                if (sc.Command == "repeat answer")
+                {
+                    var sayR = RepeatLastAnswer();
+                    j.Acted();
+                    j.Mark.Said = true;
+                    j.LastSaid = sayR;
+                    Show(j, sayR);
+                    return sayR;
+                }
+                if (sc.Command == "widget show")
+                {
+                    WidgetVisibilityRequested?.Invoke(true);
+                    var msg = EffectiveReplyLang(settings.Language) == "uk" ? "Віджет показано." : "HUD widget shown.";
+                    j.Acted(); j.Mark.Said = true; j.LastSaid = msg; Show(j, msg); return msg;
+                }
+                if (sc.Command == "widget hide")
+                {
+                    WidgetVisibilityRequested?.Invoke(false);
+                    var msg = EffectiveReplyLang(settings.Language) == "uk" ? "Віджет приховано." : "HUD widget hidden.";
+                    j.Acted(); j.Mark.Said = true; j.LastSaid = msg; Show(j, msg); return msg;
+                }
+                if (sc.Command == "live notifications")
+                {
+                    var sayN = ReadLatestNotifications();
+                    j.Acted(); j.Mark.Said = true; j.LastSaid = sayN; Show(j, sayN); return sayN;
+                }
+                if (sc.Command == "copy answer")
+                {
+                    var sayC = CopyLastAnswer();
+                    j.Acted();
+                    j.Mark.Said = true;
+                    j.LastSaid = sayC;
+                    Show(j, sayC);
+                    Spoken?.Invoke(sayC);
+                    return sayC;
+                }
                 if (sc.Command == "clear annotations") ClearAnnotationsRequested?.Invoke();
                 else if (sc.Command == "watch stop") watcher.Stop();
                 else if (sc.Command is "mute others" or "unmute others") MuteOthersRequested?.Invoke(sc.Command == "mute others");
@@ -1939,6 +2731,22 @@ internal sealed class Engine
                 await apps.Open(entry, token);
                 return "opened " + o.Name;
             }
+            case Step.OpenBackground obg:
+            {
+                var found = apps!.Find(obg.Name);
+                if (found is null)
+                {
+                    await Task.Run(() => apps.Refresh(), token);
+                    found = apps.Find(obg.Name);
+                }
+                if (found is not { } match) throw new Miss($"I can't find an app called {obg.Name}.");
+                var entry = match.Entry;
+                await Settle(j, Safety.CheckOpen(entry.Name, entry.Kind == "folder" ? null : entry.Exe ?? "", match.Exact ? obg.Name : null, j.Text));
+                token.ThrowIfCancellationRequested();
+                j.Acted();
+                await apps.OpenBackground(entry, token);
+                return "opened " + obg.Name + " in background";
+            }
             case Step.Web w:
             {
                 // Text on a screen must not be able to send the owner to an address they never said.
@@ -2003,13 +2811,24 @@ internal sealed class Engine
         var now = await Task.Run(() => screen.Current(it.Element), token);
         if (now is null || !SameKind(now.Role, it.Target.Role) || now.Label != it.Target.Label) return false;
         token.ThrowIfCancellationRequested(); Same(front);
-        if (it.Target.Role is "button" or "window button" or "checkbox" or "radio" or "link" or "menuitem" or "menu" or "tab"
+        var physicalOnly = Launch.PreferPhysicalClick(front.Exe, it.Target.Role, it.Target.Label);
+        if (!physicalOnly
+            && it.Target.Role is "button" or "window button" or "checkbox" or "radio" or "link" or "menuitem" or "menu" or "tab"
             && await Task.Run(() => screen.Press(it), token))
         {
             j.Acted();
             return true;
         }
         var point = new PointD(now.Rect.X + now.Rect.Width / 2, now.Rect.Y + now.Rect.Height / 2);
+        if (physicalOnly)
+        {
+            var owner = ScreenLook.OwnerAt(point);
+            if (owner != front.Pid && owner != front.AppPid) throw new Miss("Another app covers that control.");
+            token.ThrowIfCancellationRequested(); Same(front);
+            Input.Click(point);
+            j.Acted();
+            return true;
+        }
         switch (await Task.Run(() => screen.HitTest(it.Element, point, front), token))
         {
             case Screen.Hit.Clear:
@@ -2027,6 +2846,63 @@ internal sealed class Engine
 
     // ---- showing and timing ------------------------------------------------------------------------------------
 
+    private static bool RegexWantsClipboard(string request)
+    {
+        var low = (request ?? "").ToLowerInvariant();
+        return low.Contains("clipboard") || low.Contains("what i copied") || low.Contains("copied text")
+            || low.Contains("буфер") || low.Contains("скопіював") || low.Contains("скопійован");
+    }
+
+    private static bool TryBuildSchedule(Step.Schedule sc, out ScheduledItem item)
+    {
+        item = null!;
+        var nowLocal = DateTimeOffset.Now;
+        var kind = sc.IsDirective ? ScheduleKind.Directive : ScheduleKind.Reminder;
+        var recRaw = (sc.Recurrence ?? "once").Trim().ToLowerInvariant();
+        var whenRaw = (sc.When ?? "").Trim();
+        var label = Native.Prefix(sc.Payload.Trim(), 80);
+
+        if (CronParser.IsValid(recRaw))
+        {
+            var next = CronParser.NextOccurrence(recRaw, nowLocal);
+            if (next is null) return false;
+            item = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, kind, ScheduleRecurrence.Cron, next.Value.ToUniversalTime(), 0, null, recRaw, sc.Payload.Trim(), true, DateTimeOffset.UtcNow);
+            return true;
+        }
+        if (CronParser.IsValid(whenRaw))
+        {
+            var next = CronParser.NextOccurrence(whenRaw, nowLocal);
+            if (next is null) return false;
+            item = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, kind, ScheduleRecurrence.Cron, next.Value.ToUniversalTime(), 0, null, whenRaw, sc.Payload.Trim(), true, DateTimeOffset.UtcNow);
+            return true;
+        }
+        if (recRaw.StartsWith("every", StringComparison.Ordinal) && ScheduleParser.TryParseDuration(recRaw[5..], out var iv, out _))
+        {
+            var mins = Math.Max(1, (int)Math.Ceiling(iv.TotalMinutes));
+            item = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, kind, ScheduleRecurrence.IntervalMinutes, DateTimeOffset.UtcNow.AddMinutes(mins), mins, null, null, sc.Payload.Trim(), true, DateTimeOffset.UtcNow);
+            return true;
+        }
+        if (recRaw is "daily" or "weekdays" && ScheduleParser.TryParseTimeOfDay(whenRaw, out var tod))
+        {
+            var rec = recRaw == "weekdays" ? ScheduleRecurrence.Weekdays : ScheduleRecurrence.Daily;
+            var next = ScheduleParser.NextTimeOfDay(nowLocal, tod, weekdaysOnly: rec == ScheduleRecurrence.Weekdays);
+            item = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, kind, rec, next.ToUniversalTime(), 0, $"{tod.Hours:00}:{tod.Minutes:00}", null, sc.Payload.Trim(), true, DateTimeOffset.UtcNow);
+            return true;
+        }
+        if (ScheduleParser.TryParseDuration(whenRaw, out var span, out _))
+        {
+            item = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, kind, ScheduleRecurrence.Once, (nowLocal + span).ToUniversalTime(), 0, null, null, sc.Payload.Trim(), true, DateTimeOffset.UtcNow);
+            return true;
+        }
+        if (ScheduleParser.TryParseTimeOfDay(whenRaw, out var onceTod))
+        {
+            var next = ScheduleParser.NextTimeOfDay(nowLocal, onceTod);
+            item = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], label, kind, ScheduleRecurrence.Once, next.ToUniversalTime(), 0, $"{onceTod.Hours:00}:{onceTod.Minutes:00}", null, sc.Payload.Trim(), true, DateTimeOffset.UtcNow);
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>Times only. Nothing that was said or shown is written to disk.</summary>
     private void Log(Job j)
     {
@@ -2034,8 +2910,11 @@ internal sealed class Engine
         if (!m.Ignored)
         {
             var end = m.Failed ? "failed" : m.Stopped ? "the owner stopped it" : "done";
-            var done = new Done(j.Id, j.Text, j.Home?.Name ?? "", j.Trail.ToList(), j.LastSaid ?? (m.Said ? j.Line : null), end);
+            var answerText = j.LastSaid ?? (m.Said ? j.Line : null);
+            var done = new Done(j.Id, j.Text, j.Home?.Name ?? "", j.Trail.ToList(), answerText, end);
             try { if (j.Home is { } h && Native.IsWindow(h.Hwnd)) done.Title = h.Title; } catch (Exception e) { Native.Log("title", e); }
+            historyStore.Add(new HistoryEntry(j.Id, j.Text, answerText, j.Home?.Name ?? "", end, m.Steps, DateTimeOffset.UtcNow));
+            Changed?.Invoke();
             if (j.Home is { } home)
             {
                 homes[j.Id] = home;

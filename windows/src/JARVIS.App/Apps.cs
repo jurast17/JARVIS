@@ -133,7 +133,7 @@ internal sealed class Apps
         }
         foreach (var (name, id) in AppsFolder())
         {
-            if (Skip(name)) continue;
+            if (Skip(name) || Launch.IsWsaApp(id)) continue;
             // Packaged apps have an AUMID with "!". Every other id (a program path, a desktop app ID, an installed web
             // app such as Chrome._crx_..., a Steam link) opens through shell:AppsFolder\<id>.
             if (id.Contains('!')) Add(new AppEntry(name, "store", id, id));
@@ -211,6 +211,7 @@ internal sealed class Apps
                 if (target.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase))
                 {
                     var id = target["shell:AppsFolder\\".Length..];
+                    if (Launch.IsWsaApp(id)) continue;
                     var kind = id.Contains('!') ? "store" : "apps";
                     var exe = !string.IsNullOrEmpty(exeHint) ? Path.GetFileName(exeHint) : (id.Contains('!') ? id : null);
                     entry = new AppEntry(displayName, kind, id, exe);
@@ -335,10 +336,14 @@ internal sealed class Apps
         if (key.Length == 0) return null;
         lock (index)
         {
-            // Check exact match BEFORE Alias so WacOS Dock entries like "System Settings" win cleanly.
-            if (index.TryGetValue(key, out var exactHit)) return (exactHit, true);
-            var aliased = Alias.TryGetValue(key, out var a) ? a : key;
-            if (index.TryGetValue(aliased, out var hit)) return (hit, true);
+            var hasAlias = Alias.TryGetValue(key, out var a);
+            var aliased = hasAlias ? a! : key;
+            var hasExact = index.TryGetValue(key, out var exactHit);
+            // Pinned items or native desktop .lnk/.exe matches beat alias; otherwise prefer alias so desktop apps win over store/wrapper entries.
+            if (hasExact && (pinnedKeys.Contains(key) || exactHit!.Kind is "lnk" or "exe" || !hasAlias))
+                return (exactHit!, true);
+            if (hasAlias && index.TryGetValue(aliased, out var hit)) return (hit, true);
+            if (hasExact) return (exactHit!, true);
             var flat = aliased.Replace(" ", "");
             if (flat.Length > 0 && collapsed.TryGetValue(flat, out var flatHit)) return (flatHit, true);
 
@@ -417,6 +422,49 @@ internal sealed class Apps
                 if (Running(e.Exe) is { } w && w != Native.GetForegroundWindow()) Native.Raise(w);
             }
             await Task.Delay(20, token);
+        }
+    }
+
+    /// <summary>Starts an app minimized/in the background without covering the active window or moving the mouse cursor.</summary>
+    public async Task OpenBackground(AppEntry e, CancellationToken token)
+    {
+        var previousFg = Native.GetForegroundWindow();
+        if (e.Kind is not ("folder" or "store" or "url") && Running(e.Exe) is not null) return;
+        if (e.Kind == "store")
+        {
+            Activate(e.Target);
+        }
+        else
+        {
+            var target = e.Kind == "apps" ? "shell:AppsFolder\\" + e.Target : e.Target;
+            try
+            {
+                using var _ = Process.Start(new ProcessStartInfo(target)
+                {
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Minimized,
+                });
+            }
+            catch (Exception ex) { Native.Log("shell bg", ex); throw new Miss("Windows could not open that."); }
+        }
+        var clock = Stopwatch.StartNew();
+        bool minimized = false;
+        while (clock.ElapsedMilliseconds < 1800)
+        {
+            token.ThrowIfCancellationRequested();
+            var fg = Native.GetForegroundWindow();
+            if (fg != 0 && fg != previousFg)
+            {
+                Native.ShowWindow(fg, Native.SW_SHOWMINNOACTIVE);
+                if (previousFg != 0 && Native.IsWindow(previousFg))
+                    Native.Raise(previousFg);
+                minimized = true;
+            }
+            else if (minimized)
+            {
+                return;
+            }
+            await Task.Delay(40, token);
         }
     }
 

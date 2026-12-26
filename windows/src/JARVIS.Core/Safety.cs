@@ -209,6 +209,20 @@ public static class Safety
                 return BackgroundBrowser.IsSafePublicUrl(f.Url, out _)
                     ? new Verdict.Allow()
                     : new Verdict.Deny("I only fetch public http or https pages.");
+            case Step.Timer: return new Verdict.Allow();
+            case Step.Unschedule: return new Verdict.Allow();
+            case Step.Todo: return new Verdict.Allow();
+            case Step.ReadClipboard: return new Verdict.Allow();
+            case Step.Widget: return new Verdict.Allow();
+            case Step.Mcp mcp:
+                return ConnectorCatalog.IsWriteAction(mcp.Task)
+                    ? new Verdict.Confirm($"Run {Shown(mcp.Connector)} connector action: “{Shown(Core.Text.Prefix(mcp.Task, 65))}”?")
+                    : new Verdict.Allow();
+            case Step.Schedule { IsDirective: false }: return new Verdict.Allow();
+            case Step.Schedule sc:
+                return Risky.IsMatch(sc.Payload) || Shell.IsMatch(sc.Payload)
+                    ? new Verdict.Confirm($"Schedule automatic task “{Shown(Core.Text.Prefix(sc.Payload, 60))}”?")
+                    : new Verdict.Allow();
             case Step.KeyState { Down: false }: return new Verdict.Allow();
             case Step.MouseState { Down: false }: return new Verdict.Allow();
             case Step.RightPoint rp:

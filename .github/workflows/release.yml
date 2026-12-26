@@ -14,8 +14,11 @@ env:
 
 jobs:
   release-windows:
-    name: Build Installer & Publish GitHub Release
+    name: Build Windows Installer & Zips
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
 
     steps:
       - name: Checkout repository
@@ -75,34 +78,78 @@ jobs:
           & $iscc "/DMyAppVersion=$v" "/DPublishDir=..\out\win-x64" "/DOutputDir=..\out\release" installer/JARVIS.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Generate SHA256SUMS.txt
-        shell: pwsh
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-files
+          path: out/release/*
+          retention-days: 1
+
+  release-macos:
+    name: Build macOS App Bundle (.dmg & .zip)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Swift version & tests
         run: |
-          $dir = Resolve-Path "out/release"
-          $lines = Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
-            "$h  $($_.Name)"
-          }
-          $lines | Set-Content -Encoding UTF8 (Join-Path $dir "SHA256SUMS.txt")
-          Get-ChildItem $dir | Format-Table Name, Length
+          swift --version
+          swift test
+
+      - name: Build & package macOS bundle
+        run: |
+          chmod +x Support/build-app Support/install Support/package-release
+          ./Support/package-release
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-files
+          path: macos/out/*
+          retention-days: 1
+
+  publish-release:
+    name: Publish Cross-Platform GitHub Release
+    needs: [release-windows, release-macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Windows & macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: J.A.R.V.I.S v${{ steps.ver.outputs.version }}
+          tag_name: ${{ needs.release-windows.outputs.tag }}
+          name: J.A.R.V.I.S v${{ needs.release-windows.outputs.version }}
           draft: false
           prerelease: false
           generate_release_notes: true
           body: |
-            ### Quick Install (Windows 10/11 — Plug & Play)
-            1. Download **`JARVIS-Setup-${{ steps.ver.outputs.version }}-win-x64.exe`** below and run it *(no admin prompt, no .NET install required)*.
+            ### Quick Install — Windows 10/11 (Plug & Play)
+            1. Download **`JARVIS-Setup-${{ needs.release-windows.outputs.version }}-win-x64.exe`** below and run it *(no admin prompt, no .NET install required)*.
             2. On first launch, click **1. Sign in (`agy login`)** to link your Google account via Antigravity CLI (zero API keys).
             3. Click **2. Setup Local Voice** to download Parakeet v3 (English + Ukrainian speech recognition).
 
-            **Portable / Auto-Update Archives:** `JARVIS-win-x64.zip` (Intel/AMD) · `JARVIS-win-arm64.zip` (ARM64) · `SHA256SUMS.txt`
-          files: |
-            out/release/JARVIS-Setup-${{ steps.ver.outputs.version }}-win-x64.exe
-            out/release/JARVIS-win-x64.zip
-            out/release/JARVIS-win-arm64.zip
-            out/release/SHA256SUMS.txt
+            ### Quick Install — macOS 14+ (Apple Silicon)
+            1. Download **`JARVIS-macOS-arm64.dmg`** (or `.zip`), drag **`JARVIS.app`** into **Applications**.
+            2. Grant **Accessibility**, **Microphone**, and optional **Screen Recording** permissions when prompted.
+            3. Select **Antigravity (zero keys)** (run `agy login`), Claude Code, ChatGPT Codex, Local LM Studio/Ollama, or an optional Keychain API key.
+
+            **Checksums & Portable Archives:** `JARVIS-win-x64.zip` · `JARVIS-win-arm64.zip` · `JARVIS-macOS-arm64.zip` · `SHA256SUMS.txt`
+          files: release-assets/*

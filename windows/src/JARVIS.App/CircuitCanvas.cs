@@ -47,9 +47,12 @@ internal sealed class CircuitCanvas : FrameworkElement
 
     // Reusable pens/brushes
     private Pen tracePen = MakePen(Color.FromArgb(0x3D, 0x00, 0xEA, 0xFF), 1.1);
+    private Pen gridPen = MakePen(Color.FromArgb(0x1C, 0x00, 0xEA, 0xFF), 0.75);
     private Pen reticlePen = MakePen(Color.FromArgb(0x31, 0x00, 0xEA, 0xFF), 1.1);
     private Pen reticleDashPen = MakeDashPen(Color.FromArgb(0x37, 0x7C, 0xF5, 0xFF));
+    private Pen reticleArcPen = MakePen(Color.FromArgb(0x52, 0xFF, 0xB8, 0x30), 1.4);
     private Brush nodeBaseBrush = MakeBrush(Color.FromArgb(0x5D, 0x00, 0xEA, 0xFF));
+    private readonly Brush goldGlowBrush = MakeBrush(Color.FromArgb(0xB8, 0xFF, 0xC8, 0x57));
     private readonly Brush haloBrush = MakeBrush(Color.FromArgb(0x99, 0x7C, 0xF8, 0xFF));
     private readonly Brush coreBrush = MakeBrush(Color.FromArgb(0xFF, 0xF5, 0xFF, 0xFF));
     private static readonly Pen[] TrailPens = BuildTrailPens();
@@ -135,10 +138,13 @@ internal sealed class CircuitCanvas : FrameworkElement
         var nodeAlpha = (byte)Math.Round(0x42 + t * (0x78 - 0x42));
         var retAlpha = (byte)Math.Round(0x20 + t * (0x42 - 0x20));
         var dashAlpha = (byte)Math.Round(0x26 + t * (0x48 - 0x26));
+        var gridAlpha = (byte)Math.Round(0x12 + t * (0x24 - 0x12));
         tracePen = MakePen(Color.FromArgb(traceAlpha, 0x00, 0xEA, 0xFF), 1.1);
+        gridPen = MakePen(Color.FromArgb(gridAlpha, 0x00, 0xEA, 0xFF), 0.75);
         nodeBaseBrush = MakeBrush(Color.FromArgb(nodeAlpha, 0x00, 0xEA, 0xFF));
         reticlePen = MakePen(Color.FromArgb(retAlpha, 0x00, 0xEA, 0xFF), 1.1);
         reticleDashPen = MakeDashPen(Color.FromArgb(dashAlpha, 0x7C, 0xF5, 0xFF));
+        reticleArcPen = MakePen(Color.FromArgb((byte)Math.Round(0x34 + t * 0x26), 0xFF, 0xB8, 0x30), 1.4);
         InvalidateVisual();
     }
 
@@ -372,15 +378,51 @@ internal sealed class CircuitCanvas : FrameworkElement
         double w = ActualWidth, h = ActualHeight;
         if (w < 40 || h < 40) return;
 
-        // 1. Delicate bottom-right Arc-Reactor concentric reticle watermark
-        var center = new Point(w - 58, h - 52);
-        dc.DrawEllipse(null, reticlePen, center, 106, 106);
+        // 0. Ultra-faint holographic telemetry crosshair grid (44px pitch)
+        const double pitch = 44.0;
+        for (double gx = pitch; gx < w; gx += pitch)
+        {
+            for (double gy = pitch; gy < h; gy += pitch)
+            {
+                dc.DrawLine(gridPen, new Point(gx - 2.2, gy), new Point(gx + 2.2, gy));
+                dc.DrawLine(gridPen, new Point(gx, gy - 2.2), new Point(gx, gy + 2.2));
+            }
+        }
+
+        // 1. 3-ring counter-rotating Stark telemetry compass watermark (bottom-right)
+        var center = new Point(w - 64, h - 58);
+        dc.DrawEllipse(null, reticlePen, center, 114, 114);
         dc.PushTransform(new RotateTransform(reticleAngle, center.X, center.Y));
-        dc.DrawEllipse(null, reticleDashPen, center, 84, 84);
+        dc.DrawEllipse(null, reticleDashPen, center, 92, 92);
+        // 36 subtle degree ticks
+        for (int tIdx = 0; tIdx < 36; tIdx++)
+        {
+            var rad = tIdx * (Math.PI * 2.0 / 36.0);
+            var len = tIdx % 3 == 0 ? 7.0 : 3.5;
+            dc.DrawLine(reticlePen,
+                new Point(center.X + Math.Cos(rad) * (104 - len), center.Y + Math.Sin(rad) * (104 - len)),
+                new Point(center.X + Math.Cos(rad) * 104, center.Y + Math.Sin(rad) * 104));
+        }
         dc.Pop();
-        dc.PushTransform(new RotateTransform(-reticleAngle * 0.65, center.X, center.Y));
-        dc.DrawEllipse(null, reticleDashPen, center, 56, 56);
+        dc.PushTransform(new RotateTransform(-reticleAngle * 0.72, center.X, center.Y));
+        dc.DrawEllipse(null, reticleDashPen, center, 66, 66);
+        for (int a = 0; a < 3; a++)
+        {
+            var a0 = a * 120.0 * Math.PI / 180.0;
+            var a1 = (a * 120.0 + 48.0) * Math.PI / 180.0;
+            var p0 = new Point(center.X + Math.Cos(a0) * 78, center.Y + Math.Sin(a0) * 78);
+            var p1 = new Point(center.X + Math.Cos(a1) * 78, center.Y + Math.Sin(a1) * 78);
+            var arc = new StreamGeometry();
+            using (var ctx = arc.Open())
+            {
+                ctx.BeginFigure(p0, false, false);
+                ctx.ArcTo(p1, new Size(78, 78), 0, false, SweepDirection.Clockwise, true, false);
+            }
+            arc.Freeze();
+            dc.DrawGeometry(null, reticleArcPen, arc);
+        }
         dc.Pop();
+        dc.DrawEllipse(null, reticlePen, center, 34, 34);
 
         // 2. Etched orthogonal + 45° PCB circuit traces
         for (int i = 0; i < traces.Count; i++)
@@ -398,7 +440,8 @@ internal sealed class CircuitCanvas : FrameworkElement
             if (n.Glow > 0.02)
             {
                 var gi = Math.Clamp((int)(n.Glow * (GlowBrushes.Length - 1)), 0, GlowBrushes.Length - 1);
-                dc.DrawEllipse(GlowBrushes[gi], null, n.Pos, 2.8 + n.Glow * 3.6, 2.8 + n.Glow * 3.6);
+                var brush = (i % 4 == 0) ? goldGlowBrush : GlowBrushes[gi];
+                dc.DrawEllipse(brush, null, n.Pos, 2.8 + n.Glow * 3.6, 2.8 + n.Glow * 3.6);
             }
         }
 

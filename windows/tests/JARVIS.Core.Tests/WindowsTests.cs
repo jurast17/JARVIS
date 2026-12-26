@@ -405,6 +405,50 @@ public class WindowsTests
     }
 
     [Fact]
+    public void Phase1RulesWsaPaintAudioAndOpenBg()
+    {
+        // WSA / Android package filtering
+        Assert.True(Launch.IsWsaApp("com.android.chrome"));
+        Assert.True(Launch.IsWsaApp("com.google.android.youtube"));
+        Assert.True(Launch.IsWsaApp("com.android.settings"));
+        Assert.True(Launch.IsWsaApp("MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe!SettingsApp"));
+        Assert.True(Launch.IsWsaApp(@"C:\Program Files\WSA-Next\WsaClient.exe"));
+        Assert.False(Launch.IsWsaApp("Chrome"));
+        Assert.False(Launch.IsWsaApp("Chrome._crx_agimnkijcamfeangaknmldooml"));
+        Assert.False(Launch.IsWsaApp("com.squirrel.Discord.Discord"));
+        Assert.False(Launch.IsWsaApp("Microsoft.Paint_8wekyb3d8bbwe!App"));
+        Assert.False(Launch.IsWsaApp(@"C:\Windows\notepad.exe"));
+
+        // Paint UIA freeze avoidance & modal trigger physical click
+        Assert.True(Launch.AvoidFastUiaScan("mspaint.exe"));
+        Assert.True(Launch.AvoidFastUiaScan(@"C:\Program Files\WindowsApps\Paint\mspaint.exe"));
+        Assert.False(Launch.AvoidFastUiaScan("chrome.exe"));
+        Assert.True(Launch.PreferPhysicalClick("mspaint.exe", "button", "Brushes"));
+        Assert.True(Launch.PreferPhysicalClick("notepad.exe", "menuitem", "Save As..."));
+        Assert.True(Launch.PreferPhysicalClick("app.exe", "button", "Edit colors"));
+        Assert.False(Launch.PreferPhysicalClick("chrome.exe", "button", "Play"));
+
+        // Bluetooth / headset detection & mic error classification
+        Assert.True(AudioQuirks.IsBluetoothOrHeadset("Headset (AirPods Pro Yurii)"));
+        Assert.True(AudioQuirks.IsBluetoothOrHeadset("Headset (MAJOR IV Hands-Free)"));
+        Assert.True(AudioQuirks.IsBluetoothOrHeadset("Unknown Mic", @"SWD\MMDEVAPI\BTHENUM\123"));
+        Assert.False(AudioQuirks.IsBluetoothOrHeadset("Microphone (fifine Microphone)"));
+        Assert.False(AudioQuirks.IsBluetoothOrHeadset("Microphone (Depstech webcam MIC)"));
+
+        Assert.Contains("Privacy", AudioQuirks.ClassifyMicError(unchecked((int)0x80070005), "denied"));
+        Assert.Contains("Bluetooth", AudioQuirks.ClassifyMicError(unchecked((int)0x88890004), "invalidated"));
+        Assert.Contains("unsupported audio format", AudioQuirks.ClassifyMicError(unchecked((int)0x88890008), "bad fmt"));
+        Assert.Contains("custom reason", AudioQuirks.ClassifyMicError(-1, "custom reason"));
+
+        // openbg step parsing
+        var obg1 = Assert.IsType<Step.OpenBackground>(Step.Parse("openbg Spotify"));
+        Assert.Equal("Spotify", obg1.Name);
+        var obg2 = Assert.IsType<Step.OpenBackground>(Step.Parse("openbg \"Google Chrome\""));
+        Assert.Equal("Google Chrome", obg2.Name);
+        Assert.Null(Step.Parse("openbg"));
+    }
+
+    [Fact]
     public void SmartRoutingSkipsInitialScreenshotForWeatherQueries()
     {
         Assert.False(SmartRouting.NeedsInitialScreenshot("what's the weather tomorrow?", "chrome.exe"));

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>JARVIS</string>
+  <key>CFBundleName</key><string>JARVIS</string>
+  <key>CFBundleDisplayName</key><string>J.A.R.V.I.S</string>
+  <key>CFBundleIdentifier</key><string>com.jurast17.jarvis</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>CFBundleIconFile</key><string>JARVIS</string>
+  <key>NSMicrophoneUsageDescription</key><string>J.A.R.V.I.S listens while you hold the talk key or while hands-free is on. Speech is turned into text on this Mac.</string>
+  <key>NSCameraUsageDescription</key><string>Only for eye tracking, which is off until you turn it on. Pictures are measured on this Mac and never saved or sent.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>J.A.R.V.I.S turns your request into text on this Mac.</string>
+</dict></plist>

@@ -7,7 +7,7 @@ public enum SpeechEngine { Parakeet, Whisper, ParakeetMulti }
 /// One downloadable speech model. <see cref="Size"/> and <see cref="Sha256"/> describe the download itself (the archive
 /// for Parakeet), as published by its source. <see cref="Files"/> are what must exist after install.
 /// </summary>
-public sealed record SpeechModel(string Id, SpeechEngine Engine, string Url, long Size, string Sha256, bool Archive, string Folder, IReadOnlyList<string> Files)
+public sealed record SpeechModel(string Id, SpeechEngine Engine, string Url, long Size, string Sha256, bool Archive, string Folder, IReadOnlyList<string> Files, IReadOnlyList<string>? LegacySha256s = null)
 {
     public string SizeText => $"{Size / 1_000_000} MB";
 }
@@ -17,25 +17,27 @@ public static class SpeechModels
 {
     /// <summary>
     /// NVIDIA Parakeet TDT 0.6B v2 (English), the official sherpa-onnx int8 export. Release "asr-models" of k2-fsa/sherpa-onnx.
-    /// Size and SHA-256 are the asset's own, from the GitHub release API (asset digest), read on 2026-12-19.
+    /// Size and SHA-256 are the asset's own, from the GitHub release API (asset digest), refreshed on 2026-12-26 after upstream re-upload on 2026-12-25.
     /// </summary>
     public static readonly SpeechModel Parakeet = new(
         "parakeet-tdt-0.6b-v2-int8", SpeechEngine.Parakeet,
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
-        482_440_461, "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714", true,
+        482_423_982, "32138e576b4f074155bb3c51f3a7c242c741948b5fce2c6e670cfbf43ccd4775", true,
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
-        new[] { "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt" });
+        new[] { "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt" },
+        new[] { "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714" });
 
     /// <summary>
     /// NVIDIA Parakeet TDT 0.6B v3 (Multilingual: EN, UA, and 23 other European languages), official sherpa-onnx int8 export.
-    /// Size and SHA-256 read from GitHub release API on 2026-12-21.
+    /// Size and SHA-256 from GitHub release API, refreshed on 2026-12-26 after upstream re-upload on 2026-12-25.
     /// </summary>
     public static readonly SpeechModel ParakeetV3 = new(
         "parakeet-tdt-0.6b-v3-int8", SpeechEngine.ParakeetMulti,
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2",
-        488_251_891, "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1", true,
+        488_140_948, "45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d", true,
         "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
-        new[] { "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt" });
+        new[] { "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt" },
+        new[] { "a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1" });
 
     // From https://huggingface.co/api/models/ggerganov/whisper.cpp/tree/main (lfs.oid is the file's SHA-256).
     public static readonly SpeechModel WhisperBase = new(
@@ -74,6 +76,83 @@ public static class SpeechModels
     /// <summary>The folder (relative to the models folder) that holds an installed model's files.</summary>
     public static string Home(SpeechModel m) => m.Archive ? m.Id : "";
 
+    /// <summary>True when <paramref name="raw"/> matches the pinned SHA-256, a legacy SHA-256, or a GitHub-API-verified digest.</summary>
+    public static bool IsValidMarker(SpeechModel m, string? raw)
+    {
+        var value = raw?.Trim();
+        if (string.IsNullOrEmpty(value)) return false;
+        if (string.Equals(value, m.Sha256, StringComparison.OrdinalIgnoreCase)) return true;
+        if (m.LegacySha256s is { Count: > 0 } legacy && legacy.Any(h => string.Equals(value, h, StringComparison.OrdinalIgnoreCase))) return true;
+        const string prefix = "verified:";
+        if (value.StartsWith(prefix, StringComparison.Ordinal))
+            return IsValidNonZeroSha256(value[prefix.Length..]);
+        return false;
+    }
+
+    private static bool IsValidNonZeroSha256(string hex)
+    {
+        if (hex.Length != 64) return false;
+        var allZero = true;
+        foreach (var c in hex)
+        {
+            var isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!isHex) return false;
+            if (c != '0') allZero = false;
+        }
+        return !allZero;
+    }
+
+    /// <summary>Parses a strict <c>https://github.com/{owner}/{repo}/releases/download/{tag}/{asset}</c> URL.</summary>
+    public static (string Owner, string Repo, string Tag, string Asset)? ParseGitHubReleaseAssetUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return null;
+        if (!string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)) return null;
+        var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 6) return null;
+        if (!string.Equals(parts[2], "releases", StringComparison.Ordinal) || !string.Equals(parts[3], "download", StringComparison.Ordinal)) return null;
+        var decoded = parts.Select(Uri.UnescapeDataString).ToArray();
+        if (decoded.Any(p => string.IsNullOrWhiteSpace(p) || p.Contains("..", StringComparison.Ordinal))) return null;
+        return (decoded[0], decoded[1], decoded[4], decoded[5]);
+    }
+
+    /// <summary>Reads <c>size</c> and optional <c>sha256:</c> <c>digest</c> for <paramref name="assetName"/> from a GitHub Release API JSON payload.</summary>
+    public static (long Size, string? Sha256)? ParseGitHubAssetMetadata(string releaseJson, string assetName)
+    {
+        if (string.IsNullOrWhiteSpace(releaseJson) || string.IsNullOrWhiteSpace(assetName)) return null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(releaseJson);
+            if (!doc.RootElement.TryGetProperty("assets", out var assets) || assets.ValueKind != System.Text.Json.JsonValueKind.Array)
+                return null;
+            foreach (var item in assets.EnumerateArray())
+            {
+                if (!item.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != System.Text.Json.JsonValueKind.String) continue;
+                if (!string.Equals(nameEl.GetString(), assetName, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!item.TryGetProperty("size", out var sizeEl) || sizeEl.ValueKind != System.Text.Json.JsonValueKind.Number) return null;
+                if (!sizeEl.TryGetInt64(out var size) || size <= 0) return null;
+                string? sha256 = null;
+                if (item.TryGetProperty("digest", out var digestEl) && digestEl.ValueKind == System.Text.Json.JsonValueKind.String)
+                {
+                    var raw = digestEl.GetString();
+                    const string prefix = "sha256:";
+                    if (raw is not null && raw.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var hex = raw[prefix.Length..].Trim().ToLowerInvariant();
+                        if (IsValidNonZeroSha256(hex)) sha256 = hex;
+                    }
+                }
+                return (size, sha256);
+            }
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Installed: every file is there and not empty; a single-file model has exactly its published size; an archive model
     /// also has its marker with the right hash, so a half-unpacked folder never counts.
@@ -88,7 +167,7 @@ public static class SpeechModels
             if (size is not > 0) return false;
             if (!m.Archive && size != m.Size) return false;
         }
-        return !m.Archive || read(Path.Combine(Home(m), Marker))?.Trim() == m.Sha256;
+        return !m.Archive || IsValidMarker(m, read(Path.Combine(Home(m), Marker)));
     }
 
     /// <summary>Where a download goes on: the bytes already in the .part file, or 0 to start over.</summary>

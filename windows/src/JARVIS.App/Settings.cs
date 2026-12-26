@@ -42,6 +42,18 @@ internal sealed class Settings
     [JsonPropertyName("commentActions")] public bool CommentActions { get; set; } = false;
     /// <summary>Wake-word guard against music/phone calls: "off", "auto" (when speaker media plays), or "always".</summary>
     [JsonPropertyName("wakeWordGuard")] public string WakeWordGuard { get; set; } = "auto";
+    /// <summary>True: automatically pause open-mic listening (require wake word) during active external calls/meetings.</summary>
+    [JsonPropertyName("callAutoPause")] public bool CallAutoPause { get; set; } = true;
+    /// <summary>True: allow JARVIS to delegate scoped tasks to connected AGY MCP servers and plugins.</summary>
+    [JsonPropertyName("mcpEnabled")] public bool McpEnabled { get; set; } = true;
+    /// <summary>True: monitor Windows toast notifications locally (zero API keys) for live app tracking.</summary>
+    [JsonPropertyName("liveNotifEnabled")] public bool LiveNotifEnabled { get; set; } = true;
+    /// <summary>Spoken notification alerts: "off", "messages" (Telegram/Gmail/Discord/etc.), or "all".</summary>
+    [JsonPropertyName("liveAlertsMode")] public string LiveAlertsMode { get; set; } = "messages";
+    /// <summary>True: show the draggable Liquid-Glass desktop HUD status widget.</summary>
+    [JsonPropertyName("showHudWidget")] public bool ShowHudWidget { get; set; } = false;
+    [JsonPropertyName("widgetX")] public double WidgetX { get; set; } = -1;
+    [JsonPropertyName("widgetY")] public double WidgetY { get; set; } = -1;
     /// <summary>True: launch JARVIS automatically when Windows starts.</summary>
     [JsonPropertyName("bootWithPc")] public bool BootWithPc { get; set; } = false;
     /// <summary>True: keep mic in quiet low-noise Standby listening for "Hey Jarvis" / "Привіт Джарвіс".</summary>
@@ -58,14 +70,26 @@ internal sealed class Settings
     [JsonPropertyName("uiTransparency")] public int UiTransparency { get; set; } = 55;
     /// <summary>True: subtle J.A.R.V.I.S. circuit jolts and Arc-Reactor breathing animations.</summary>
     [JsonPropertyName("uiAnimations")] public bool UiAnimations { get; set; } = true;
+    /// <summary>Holographic HUD color profile: "stark" (cyan + gold voice), "gold" (MCU classic), "cyan", or "emerald".</summary>
+    [JsonPropertyName("hudTheme")] public string HudTheme { get; set; } = "stark";
     /// <summary>True: automatically mute other PC audio apps while a voice session is active (Whispr-style), keeping JARVIS audible.</summary>
     [JsonPropertyName("autoMuteMedia")] public bool AutoMuteMedia { get; set; } = true;
     /// <summary>Global hotkey to mute all other PC apps while keeping JARVIS audible: an id from <see cref="Desktop.MuteOthersCombos"/>.</summary>
     [JsonPropertyName("muteOthersHotkey")] public string MuteOthersHotkey { get; set; } = Desktop.MuteOthersCombos[0].Id;
     /// <summary>Global hotkey to stop JARVIS's spoken reply or active task: an id from <see cref="Desktop.StopCombos"/>.</summary>
     [JsonPropertyName("stopHotkey")] public string StopHotkey { get; set; } = Desktop.StopCombos[0].Id;
-    /// <summary>Cloud-only Antigravity (Gemini) plan with zero API keys.</summary>
+    /// <summary>Selected AI provider. Defaults to cloud-only Antigravity (Gemini) with zero API keys.</summary>
     [JsonPropertyName("model")] public ModelChoice Model { get; set; } = new(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
+    /// <summary>Optional Gemini Live API model ("gemini-live-1" or "gemini-live-duplex-1").</summary>
+    [JsonPropertyName("liveModel")] public string LiveModel { get; set; } = GeminiLiveClient.Live1Model;
+    /// <summary>Preset voice for Gemini Live API (default "Fola").</summary>
+    [JsonPropertyName("liveVoice")] public string LiveVoice { get; set; } = GeminiLiveClient.DefaultVoice;
+    /// <summary>True: send pixel-diff gated 1 FPS screen frames during Gemini Live sessions.</summary>
+    [JsonPropertyName("liveVideo")] public bool LiveVideoEnabled { get; set; } = true;
+    /// <summary>Monthly spend cap in USD for optional Gemini Live API sessions.</summary>
+    [JsonPropertyName("liveBudgetUsd")] public double LiveMonthlyBudgetUsd { get; set; } = 8.0;
+    /// <summary>Auto-stop idle Gemini Live sessions after this many seconds (60..1800).</summary>
+    [JsonPropertyName("liveIdleSec")] public int LiveIdleTimeoutSec { get; set; } = 180;
     /// <summary>Checks GitHub Releases (jurast17/JARVIS) once a day for newer versions.</summary>
     [JsonPropertyName("checkUpdates")] public bool CheckUpdates { get; set; } = true;
     /// <summary>Disabled in this fork so it never sends telemetry to upstream PostHog.</summary>
@@ -96,15 +120,39 @@ internal sealed class Settings
                 if (s.Pictures is not ("auto" or "on" or "off")) s.Pictures = "auto";
                 if (s.TtsMode is not ("cloud" or "piper" or "windows" or "off")) s.TtsMode = "cloud";
                 if (s.WakeWordGuard is not ("off" or "auto" or "always")) s.WakeWordGuard = "auto";
+                if (s.LiveAlertsMode is not ("off" or "messages" or "all")) s.LiveAlertsMode = "messages";
+                if (s.HudTheme is not ("stark" or "gold" or "cyan" or "emerald")) s.HudTheme = "stark";
                 s.WatchIntervalMs = Math.Clamp(s.WatchIntervalMs, 800, 5000);
                 s.UiTransparency = Math.Clamp(s.UiTransparency, 0, 100);
                 if (string.IsNullOrWhiteSpace(s.TtsVoice)) s.TtsVoice = EdgeTts.DefaultVoice;
                 if (string.IsNullOrWhiteSpace(s.TtsUkrainianVoice)) s.TtsUkrainianVoice = EdgeTts.DefaultUkrainianVoice;
-                // Cloud-only demo: keep Antigravity selected with valid Gemini defaults and no API keys.
-                if (s.Model is null || s.Model.Kind != ModelKind.Antigravity)
-                    s.Model = new ModelChoice(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
-                if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = AntigravitySession.DefaultFastModel;
-                if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = AntigravitySession.DefaultStrongModel;
+                if (s.LiveModel is not (GeminiLiveClient.Live1Model or GeminiLiveClient.Duplex1Model))
+                    s.LiveModel = GeminiLiveClient.Live1Model;
+                if (string.IsNullOrWhiteSpace(s.LiveVoice)) s.LiveVoice = GeminiLiveClient.DefaultVoice;
+                s.LiveMonthlyBudgetUsd = Math.Clamp(double.IsFinite(s.LiveMonthlyBudgetUsd) ? s.LiveMonthlyBudgetUsd : 8.0, 0.5, 500.0);
+                s.LiveIdleTimeoutSec = Math.Clamp(s.LiveIdleTimeoutSec, 60, 1800);
+                s.Model ??= new ModelChoice(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
+                switch (s.Model.Kind)
+                {
+                    case ModelKind.Antigravity:
+                        if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = AntigravitySession.DefaultFastModel;
+                        if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = AntigravitySession.DefaultStrongModel;
+                        break;
+                    case ModelKind.ChatGpt:
+                        if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = CodexSession.DefaultFastModel;
+                        if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = CodexSession.DefaultStrongModel;
+                        break;
+                    case ModelKind.Claude:
+                        if (string.IsNullOrWhiteSpace(s.Model.Model)) s.Model.Model = "claude-sonnet-5-5";
+                        if (string.IsNullOrWhiteSpace(s.Model.Strong)) s.Model.Strong = "claude-opus-5-5";
+                        break;
+                    case ModelKind.Local:
+                        if (string.IsNullOrWhiteSpace(s.Model.Address)) s.Model.Address = "http://localhost:1234/v1";
+                        break;
+                    case ModelKind.Api:
+                        if (string.IsNullOrWhiteSpace(s.Model.Address)) s.Model.Address = "https://generativelanguage.googleapis.com/v1beta/openai";
+                        break;
+                }
                 return s;
             }
         }

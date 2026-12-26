@@ -28,9 +28,14 @@ internal sealed class OpenMic : IDisposable
     public event Action<string>? WakeWordDetected;
     /// <summary>Raised if the microphone cannot open or disconnects while active.</summary>
     public event Action<string>? Failed;
+    /// <summary>Raised when audio capture devices are plugged in, removed, or change default.</summary>
+    public event Action? DevicesChanged;
 
     private readonly object gate = new();
     private MMDeviceEnumerator? enumerator;
+    private MMDeviceNotificationClient? notices;
+    private volatile string? openId;
+    private int reopenScheduled;
     private WasapiRecorder? recorder;
     private WasapiCapture? legacyCapture;
     private WasapiLoopbackCapture? loopback;
@@ -162,7 +167,7 @@ internal sealed class OpenMic : IDisposable
             wasOpen = open;
             open = false;
             rec = recorder; leg = legacyCapture; lb = loopback; d = device; rd = aecRenderDevice; localVad = vad; localKws = kws; localKwsStream = kwsStream;
-            recorder = null; legacyCapture = null; loopback = null; device = null; aecRenderDevice = null;
+            recorder = null; legacyCapture = null; loopback = null; device = null; aecRenderDevice = null; openId = null;
             vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
             kws = null; kwsStream = null;
             preRoll.Clear();
@@ -201,22 +206,66 @@ internal sealed class OpenMic : IDisposable
         try { rd?.Dispose(); } catch (Exception e) { Native.Log("openmic aec dispose", e); }
     }
 
+    private MMDeviceEnumerator EnsureEnumeratorLocked()
+    {
+        if (enumerator is not null) return enumerator;
+        enumerator = new MMDeviceEnumerator();
+        try
+        {
+            notices = enumerator.CreateNotificationClient(false);
+            notices.DefaultDeviceChanged += (_, e) =>
+            {
+                if (e.Flow != DataFlow.Capture || e.Role is not (Role.Console or Role.Communications)) return;
+                _ = Task.Run(() => DevicesChanged?.Invoke());
+                if (deviceId is null && Active) ScheduleReopen();
+            };
+            notices.DeviceStateChanged += (_, e) =>
+            {
+                _ = Task.Run(() => DevicesChanged?.Invoke());
+                if (e.DeviceId == openId && Active) ScheduleReopen();
+            };
+        }
+        catch (Exception e) { Native.Log("openmic notices", e); }
+        return enumerator;
+    }
+
+    private void ScheduleReopen()
+    {
+        if (Interlocked.CompareExchange(ref reopenScheduled, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(350).ConfigureAwait(false);
+                bool wasActive;
+                lock (gate) wasActive = active;
+                if (!wasActive) return;
+                Stop();
+                if (!Start()) return;
+            }
+            catch (Exception e) { Native.Log("openmic reopen", e); }
+            finally { Interlocked.Exchange(ref reopenScheduled, 0); }
+        });
+    }
+
     private bool OpenLocked()
     {
         try
         {
-            enumerator ??= new MMDeviceEnumerator();
+            var en = EnsureEnumeratorLocked();
             MMDevice? d = null;
             if (deviceId is not null)
             {
-                try { d = enumerator.GetDevice(deviceId); if (d.State != DeviceState.Active) { d.Dispose(); d = null; } }
+                try { d = en.GetDevice(deviceId); if (d.State != DeviceState.Active) { d.Dispose(); d = null; } }
                 catch (Exception e) { Native.Log("openmic chosen", e); d = null; }
             }
-            if (d is null && !enumerator.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Console, out d))
+            if (d is null && !en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Console, out d)
+                && !en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications, out d))
             {
                 Failed?.Invoke("No microphone found. Check Windows Settings, Privacy, Microphone.");
                 return false;
             }
+            var isHeadset = AudioQuirks.IsBluetoothOrHeadset(d.FriendlyName, d.ID);
             WasapiRecorder? rec = null;
             WasapiCapture? leg = null;
             MMDevice? rd = null;
@@ -224,58 +273,66 @@ internal sealed class OpenMic : IDisposable
             try
             {
                 var targetFmt = WaveFormat.CreateIeeeFloatWaveFormat(16000, 1);
-                // Tier 1: Win11 native WASAPI Acoustic Echo Cancellation + OS 16 kHz mono auto-convert
-                try
+                if (isHeadset)
                 {
-                    if (enumerator.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Console, out var renderDev))
-                    {
-                        rd = renderDev;
-                        rec = new WasapiRecorderBuilder()
-                            .WithDevice(d)
-                            .WithEventSync()
-                            .WithBufferLength(20)
-                            .WithCommunicationsMode()
-                            .WithEchoCancellationReferenceEndpoint(rd)
-                            .WithFormat(targetFmt)
-                            .Build();
-                        aecOn = true;
-                    }
+                    // Bluetooth HFP/Hands-Free headsets cannot run A2DP stereo + AEC render-ref simultaneously; open capture directly.
+                    leg = new WasapiCapture(d, true, 20);
                 }
-                catch (Exception ex)
+                else
                 {
-                    Native.Log("openmic aec fallback", ex);
-                    try { rec?.Dispose(); } catch { }
-                    rec = null;
-                    try { rd?.Dispose(); } catch { }
-                    rd = null;
-                }
-                // Tier 2: Communications mode + 16 kHz mono auto-convert
-                if (rec is null)
-                {
+                    // Tier 1: Win11 native WASAPI Acoustic Echo Cancellation + OS 16 kHz mono auto-convert
                     try
                     {
-                        rec = new WasapiRecorderBuilder()
-                            .WithDevice(d)
-                            .WithEventSync()
-                            .WithBufferLength(20)
-                            .WithCommunicationsMode()
-                            .WithFormat(targetFmt)
-                            .Build();
+                        if (en.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Console, out var renderDev))
+                        {
+                            rd = renderDev;
+                            rec = new WasapiRecorderBuilder()
+                                .WithDevice(d)
+                                .WithEventSync()
+                                .WithBufferLength(20)
+                                .WithCommunicationsMode()
+                                .WithEchoCancellationReferenceEndpoint(rd)
+                                .WithFormat(targetFmt)
+                                .Build();
+                            aecOn = true;
+                        }
                     }
                     catch (Exception ex)
                     {
-                        Native.Log("openmic comm fallback", ex);
+                        Native.Log("openmic aec fallback", ex);
                         try { rec?.Dispose(); } catch { }
                         rec = null;
+                        try { rd?.Dispose(); } catch { }
+                        rd = null;
                     }
+                    // Tier 2: Communications mode + 16 kHz mono auto-convert
+                    if (rec is null)
+                    {
+                        try
+                        {
+                            rec = new WasapiRecorderBuilder()
+                                .WithDevice(d)
+                                .WithEventSync()
+                                .WithBufferLength(20)
+                                .WithCommunicationsMode()
+                                .WithFormat(targetFmt)
+                                .Build();
+                        }
+                        catch (Exception ex)
+                        {
+                            Native.Log("openmic comm fallback", ex);
+                            try { rec?.Dispose(); } catch { }
+                            rec = null;
+                        }
+                    }
+                    // Tier 3: Classic WasapiCapture fallback
+                    if (rec is null) leg = new WasapiCapture(d, true, 20);
                 }
-                // Tier 3: Classic WasapiCapture fallback
-                if (rec is null) leg = new WasapiCapture(d, true, 20);
 
                 var f = rec is not null ? rec.WaveFormat : leg!.WaveFormat;
                 if (Kind(f) is not { } k) throw new NotSupportedException("Recording format " + f);
                 kind = k; channels = f.Channels; rate = f.SampleRate;
-                recorder = rec; legacyCapture = leg; device = d; aecRenderDevice = rd;
+                recorder = rec; legacyCapture = leg; device = d; aecRenderDevice = rd; openId = d.ID;
                 var vadName = TryLoadLocalVadLocked();
                 var kwsLoaded = TryLoadLocalKwsLocked();
                 if (rec is not null)
@@ -286,8 +343,8 @@ internal sealed class OpenMic : IDisposable
                         if (e.Exception is not null)
                         {
                             Native.Log("openmic stopped", e.Exception);
-                            lock (gate) { if (!ReferenceEquals(recorder, rec)) return; active = false; open = false; recorder = null; device = null; aecRenderDevice = null; }
-                            Failed?.Invoke("The microphone stopped. Press the talk key again to restart listening.");
+                            lock (gate) { if (!ReferenceEquals(recorder, rec)) return; active = false; open = false; recorder = null; device = null; aecRenderDevice = null; openId = null; }
+                            Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
                         }
                     };
                     rec.StartRecording();
@@ -300,19 +357,19 @@ internal sealed class OpenMic : IDisposable
                         if (e.Exception is not null)
                         {
                             Native.Log("openmic stopped", e.Exception);
-                            lock (gate) { if (!ReferenceEquals(legacyCapture, leg)) return; active = false; open = false; legacyCapture = null; device = null; }
-                            Failed?.Invoke("The microphone stopped. Press the talk key again to restart listening.");
+                            lock (gate) { if (!ReferenceEquals(legacyCapture, leg)) return; active = false; open = false; legacyCapture = null; device = null; openId = null; }
+                            Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
                         }
                     };
                     leg.StartRecording();
                 }
-                AppLog.Info("openmic", $"opened aec={aecOn} rate={rate} ch={channels} vad={vadName ?? "off"} kws={(kwsLoaded ? "on" : "off")}");
-                TryStartLoopbackLocked();
+                AppLog.Info("openmic", $"opened dev=\"{d.FriendlyName}\" headset={isHeadset} aec={aecOn} rate={rate} ch={channels} vad={vadName ?? "off"} kws={(kwsLoaded ? "on" : "off")}");
+                if (!isHeadset) TryStartLoopbackLocked();
                 return true;
             }
             catch
             {
-                recorder = null; legacyCapture = null; device = null; aecRenderDevice = null;
+                recorder = null; legacyCapture = null; device = null; aecRenderDevice = null; openId = null;
                 try { vad?.Dispose(); } catch { }
                 vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
                 try { rec?.Dispose(); } catch { }
@@ -325,7 +382,7 @@ internal sealed class OpenMic : IDisposable
         catch (Exception e)
         {
             Native.Log("openmic", e);
-            Failed?.Invoke("Could not open the microphone. Check Windows Settings, Privacy, Microphone.");
+            Failed?.Invoke(AudioQuirks.ClassifyMicError(e.HResult, e.Message));
             return false;
         }
     }
@@ -479,6 +536,14 @@ internal sealed class OpenMic : IDisposable
     {
         try
         {
+            if (enumerator is not null && enumerator.TryGetDefaultAudioEndpoint(DataFlow.Render, Role.Console, out var renderDev))
+            {
+                using (renderDev)
+                {
+                    if (AudioQuirks.IsBluetoothOrHeadset(renderDev.FriendlyName, renderDev.ID))
+                        return;
+                }
+            }
             var lb = new WasapiLoopbackCapture();
             if (Kind(lb.WaveFormat) is { } k)
             {
@@ -542,6 +607,7 @@ internal sealed class OpenMic : IDisposable
             scratch.Clear();
             var chunkPeak = AudioMath.AppendMono(bytes, kind, channels, scratch);
             if (scratch.Count == 0) return;
+            if (!standbyMode) AudioMeter.PushMic(scratch);
 
             // Ultra-low-CPU local KWS Standby path: skip heavy Parakeet transcription while waiting for "Hey Jarvis".
             if (standbyMode && kws is not null && kwsStream is not null && !playbackActive)
@@ -745,5 +811,13 @@ internal sealed class OpenMic : IDisposable
         };
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        MMDeviceNotificationClient? n;
+        MMDeviceEnumerator? en;
+        lock (gate) { n = notices; en = enumerator; notices = null; enumerator = null; }
+        try { n?.Dispose(); } catch { }
+        try { en?.Dispose(); } catch { }
+    }
 }

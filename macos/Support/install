@@ -1,0 +1,15 @@
+#!/bin/zsh
+# Builds J.A.R.V.I.S, quits any running copy, installs into /Applications and opens it.
+set -e
+cd "${0:A:h}/.."
+export JARVIS_SIGN_IDENTITY="${JARVIS_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/{print $2; exit}')}"
+./Support/build-app
+pkill -f '^/Applications/JARVIS\.app/Contents/MacOS/JARVIS' || true
+sleep 1
+rm -rf "/Applications/JARVIS.app"
+ditto ".build/JARVIS.app" "/Applications/JARVIS.app"
+codesign --verify --strict "/Applications/JARVIS.app" && echo "Installed /Applications/JARVIS.app"
+[ -n "$JARVIS_SIGN_IDENTITY" ] || echo "Signed without a developer certificate: macOS may ask for permissions again after each update."
+mkdir -p "$HOME/Library/Application Support/JARVIS"
+print -r -- "$(cd .. && pwd)" > "$HOME/Library/Application Support/JARVIS/source"
+open "/Applications/JARVIS.app"

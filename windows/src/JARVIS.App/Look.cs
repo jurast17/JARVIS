@@ -126,7 +126,7 @@ internal static class ScreenLook
         var quality = highRes ? HighJpegQuality : StandardJpegQuality;
         var (outW, outH) = FitTakeSize(w, h, maxLongest);
 
-        using var bmp = CaptureAndScale(target.Left, target.Top, w, h, outW, outH);
+        using var bmp = CaptureAndScale(target.Left, target.Top, w, h, outW, outH, fastScale: !highRes);
         if (grid) DrawGrid(bmp, step: 100);
         if (marks is { Count: > 0 }) DrawMarks(bmp, area, marks);
 
@@ -215,7 +215,7 @@ internal static class ScreenLook
         return (w, h);
     }
 
-    private static Bitmap CaptureAndScale(int left, int top, int w, int h, int outW, int outH)
+    private static Bitmap CaptureAndScale(int left, int top, int w, int h, int outW, int outH, bool fastScale = false)
     {
         var raw = new Bitmap(w, h, PixelFormat.Format24bppRgb);
         try
@@ -232,9 +232,18 @@ internal static class ScreenLook
             try
             {
                 using var g = Graphics.FromImage(resized);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.CompositingQuality = CompositingQuality.HighQuality;
+                if (fastScale)
+                {
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.CompositingQuality = CompositingQuality.HighSpeed;
+                }
+                else
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                }
                 using var attrs = new ImageAttributes();
                 attrs.SetWrapMode(WrapMode.TileFlipXY);
                 g.DrawImage(raw, new Rectangle(0, 0, outW, outH), 0, 0, w, h, GraphicsUnit.Pixel, attrs);

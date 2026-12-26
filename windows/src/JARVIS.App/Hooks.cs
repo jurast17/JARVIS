@@ -28,6 +28,8 @@ internal sealed class Hooks : IDisposable
     private bool holding, alone;
     private long downAt, lastDown;
     private uint lastSeen = (uint)Environment.TickCount;
+    private uint lastInputTick;
+    private int missedTicks;
     private long lastReinstall, lastWatch;
     private readonly ConcurrentDictionary<nint, (bool IsShell, long AtMs)> shellCache = new();
 
@@ -160,16 +162,22 @@ internal sealed class Hooks : IDisposable
         // Windows silently removes a low-level hook that answered too slowly. Input that the hooks never saw gives that away.
         var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
         if (!GetLastInputInfo(ref info)) return;
+        if (info.dwTime == lastInputTick) { missedTicks = 0; return; }
+        lastInputTick = info.dwTime;
         var missed = unchecked((int)(info.dwTime - lastSeen));
-        if ((missed > 5000 || keyboard == 0 || mouse == 0) && now - lastReinstall > 30_000)
+        if (keyboard != 0 && mouse != 0 && missed <= 5000) { missedTicks = 0; return; }
+        if (now - lastReinstall > 30_000)
         {
             // UIPI hides input inside elevated/admin windows from non-elevated hooks; don't spam reinstalls for that.
             var fg = GetForegroundWindow();
             if (fg != 0 && Native.Blocked(Pid(fg)) && keyboard != 0 && mouse != 0)
             {
                 lastSeen = info.dwTime;
+                missedTicks = 0;
                 return;
             }
+            if (keyboard != 0 && mouse != 0 && ++missedTicks < 2) return;
+            missedTicks = 0;
             lastReinstall = now;
             AppLog.Info("hooks", $"reinstalling the hooks (input {missed} ms after the last hook call)");
             Uninstall();
@@ -180,6 +188,7 @@ internal sealed class Hooks : IDisposable
     private nint OnKey(int code, nint wParam, nint lParam)
     {
         lastSeen = (uint)Environment.TickCount;
+        missedTicks = 0;
         if (code < 0) return CallNextHookEx(keyboard, code, wParam, lParam);
         var k = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
         var msg = (int)wParam;
@@ -239,6 +248,7 @@ internal sealed class Hooks : IDisposable
     private nint OnMouse(int code, nint wParam, nint lParam)
     {
         lastSeen = (uint)Environment.TickCount;
+        missedTicks = 0;
         if (code >= 0 && (int)wParam is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN or WM_XBUTTONDOWN)
         {
             var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);

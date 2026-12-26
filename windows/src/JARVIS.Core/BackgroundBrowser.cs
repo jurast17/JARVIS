@@ -363,10 +363,22 @@ public static class BackgroundBrowser
         return lines;
     }
 
-    public static async Task<IReadOnlyList<string>> FetchTextAsync(string url, CancellationToken ct = default, HttpMessageHandler? handler = null)
+    public static bool LooksJsRendered(string rawHtml, string extractedText)
+    {
+        if ((extractedText ?? "").Trim().Length >= 140) return false;
+        if (string.IsNullOrWhiteSpace(rawHtml)) return false;
+        return rawHtml.Contains("<script", StringComparison.OrdinalIgnoreCase)
+            || rawHtml.Contains("__NEXT_DATA__", StringComparison.OrdinalIgnoreCase)
+            || rawHtml.Contains("id=\"root\"", StringComparison.OrdinalIgnoreCase)
+            || rawHtml.Contains("id=\"app\"", StringComparison.OrdinalIgnoreCase)
+            || rawHtml.Contains("enable javascript", StringComparison.OrdinalIgnoreCase)
+            || rawHtml.Contains("<noscript", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static async Task<(IReadOnlyList<string> Lines, bool NeedsJsFallback)> FetchTextWithMetaAsync(string url, CancellationToken ct = default, HttpMessageHandler? handler = null)
     {
         if (!IsSafePublicUrl(url, out var safe) || safe is null)
-            return new[] { "Blocked: I only fetch public http or https pages." };
+            return (new[] { "Blocked: I only fetch public http or https pages." }, false);
 
         using var owned = handler is null ? null : new HttpClient(handler, disposeHandler: false) { Timeout = TimeSpan.FromSeconds(TimeoutSeconds) };
         var http = owned ?? DefaultHttp;
@@ -374,20 +386,27 @@ public static class BackgroundBrowser
         {
             var body = await DownloadStringAsync(http, safe.AbsoluteUri, ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(body))
-                return new[] { "That page returned no readable content." };
+                return (new[] { "That page returned no readable content." }, false);
             var readable = ExtractReadableText(body, 2200);
+            var needsJs = LooksJsRendered(body, readable);
             if (string.IsNullOrWhiteSpace(readable))
-                return new[] { "No readable text found on that page." };
+                return (new[] { "No readable text found on that page." }, needsJs);
             var chunks = new List<string>();
             for (int i = 0; i < readable.Length; i += 200)
                 chunks.Add(readable.Substring(i, Math.Min(200, readable.Length - i)));
-            return chunks;
+            return (chunks, needsJs);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception e)
         {
-            return new[] { $"Could not read page in background: {Text.Prefix(e.Message, 120)}" };
+            return (new[] { $"Could not read page in background: {Text.Prefix(e.Message, 120)}" }, false);
         }
+    }
+
+    public static async Task<IReadOnlyList<string>> FetchTextAsync(string url, CancellationToken ct = default, HttpMessageHandler? handler = null)
+    {
+        var (lines, _) = await FetchTextWithMetaAsync(url, ct, handler).ConfigureAwait(false);
+        return lines;
     }
 
     // ---- HTML parsing & text extraction -----------------------------------------------------------------------

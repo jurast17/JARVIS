@@ -493,47 +493,64 @@ internal static class Look
     public static Style? WinCloseBtn => Styles()?["WinCloseBtn"] as Style;
 }
 
-/// <summary>Floating J.A.R.V.I.S. liquid-glass HUD pill at the bottom center of the active monitor.</summary>
+/// <summary>Tony Stark holographic floating speech &amp; voice HUD at the bottom center of the active monitor.</summary>
 internal sealed class Overlay : Window
 {
-    private const double StripDip = 170;
+    private const double StripDip = 236;
+    private readonly HologramOrb orb = new()
+    {
+        Width = 60,
+        Height = 60,
+        Margin = new Thickness(0, 0, 14, 0),
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+    private readonly VoiceWaveCanvas wave = new()
+    {
+        Height = 32,
+        Margin = new Thickness(0, 8, 0, 0),
+        Visibility = Visibility.Collapsed,
+    };
     private readonly TextBlock badge = new()
     {
-        Text = "J.A.R.V.I.S",
+        Text = "◉ J.A.R.V.I.S // STANDBY",
         Foreground = Look.Accent,
         FontFamily = Look.Mono,
-        FontSize = 11,
+        FontSize = 10.5,
         FontWeight = FontWeights.Bold,
-        Margin = new Thickness(0, 0, 10, 0),
         VerticalAlignment = VerticalAlignment.Center,
+    };
+    private readonly TextBlock telemetryTag = new()
+    {
+        Text = "AUDIO SYNC · Ctrl+Alt+S",
+        Foreground = Look.Soft,
+        Opacity = 0.78,
+        FontFamily = Look.Mono,
+        FontSize = 9.5,
+        VerticalAlignment = VerticalAlignment.Center,
+        Margin = new Thickness(12, 0, 0, 0),
+    };
+    private readonly TextBlock subCaption = new()
+    {
+        Foreground = Look.Soft,
+        FontSize = 11.5,
+        FontFamily = Look.Font,
+        TextWrapping = TextWrapping.Wrap,
+        MaxWidth = 540,
+        Margin = new Thickness(0, 3, 0, 1),
+        Visibility = Visibility.Collapsed,
     };
     private readonly TextBlock text = new()
     {
         Foreground = Look.Ink,
-        FontSize = 14,
+        FontSize = 14.5,
         TextWrapping = TextWrapping.Wrap,
         MaxWidth = 540,
         VerticalAlignment = VerticalAlignment.Center,
         FontFamily = Look.Font,
+        Margin = new Thickness(0, 2, 0, 0),
     };
-    private readonly Ellipse ring = new()
-    {
-        Width = 14,
-        Height = 14,
-        Stroke = Look.Accent,
-        StrokeThickness = 1.5,
-        Opacity = 0.85,
-        VerticalAlignment = VerticalAlignment.Center,
-        HorizontalAlignment = HorizontalAlignment.Center,
-    };
-    private readonly Ellipse dot = new()
-    {
-        Width = 7,
-        Height = 7,
-        VerticalAlignment = VerticalAlignment.Center,
-        HorizontalAlignment = HorizontalAlignment.Center,
-    };
-    private readonly Border pillBorder;
+    private readonly HudGlassCard pillBorder;
+    private readonly DropShadowEffect pillGlow;
     private readonly StackPanel buttons = new()
     {
         Orientation = Orientation.Horizontal,
@@ -542,45 +559,85 @@ internal sealed class Overlay : Window
         VerticalAlignment = VerticalAlignment.Center,
     };
     private readonly Button yesBtn, noBtn;
+    private readonly System.Windows.Threading.DispatcherTimer animTimer;
+    private readonly System.Windows.Threading.DispatcherTimer previewTimer;
     private nint hwnd;
     private bool clickable;
     private bool animationsEnabled = true;
-    private bool ringAnimating;
+    private string hudTheme = "stark";
+    private HologramMode activeMode = HologramMode.Idle;
+    private DateTime lastTickUtc = DateTime.UtcNow;
     private int currentTransparency = 55;
+    private bool previewActive;
     private (RECT Work, uint Dpi)? locked;
     private (RECT Work, uint Dpi)? last;
 
     public event Action<bool>? Answered;
 
-    private void SyncRingAnimation(bool shouldRun)
+    private void SyncAnimation(bool shouldRun)
     {
         if (shouldRun && animationsEnabled)
         {
-            if (ringAnimating) return;
-            ringAnimating = true;
-            var anim = new DoubleAnimation(0.50, 0.95, TimeSpan.FromSeconds(2.4))
-            {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
-            };
-            Timeline.SetDesiredFrameRate(anim, 15);
-            ring.BeginAnimation(OpacityProperty, anim);
+            lastTickUtc = DateTime.UtcNow;
+            if (!animTimer.IsEnabled) animTimer.Start();
         }
-        else if (ringAnimating || !animationsEnabled)
+        else
         {
-            ringAnimating = false;
-            ring.BeginAnimation(OpacityProperty, null);
-            ring.Opacity = 0.85;
+            animTimer.Stop();
         }
     }
 
-    public void ApplyAppearance(int transparency, bool animations)
+    private void OnAnimTick(object? sender, EventArgs e)
+    {
+        if (!IsVisible || !animationsEnabled) { animTimer.Stop(); return; }
+        var now = DateTime.UtcNow;
+        var dt = Math.Clamp((now - lastTickUtc).TotalSeconds, 0.001, 0.1);
+        lastTickUtc = now;
+
+        Span<double> bands = stackalloc double[AudioMeter.BandCount];
+        double level = 0;
+        if (activeMode == HologramMode.Speaking)
+        {
+            level = AudioMeter.Sample(true, bands);
+            // If previewing with TTS muted, synthesize a clean vocal cadence so the user sees the wave move
+            if (previewActive && level < 0.02)
+            {
+                var t = now.TimeOfDay.TotalSeconds;
+                var env = Math.Max(0.18, 0.55 + 0.42 * Math.Sin(t * 7.4) * Math.Cos(t * 2.9));
+                level = env;
+                for (int i = 0; i < bands.Length; i++)
+                    bands[i] = Math.Clamp(env * (0.45 + 0.55 * Math.Abs(Math.Sin(t * 6.2 + i * 0.55))), 0.08, 1.0);
+            }
+        }
+        else if (activeMode == HologramMode.Listening)
+        {
+            level = AudioMeter.Sample(false, bands);
+        }
+        else if (activeMode == HologramMode.LiveSkyDive)
+        {
+            Span<double> mic = stackalloc double[AudioMeter.BandCount];
+            var v = AudioMeter.Sample(true, bands);
+            var m = AudioMeter.Sample(false, mic);
+            level = Math.Max(v, m);
+            for (int i = 0; i < bands.Length; i++) bands[i] = Math.Max(bands[i], mic[i]);
+        }
+
+        orb.Tick(dt, level, bands);
+        if (wave.Visibility == Visibility.Visible)
+            wave.Tick(dt, level, bands);
+    }
+
+    public void ApplyAppearance(int transparency, bool animations, string theme = "stark")
     {
         currentTransparency = Math.Clamp(transparency, 0, 100);
         animationsEnabled = animations;
+        hudTheme = string.IsNullOrWhiteSpace(theme) ? "stark" : theme;
         pillBorder.Background = Look.FloatingPanelBrush(currentTransparency);
-        SyncRingAnimation(IsVisible);
+        var pal = HologramPalette.For(hudTheme, activeMode);
+        pillBorder.SetReticleStyle(pal.Primary, 0.88, 14);
+        orb.SetState(activeMode, hudTheme, animationsEnabled);
+        wave.SetState(activeMode, hudTheme, animationsEnabled);
+        SyncAnimation(IsVisible);
     }
 
     public Overlay()
@@ -592,12 +649,30 @@ internal sealed class Overlay : Window
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
         if (Look.Styles() is { } s) Resources.MergedDictionaries.Add(s);
 
+        animTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(25), // 40 FPS lockstep orb + wave
+        };
+        animTimer.Tick += OnAnimTick;
+
+        previewTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(4.2),
+        };
+        previewTimer.Tick += (_, _) =>
+        {
+            previewTimer.Stop();
+            previewActive = false;
+            Hide();
+            SyncAnimation(false);
+        };
+
         Button Make(string label, bool yes)
         {
             var b = new Button
             {
                 Content = label,
-                Padding = new Thickness(14, 4, 14, 4),
+                Padding = new Thickness(14, 5, 14, 5),
                 Margin = new Thickness(6, 0, 0, 0),
                 Focusable = false,
                 BorderBrush = yes ? Look.Accent : Look.Line,
@@ -610,29 +685,36 @@ internal sealed class Overlay : Window
         buttons.Children.Add(yesBtn);
         buttons.Children.Add(noBtn);
 
-        var reactor = new Grid { Width = 16, Height = 16, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        reactor.Children.Add(ring);
-        reactor.Children.Add(dot);
+        var hdr = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 2) };
+        DockPanel.SetDock(telemetryTag, Dock.Right);
+        hdr.Children.Add(telemetryTag);
+        hdr.Children.Add(badge);
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        row.Children.Add(reactor);
-        row.Children.Add(badge);
-        row.Children.Add(text);
+        var centerStack = new StackPanel { MinWidth = 300, MaxWidth = 540, VerticalAlignment = VerticalAlignment.Center };
+        centerStack.Children.Add(hdr);
+        centerStack.Children.Add(subCaption);
+        centerStack.Children.Add(text);
+        centerStack.Children.Add(wave);
+
+        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(orb);
+        row.Children.Add(centerStack);
         row.Children.Add(buttons);
 
-        pillBorder = new Border
+        pillGlow = Look.CyanGlow(28, 0.52);
+        pillBorder = new HudGlassCard
         {
-            Background = Look.Panel,
+            Background = Look.FloatingPanelBrush(currentTransparency),
             BorderBrush = Look.SpecularBorder,
             BorderThickness = new Thickness(1.2),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(16, 10, 16, 10),
+            CornerRadius = new CornerRadius(16),
+            Padding = new Thickness(18, 13, 18, 13),
             Child = row,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 0, 24),
-            MaxWidth = 760,
-            Effect = Look.CyanGlow(22, 0.50),
+            Margin = new Thickness(0, 0, 0, 26),
+            MaxWidth = 820,
+            Effect = pillGlow,
         };
         Content = new Grid { Background = Brushes.Transparent, Children = { pillBorder } };
         SourceInitialized += (_, _) =>
@@ -642,6 +724,7 @@ internal sealed class Overlay : Window
             Look.Protect(this);
             HwndSource.FromHwnd(hwnd)?.AddHook(OnMessage);
         };
+        Closed += (_, _) => { animTimer.Stop(); previewTimer.Stop(); };
     }
 
     private nint OnMessage(nint h, int msg, nint wParam, nint lParam, ref bool handled)
@@ -695,27 +778,173 @@ internal sealed class Overlay : Window
         noBtn.Content = L.T("Abort", "Скасувати");
     }
 
+    private void ApplyModeChrome(HologramMode mode, string label, string tagText, bool showWave)
+    {
+        activeMode = mode;
+        var pal = HologramPalette.For(hudTheme, mode);
+        var pBrush = new SolidColorBrush(pal.Primary);
+        pBrush.Freeze();
+
+        badge.Text = $"◉ {label}";
+        badge.Foreground = pBrush;
+        telemetryTag.Text = tagText;
+        pillBorder.BorderBrush = new SolidColorBrush(HologramPalette.Alpha(pal.Primary, 0.72));
+        pillBorder.SetReticleStyle(pal.Primary, 0.90, 14);
+        pillGlow.Color = pal.Glow;
+        pillGlow.Opacity = mode is HologramMode.Speaking or HologramMode.LiveSkyDive ? 0.65 : 0.48;
+        wave.Visibility = showWave ? Visibility.Visible : Visibility.Collapsed;
+        orb.SetState(mode, hudTheme, animationsEnabled);
+        wave.SetState(mode, hudTheme, animationsEnabled);
+    }
+
+    private void Reveal()
+    {
+        if (!IsVisible)
+        {
+            if (animationsEnabled)
+            {
+                pillBorder.Opacity = 0;
+                Show();
+                var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                };
+                pillBorder.BeginAnimation(OpacityProperty, fade);
+            }
+            else
+            {
+                pillBorder.Opacity = 1;
+                Show();
+            }
+        }
+        SyncAnimation(true);
+    }
+
+    public void ShowPreview(string message, string theme, bool animations)
+    {
+        hudTheme = theme;
+        animationsEnabled = animations;
+        previewActive = true;
+        previewTimer.Stop();
+        previewTimer.Start();
+
+        subCaption.Visibility = Visibility.Collapsed;
+        buttons.Visibility = Visibility.Collapsed;
+        text.Text = message;
+        ApplyModeChrome(
+            HologramMode.Speaking,
+            L.T("SPEAKING // VOCAL SYNTH", "ГОВОРЮ // СИНТЕЗ МОВЛЕННЯ"),
+            L.T("PREVIEW · AUDIO SYNC", "ПОПЕРЕДНІЙ ПЕРЕГЛЯД"),
+            showWave: true);
+
+        if (hwnd == 0) new WindowInteropHelper(this).EnsureHandle();
+        if (clickable) Restyle(false);
+        GetCursorPos(out var p);
+        var mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        var info = new MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<MONITORINFO>() };
+        var work = GetMonitorInfoW(mon, ref info) ? info.rcWork : new RECT { Right = 1280, Bottom = 800 };
+        uint dpi = 96;
+        try { if (GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, out var dx, out _) == 0 && dx > 0) dpi = dx; } catch { }
+        Place((work, dpi));
+        Reveal();
+    }
+
+    public void ShowLive(LiveStreamHost live, Engine e)
+    {
+        previewTimer.Stop();
+        previewActive = false;
+        if (!live.Active && !live.Connecting) { Show(e); return; }
+
+        var uCap = live.UserCaption;
+        var mCap = live.ModelCaption;
+        if (!string.IsNullOrWhiteSpace(uCap))
+        {
+            subCaption.Text = $"{L.T("YOU", "ВИ")}: {uCap}";
+            subCaption.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            subCaption.Visibility = Visibility.Collapsed;
+        }
+        text.Text = !string.IsNullOrWhiteSpace(mCap)
+            ? mCap
+            : live.StatusText;
+        buttons.Visibility = Visibility.Collapsed;
+
+        ApplyModeChrome(
+            HologramMode.LiveSkyDive,
+            L.T("SKYDIVE // LIVE AV", "SKYDIVE // LIVE AV"),
+            live.VideoActive ? L.T("1 FPS VIDEO · Ctrl+Alt+S", "1 FPS ВІДЕО · Ctrl+Alt+S") : L.T("LIVE AUDIO · Ctrl+Alt+S", "LIVE АУДІО · Ctrl+Alt+S"),
+            showWave: true);
+
+        if (hwnd == 0) new WindowInteropHelper(this).EnsureHandle();
+        if (clickable) Restyle(false);
+        Place(AreaFor(e));
+        Reveal();
+    }
+
     public void Show(Engine e)
     {
         if (!e.Visible && !e.Speaking)
         {
-            SyncRingAnimation(false);
+            if (previewActive) return;
+            SyncAnimation(false);
             Hide();
             if (!e.Running) locked = null;
             return;
         }
-        SyncRingAnimation(true);
+        previewTimer.Stop();
+        previewActive = false;
+        subCaption.Visibility = Visibility.Collapsed;
+
         var asking = e.Question is not null && !e.Listening;
-        var stateBrush = e.Speaking ? Look.Good
-            : asking ? Look.Warn
-            : e.Listening ? Look.Alert
-            : e.Phase == Phase.Idle ? Look.Soft
-            : Look.Accent;
-        dot.Fill = stateBrush;
-        ring.Stroke = stateBrush;
-        pillBorder.BorderBrush = e.Speaking ? Look.Good : asking ? Look.Warn : e.Listening ? Look.Alert : Look.CardBorderBrush(currentTransparency);
-        badge.Text = e.Speaking ? L.T("SPEAKING", "ГОВОРЮ") : asking ? L.T("CONFIRM", "ПІДТВЕРДІТЬ") : e.Listening ? L.T("LISTENING", "СЛУХАЮ") : "J.A.R.V.I.S";
-        badge.Foreground = stateBrush;
+        HologramMode mode;
+        string label, tagText;
+        bool showWave;
+        if (e.Speaking)
+        {
+            mode = HologramMode.Speaking;
+            label = L.T("SPEAKING // VOCAL SYNTH", "ГОВОРЮ // СИНТЕЗ МОВЛЕННЯ");
+            tagText = "AUDIO SYNC · Ctrl+Alt+S";
+            showWave = true;
+        }
+        else if (asking)
+        {
+            mode = HologramMode.Confirm;
+            label = L.T("AUTHORIZATION REQUIRED", "ПОТРІБНЕ ПІДТВЕРДЖЕННЯ");
+            tagText = L.T("AWAITING INPUT", "ОЧІКУВАННЯ ВІДПОВІДІ");
+            showWave = false;
+        }
+        else if (e.Listening)
+        {
+            mode = HologramMode.Listening;
+            label = L.T("LISTENING // MIC ACTIVE", "СЛУХАЮ // МІКРОФОН АКТИВНИЙ");
+            tagText = "MIC LIVE · Ctrl+Alt+S";
+            showWave = true;
+        }
+        else if (e.Phase == Phase.Thinking)
+        {
+            mode = HologramMode.Thinking;
+            label = L.T("THINKING // NEURAL CORE", "АНАЛІЗ // НЕЙРОЯДРО");
+            tagText = "COMPUTING · Ctrl+Alt+S";
+            showWave = true;
+        }
+        else if (e.Phase == Phase.Acting)
+        {
+            mode = HologramMode.Acting;
+            label = L.T("EXECUTING // AUTONOMOUS", "ВИКОНАННЯ // АВТОНОМНО");
+            tagText = "ACTIVE · Esc";
+            showWave = true;
+        }
+        else
+        {
+            mode = HologramMode.Idle;
+            label = "J.A.R.V.I.S // STANDBY";
+            tagText = "SYSTEM NOMINAL";
+            showWave = false;
+        }
+
+        ApplyModeChrome(mode, label, tagText, showWave);
         text.Text = e.Status;
         buttons.Visibility = asking ? Visibility.Visible : Visibility.Collapsed;
         if (hwnd == 0) new WindowInteropHelper(this).EnsureHandle();
@@ -728,7 +957,7 @@ internal sealed class Overlay : Window
             locked = e.Running ? area : null;
         }
         Place(area);
-        if (!IsVisible) Show();
+        Reveal();
     }
 }
 
@@ -746,10 +975,15 @@ internal sealed class AskBox : Window
         FontFamily = Look.Font,
     };
     private readonly TextBlock header, hint;
-    private readonly Border rootBorder;
+    private readonly HudGlassCard rootBorder;
+    private readonly HologramOrb miniOrb = new(selfAnimate: true) { Width = 24, Height = 24, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly StackPanel attachRow = new() { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 0, 10, 4), Visibility = Visibility.Collapsed };
+    private readonly TextBlock attachLabel = new() { Foreground = Look.Accent, FontFamily = Look.Mono, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+    private string? attachedFile;
     private nint target;
 
     public event Action<string, nint>? Sent;
+    public event Action<string, string?, nint>? SentWithFile;
 
     public void RefreshLocale()
     {
@@ -760,10 +994,12 @@ internal sealed class AskBox : Window
             "Enter — виконати · Esc — закрити · EN та UA · кліки, клавіші, малювання, підсвітка та система");
     }
 
-    public void ApplyAppearance(int transparency)
+    public void ApplyAppearance(int transparency, string hudTheme = "stark")
     {
         rootBorder.Background = Look.FloatingPanelBrush(transparency);
         rootBorder.BorderBrush = Look.CardBorderBrush(transparency);
+        rootBorder.SetReticleStyle(HudChrome.AccentColorForTheme(hudTheme), 0.85, 13);
+        miniOrb.SetState(HologramMode.Idle, hudTheme, true);
     }
 
     public AskBox()
@@ -781,8 +1017,11 @@ internal sealed class AskBox : Window
             FontFamily = Look.Mono,
             FontSize = 11,
             FontWeight = FontWeights.Bold,
-            Margin = new Thickness(10, 4, 10, 2),
+            VerticalAlignment = VerticalAlignment.Center,
         };
+        var hdrRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 4, 10, 2) };
+        hdrRow.Children.Add(miniOrb);
+        hdrRow.Children.Add(header);
         hint = new TextBlock
         {
             Text = L.T(
@@ -793,22 +1032,42 @@ internal sealed class AskBox : Window
             FontFamily = Look.Mono,
             Margin = new Thickness(10, 2, 10, 6),
         };
+        AllowDrop = true;
+        var clearAttach = new Button { Content = "×", Padding = new Thickness(6, 1, 6, 1), FontSize = 11 };
+        clearAttach.Click += (_, _) => SetAttachment(null);
+        attachRow.Children.Add(attachLabel);
+        attachRow.Children.Add(clearAttach);
         var divider = new Border { Height = 1, Background = Look.Line, Margin = new Thickness(8, 2, 8, 2) };
         var stack = new StackPanel();
-        stack.Children.Add(header);
+        stack.Children.Add(hdrRow);
         stack.Children.Add(box);
+        stack.Children.Add(attachRow);
         stack.Children.Add(divider);
         stack.Children.Add(hint);
 
-        rootBorder = new Border
+        PreviewDragOver += (_, e) =>
+        {
+            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        };
+        Drop += (_, e) =>
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+            {
+                SetAttachment(files[0]);
+                e.Handled = true;
+            }
+        };
+
+        rootBorder = new HudGlassCard
         {
             Background = Look.Panel,
             BorderBrush = Look.SpecularBorder,
             BorderThickness = new Thickness(1.2),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(10),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(12),
             Margin = new Thickness(18),
-            Effect = Look.CyanGlow(24, 0.55),
+            Effect = Look.CyanGlow(26, 0.55),
             Child = stack,
         };
         Content = rootBorder;
@@ -816,14 +1075,32 @@ internal sealed class AskBox : Window
         box.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape) { Hide(); e.Handled = true; }
-            else if (e.Key == Key.Enter && box.Text.Trim().Length > 0)
+            else if (e.Key == Key.Enter && (box.Text.Trim().Length > 0 || attachedFile is not null))
             {
                 var t = box.Text.Trim();
+                var f = attachedFile;
                 box.Clear();
+                SetAttachment(null);
                 e.Handled = true;
-                Sent?.Invoke(t, target);
+                if (SentWithFile is not null) SentWithFile.Invoke(t, f, target);
+                else Sent?.Invoke(t, target);
             }
         };
+    }
+
+    private void SetAttachment(string? path)
+    {
+        attachedFile = path;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            attachRow.Visibility = Visibility.Collapsed;
+            attachLabel.Text = "";
+        }
+        else
+        {
+            attachLabel.Text = $"📎 {System.IO.Path.GetFileName(path)}";
+            attachRow.Visibility = Visibility.Visible;
+        }
     }
 
     public void Open(nint app)
@@ -986,17 +1263,27 @@ internal sealed class SettingsWindow : Window
     private readonly Border pillBadge;
     private readonly Border topSpecularLine;
     private readonly CircuitCanvas circuitCanvas = new();
-    private readonly Ellipse headerReactorRing = new()
+    private readonly HologramOrb headerOrb = new(selfAnimate: true)
     {
-        Width = 18,
-        Height = 18,
-        Stroke = Look.Accent,
-        StrokeThickness = 1.4,
-        Opacity = 0.85,
-        HorizontalAlignment = HorizontalAlignment.Center,
+        Width = 34,
+        Height = 34,
+        Margin = new Thickness(0, 0, 10, 0),
         VerticalAlignment = VerticalAlignment.Center,
     };
-    private readonly List<Border> glassCards = new();
+    private readonly TextBlock headerTelemetry = new()
+    {
+        FontFamily = Look.Mono,
+        FontSize = 9.5,
+        Foreground = Look.Soft,
+        Opacity = 0.80,
+        Margin = new Thickness(0, 1, 0, 0),
+    };
+    private readonly HologramOrb deckOrb = new() { Width = 52, Height = 52, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
+    private readonly VoiceWaveCanvas deckWave = new() { Height = 28, Margin = new Thickness(0, 4, 0, 6) };
+    private readonly TextBlock deckTelemetry = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Accent };
+    private readonly System.Windows.Threading.DispatcherTimer deckTimer;
+    private DateTime deckLastTick = DateTime.UtcNow;
+    private readonly List<HudGlassCard> glassCards = new();
     private readonly Button maxBtn = new() { Content = "□", ToolTip = "Maximize / Restore" };
     private readonly TextBlock transparencyReadout = new() { FontFamily = Look.Mono, FontSize = 11, FontWeight = FontWeights.Bold, Foreground = Look.Accent, VerticalAlignment = VerticalAlignment.Center };
     private Slider transparencySlider = null!;
@@ -1011,8 +1298,32 @@ internal sealed class SettingsWindow : Window
     private readonly TextBlock muteComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
     private readonly TextBlock stopComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
     private readonly Button checkBrain = new() { Content = L.T("Re-check core", "Перевірити ядро"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0) };
-    private readonly Button signInBtn = new() { Content = L.T("Sign in (agy login)", "Увійти (agy login)"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
+    private readonly Button signInBtn = new() { Content = L.T("Sign in", "Увійти"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
     private readonly Button getAgyBtn = new() { Content = L.T("Get Antigravity CLI", "Завантажити Antigravity CLI"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0) };
+    // Phase 4: multi-provider & Gemini Live controls
+    private readonly Button headerLiveBtn = new() { Content = "Live", Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 8, 0), BorderBrush = Look.Accent, Visibility = Visibility.Collapsed };
+    private readonly StackPanel agyPanel = new();
+    private readonly StackPanel claudePanel = new();
+    private readonly StackPanel codexPanel = new();
+    private readonly StackPanel serverPanel = new();
+    private readonly StackPanel serverKeyRow = new();
+    private readonly StackPanel localPresetRow = new();
+    private readonly StackPanel apiPresetRow = new();
+    private readonly TextBox serverUrlBox = new();
+    private readonly TextBox serverFastBox = new();
+    private readonly TextBox serverStrongBox = new();
+    private readonly PasswordBox serverKeyBox = new();
+    private readonly TextBlock serverKeyStatus = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly ComboBox serverModelPick = new() { MinWidth = 240, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed };
+    private readonly TextBlock serverFetchNote = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private bool fillingServerModels;
+    private readonly TextBlock liveStatusText = new() { FontFamily = Look.Mono, FontSize = 11, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly Border liveCaptionsBox = new() { Background = new SolidColorBrush(Color.FromArgb(0x66, 0x05, 0x0B, 0x15)), BorderBrush = Look.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(6), Padding = new Thickness(10, 7, 10, 7), Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed };
+    private readonly TextBlock liveUserCaption = new() { FontSize = 11, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock liveModelCaption = new() { FontSize = 12, Foreground = Look.Ink, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) };
+    private readonly TextBlock liveKeyStatus = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly TextBlock liveBudgetText = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Accent, Margin = new Thickness(0, 8, 0, 4) };
+    private readonly Button liveStartBtn = new() { Content = L.T("Start Live Stream", "Запустити Live Stream"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
     private readonly TextBlock updateStatus = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
     private readonly Button checkUpdateBtn = new() { Content = L.T("Check now", "Перевірити"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0) };
     private readonly Button installUpdateBtn = new() { Content = L.T("Install update & restart", "Оновити й перезапустити"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0), BorderBrush = Look.Good };
@@ -1033,15 +1344,32 @@ internal sealed class SettingsWindow : Window
     private readonly Button wakePackBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0), BorderBrush = Look.Accent };
     private readonly TextBlock watchStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
     private readonly Button stopWatchBtn = new() { Content = L.T("Stop watching", "Зупинити") };
+    // Phase 2 dynamic panels
+    private readonly TextBlock lastAnswerText = new() { Foreground = Look.Ink, FontSize = 13, TextWrapping = TextWrapping.Wrap };
+    private readonly StackPanel historyList = new();
+    private readonly TextBlock historyNote = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 10, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly StackPanel todoList = new();
+    private readonly StackPanel scheduleList = new();
+    private readonly TextBlock instrStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 10, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly TextBlock tutorialStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly TextBlock tutorialFilesText = new() { Foreground = Look.Accent, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Center };
+    private readonly List<string> tutorialFiles = new();
+    private readonly TextBlock schedFeedback = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    // Phase 3 dynamic panels
+    private readonly StackPanel connectedConnectorsList = new();
+    private readonly StackPanel availableConnectorsList = new();
+    private readonly StackPanel notifFeedList = new();
+    private readonly Button widgetToggleBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, BorderBrush = Look.Accent };
+    private int lastHistoryVer = -1, lastTodoVer = -1, lastScheduleVer = -1, lastConnVer = -1, lastNotifVer = -1;
     private readonly SpeechSetupPanel speech;
     private readonly List<UIElement> pages = new();
     public int ActiveTabIndex { get; private set; }
 
-    public SettingsWindow(Main main, bool welcome, int initialTab = 0)
+    public SettingsWindow(Main main, bool welcome, int initialTab = 1)
     {
         this.main = main; this.welcome = welcome;
         onUpdaterChanged = () => Dispatcher.BeginInvoke(Refresh);
-        ActiveTabIndex = Math.Clamp(initialTab, 0, 5);
+        ActiveTabIndex = Math.Clamp(initialTab, 0, 8);
         var settings = main.Settings;
         var caps = main.Engine.Capabilities;
         Look.ConfigureLiquidGlass(this, settings.UiTransparency);
@@ -1072,6 +1400,8 @@ internal sealed class SettingsWindow : Window
         var rightActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         listenBtn.Click += (_, _) => main.ToggleContinuousVoice();
         WindowChrome.SetIsHitTestVisibleInChrome(listenBtn, true);
+        headerLiveBtn.Click += (_, _) => main.ToggleLiveStream();
+        WindowChrome.SetIsHitTestVisibleInChrome(headerLiveBtn, true);
         var consoleBtn = new Button { Content = L.T("Directive", "Команда"), Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(0, 0, 8, 0) };
         consoleBtn.Click += (_, _) => main.OpenAsk();
         WindowChrome.SetIsHitTestVisibleInChrome(consoleBtn, true);
@@ -1108,6 +1438,7 @@ internal sealed class SettingsWindow : Window
         WindowChrome.SetIsHitTestVisibleInChrome(maxBtn, true);
         WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
 
+        rightActions.Children.Add(headerLiveBtn);
         rightActions.Children.Add(listenBtn);
         rightActions.Children.Add(consoleBtn);
         rightActions.Children.Add(uiLangBtn);
@@ -1119,20 +1450,18 @@ internal sealed class SettingsWindow : Window
         topDock.Children.Add(rightActions);
 
         var headerLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var reactor = new Grid { Width = 22, Height = 22, Margin = new Thickness(0, 0, 11, 0), VerticalAlignment = VerticalAlignment.Center };
-        reactor.Children.Add(headerReactorRing);
-        reactor.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = Look.Accent, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
-        headerLeft.Children.Add(reactor);
+        headerLeft.Children.Add(headerOrb);
 
         var titleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         titleStack.Children.Add(new TextBlock
         {
             Text = "J.A.R.V.I.S",
             FontFamily = Look.Mono,
-            FontSize = 20,
+            FontSize = 19,
             FontWeight = FontWeights.Bold,
             Foreground = Look.Ink,
         });
+        titleStack.Children.Add(headerTelemetry);
         headerLeft.Children.Add(titleStack);
         topDock.Children.Add(headerLeft);
         headerBar.Child = topDock;
@@ -1154,12 +1483,15 @@ internal sealed class SettingsWindow : Window
         var navStack = new StackPanel();
         var navTitles = new[]
         {
+            L.T("00  CONSOLE", "00  КОНСОЛЬ"),
             L.T("01  CORE & VISION", "01  ЯДРО ТА ЗІР"),
             L.T("02  VOICE & AUDIO", "02  ГОЛОС ТА ЗВУК"),
             L.T("03  INPUT & LANG", "03  КЛАВІШІ Й МОВА"),
-            L.T("04  MEMORY", "04  ПАМ'ЯТЬ"),
-            L.T("05  APPEARANCE", "05  ВИГЛЯД"),
-            L.T("06  SYSTEM", "06  СИСТЕМА"),
+            L.T("04  BRAIN & MEMORY", "04  МОЗОК І ПАМ'ЯТЬ"),
+            L.T("05  SCHEDULER", "05  ПЛАНУВАЛЬНИК"),
+            L.T("06  CONNECTORS & LIVE", "06  КОНЕКТОРИ Й LIVE"),
+            L.T("07  APPEARANCE", "07  ВИГЛЯД"),
+            L.T("08  SYSTEM", "08  СИСТЕМА"),
         };
         var tabHost = new ScrollViewer
         {
@@ -1168,12 +1500,60 @@ internal sealed class SettingsWindow : Window
             Padding = new Thickness(20, 16, 20, 18),
         };
 
+        void SyncDeckTimer()
+        {
+            if (IsVisible && ActiveTabIndex == 0 && main.Settings.UiAnimations)
+            {
+                deckLastTick = DateTime.UtcNow;
+                if (!deckTimer.IsEnabled) deckTimer.Start();
+            }
+            else
+            {
+                deckTimer.Stop();
+            }
+        }
+
+        deckTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(33), // 30 FPS only while visible on Console tab
+        };
+        deckTimer.Tick += (_, _) =>
+        {
+            var now = DateTime.UtcNow;
+            var dt = Math.Clamp((now - deckLastTick).TotalSeconds, 0.001, 0.1);
+            deckLastTick = now;
+            var e = main.Engine;
+            var dMode = main.LiveStreamActive ? HologramMode.LiveSkyDive
+                : e.Speaking ? HologramMode.Speaking
+                : e.Listening || main.ContinuousActive ? HologramMode.Listening
+                : e.Phase == Phase.Thinking ? HologramMode.Thinking
+                : e.Phase == Phase.Acting ? HologramMode.Acting
+                : HologramMode.Idle;
+            deckOrb.SetState(dMode, main.Settings.HudTheme, main.Settings.UiAnimations);
+            deckWave.SetState(dMode, main.Settings.HudTheme, main.Settings.UiAnimations);
+            Span<double> b = stackalloc double[AudioMeter.BandCount];
+            double lvl = 0;
+            if (dMode == HologramMode.Speaking) lvl = AudioMeter.Sample(true, b);
+            else if (dMode == HologramMode.Listening) lvl = AudioMeter.Sample(false, b);
+            else if (dMode == HologramMode.LiveSkyDive)
+            {
+                Span<double> mic = stackalloc double[AudioMeter.BandCount];
+                var v = AudioMeter.Sample(true, b);
+                var m = AudioMeter.Sample(false, mic);
+                lvl = Math.Max(v, m);
+                for (int i = 0; i < b.Length; i++) b[i] = Math.Max(b[i], mic[i]);
+            }
+            deckOrb.Tick(dt, lvl, b);
+            deckWave.Tick(dt, lvl, b);
+        };
+
         void ShowPage(int idx)
         {
             ActiveTabIndex = idx;
             for (int i = 0; i < pages.Count; i++)
                 pages[i].Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
             tabHost.ScrollToTop();
+            SyncDeckTimer();
         }
 
         for (int i = 0; i < navTitles.Length; i++)
@@ -1193,7 +1573,69 @@ internal sealed class SettingsWindow : Window
         Grid.SetColumn(sidebarBorder, 0);
         body.Children.Add(sidebarBorder);
 
-        // ---- Page 0: Core & Vision ----
+        // ---- Page 0: Console & History ----
+        var pageConsole = new StackPanel();
+        var deckCard = Card(L.T("COMMAND DECK // HOLOGRAPHIC CORE", "КОМАНДНИЙ ЦЕНТР // ГОЛОГРАФІЧНЕ ЯДРО"));
+        var deckDock = new DockPanel { LastChildFill = true };
+        var deckPreviewBtn = new Button
+        {
+            Content = L.T("Preview HUD", "Тест HUD"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 0, 0, 0),
+            BorderBrush = Look.Accent,
+        };
+        deckPreviewBtn.Click += (_, _) => main.PreviewSpeechHud();
+        DockPanel.SetDock(deckPreviewBtn, Dock.Right);
+        DockPanel.SetDock(deckOrb, Dock.Left);
+        deckDock.Children.Add(deckPreviewBtn);
+        deckDock.Children.Add(deckOrb);
+        var deckCenter = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        deckCenter.Children.Add(deckWave);
+        deckCenter.Children.Add(deckTelemetry);
+        deckDock.Children.Add(deckCenter);
+        deckCard.Children.Add(deckDock);
+        pageConsole.Children.Add(deckCard.Parent as UIElement);
+
+        var cmdCard = Card(L.T("DIRECTIVE CONSOLE // QUICK COMMAND", "КОНСОЛЬ КОМАНД // ШВИДКИЙ ЗАПИТ"));
+        var cmdBox = GlassTextBox(L.T("Type a directive or question (Enter to run)...", "Введіть команду або питання..."), multiLine: false);
+        var cmdRun = new Button { Content = L.T("Execute", "Виконати"), Margin = new Thickness(8, 0, 0, 0), BorderBrush = Look.Accent };
+        void SendConsoleCmd()
+        {
+            var t = cmdBox.Text.Trim();
+            if (t.Length == 0) return;
+            cmdBox.Clear();
+            main.Engine.Handle(t);
+        }
+        cmdRun.Click += (_, _) => SendConsoleCmd();
+        cmdBox.KeyDown += (_, ke) => { if (ke.Key == Key.Enter) { SendConsoleCmd(); ke.Handled = true; } };
+        var cmdRow = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(cmdRun, Dock.Right);
+        cmdRow.Children.Add(cmdRun);
+        cmdRow.Children.Add(cmdBox);
+        cmdCard.Children.Add(cmdRow);
+        pageConsole.Children.Add(cmdCard.Parent as UIElement);
+
+        var lastCard = Card(L.T("LATEST RESPONSE // QUICK ACTIONS", "ОСТАННЯ ВІДПОВІДЬ // ШВИДКІ ДІЇ"));
+        lastCard.Children.Add(lastAnswerText);
+        var lastBtns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var repeatBtn = new Button { Content = L.T("Repeat aloud", "Повторити вголос"), Margin = new Thickness(0, 0, 8, 4), BorderBrush = Look.Accent };
+        repeatBtn.Click += (_, _) => main.Engine.RepeatLastAnswer();
+        var copyBtn = new Button { Content = L.T("Copy last answer", "Копіювати відповідь"), Margin = new Thickness(0, 0, 8, 4) };
+        copyBtn.Click += (_, _) => { var m = main.Engine.CopyLastAnswer(); historyNote.Text = m; };
+        var clearHistBtn = new Button { Content = L.T("Clear history", "Очистити історію"), Margin = new Thickness(0, 0, 0, 4), BorderBrush = Look.Line };
+        clearHistBtn.Click += (_, _) => main.Engine.ClearHistory();
+        lastBtns.Children.Add(repeatBtn);
+        lastBtns.Children.Add(copyBtn);
+        lastBtns.Children.Add(clearHistBtn);
+        lastCard.Children.Add(lastBtns);
+        lastCard.Children.Add(historyNote);
+        pageConsole.Children.Add(lastCard.Parent as UIElement);
+
+        var histCard = Card(L.T("TRANSCRIPT // RECENT HISTORY", "ЖУРНАЛ // ОСТАННІ ЗАПИТИ"));
+        histCard.Children.Add(historyList);
+        pageConsole.Children.Add(histCard.Parent as UIElement);
+
+        // ---- Page 1: Core & Vision ----
         var pageCore = new StackPanel();
         if (welcome)
         {
@@ -1205,34 +1647,274 @@ internal sealed class SettingsWindow : Window
             var qSignIn = new Button { Content = L.T("1. Sign in (agy login)", "1. Увійти (agy login)"), Margin = new Thickness(0, 0, 8, 6), BorderBrush = Look.Accent };
             qSignIn.Click += (_, _) => main.LaunchAgyLogin();
             var qVoice = new Button { Content = L.T("2. Setup Local Voice", "2. Налаштувати голос"), Margin = new Thickness(0, 0, 8, 6) };
-            qVoice.Click += (_, _) => ShowPage(2);
+            qVoice.Click += (_, _) => ShowPage(3);
             quickRow.Children.Add(qSignIn);
             quickRow.Children.Add(qVoice);
             setupBanner.Children.Add(quickRow);
             pageCore.Children.Add(setupBanner.Parent as UIElement);
         }
-        var brainCard = Card(L.T("NEURAL CORE // ANTIGRAVITY ACP", "НЕЙРОЯДРО // ANTIGRAVITY ACP"));
+        var brainCard = Card(L.T("NEURAL CORE // MULTI-PROVIDER", "НЕЙРОЯДРО // МУЛЬТИПРОВАЙДЕР"));
+        var provKinds = new[] { ModelKind.Antigravity, ModelKind.Claude, ModelKind.ChatGpt, ModelKind.Local, ModelKind.Api };
+        var provLabels = new[]
+        {
+            L.T("Antigravity (Zero Keys)", "Antigravity (без ключів)"),
+            "Claude Code",
+            "GPT Codex",
+            L.T("Local (LM Studio/Ollama)", "Локальна модель"),
+            L.T("API Key", "API-ключ"),
+        };
+        void SyncProviderPanels()
+        {
+            var k = settings.Model.Kind;
+            agyPanel.Visibility = k == ModelKind.Antigravity ? Visibility.Visible : Visibility.Collapsed;
+            claudePanel.Visibility = k == ModelKind.Claude ? Visibility.Visible : Visibility.Collapsed;
+            codexPanel.Visibility = k == ModelKind.ChatGpt ? Visibility.Visible : Visibility.Collapsed;
+            serverPanel.Visibility = k is ModelKind.Local or ModelKind.Api ? Visibility.Visible : Visibility.Collapsed;
+            localPresetRow.Visibility = k == ModelKind.Local ? Visibility.Visible : Visibility.Collapsed;
+            apiPresetRow.Visibility = k == ModelKind.Api ? Visibility.Visible : Visibility.Collapsed;
+            serverKeyRow.Visibility = k == ModelKind.Api ? Visibility.Visible : Visibility.Collapsed;
+        }
+        brainCard.Children.Add(Chips("provider", provLabels, Math.Max(0, Array.IndexOf(provKinds, settings.Model.Kind)), i =>
+        {
+            var next = provKinds[i];
+            if (settings.Model.Kind == next) return;
+            settings.Model.Kind = next;
+            if (next == ModelKind.Antigravity)
+            {
+                settings.Model.Address = "";
+                settings.Model.Model = AntigravitySession.DefaultFastModel;
+                settings.Model.Strong = AntigravitySession.DefaultStrongModel;
+            }
+            else if (next == ModelKind.Claude)
+            {
+                settings.Model.Address = "";
+                settings.Model.Model = "claude-sonnet-5-5";
+                settings.Model.Strong = "claude-opus-5-5";
+            }
+            else if (next == ModelKind.ChatGpt)
+            {
+                settings.Model.Address = "";
+                settings.Model.Model = CodexSession.DefaultFastModel;
+                settings.Model.Strong = CodexSession.DefaultStrongModel;
+            }
+            else if (next == ModelKind.Local)
+            {
+                if (string.IsNullOrWhiteSpace(settings.Model.Address) || !settings.Model.Address.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase))
+                    settings.Model.Address = "http://localhost:1234/v1";
+                settings.Model.Model = "";
+                settings.Model.Strong = "";
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(settings.Model.Address) || settings.Model.Address.StartsWith("http://localhost", StringComparison.OrdinalIgnoreCase))
+                    settings.Model.Address = "https://generativelanguage.googleapis.com/v1beta/openai";
+                settings.Model.Model = "gemini-2.5-flash";
+                settings.Model.Strong = "";
+            }
+            serverUrlBox.Text = settings.Model.Address;
+            serverFastBox.Text = settings.Model.Model;
+            serverStrongBox.Text = settings.Model.Strong;
+            serverModelPick.Visibility = Visibility.Collapsed;
+            serverFetchNote.Text = "";
+            SyncProviderPanels();
+            main.ReloadModel();
+        }));
+        brainStatus.Margin = new Thickness(0, 8, 0, 0);
         brainCard.Children.Add(brainStatus);
-        brainCard.Children.Add(new TextBlock { Text = L.T("Fast planner model", "Швидка модель планування"), Foreground = Look.Soft, Margin = new Thickness(0, 12, 0, 6) });
+
+        // Antigravity panel
+        agyPanel.Children.Add(new TextBlock { Text = L.T("Fast planner model", "Швидка модель планування"), Foreground = Look.Soft, Margin = new Thickness(0, 12, 0, 6) });
         var fastIdx = Math.Max(0, caps.FastModels.ToList().FindIndex(m => m.Id == settings.Model.Model));
-        brainCard.Children.Add(Chips("fast-model", caps.FastModels.Select(m => m.Label).ToArray(), fastIdx, i =>
+        agyPanel.Children.Add(Chips("fast-model", caps.FastModels.Select(m => m.Label).ToArray(), fastIdx, i =>
         {
             var chosen = caps.FastModels[i].Id;
             if (settings.Model.Model == chosen) return;
             settings.Model.Model = chosen;
             main.ReloadModel();
         }));
-        brainCard.Children.Add(new TextBlock { Text = L.T("Heavy reasoning model (escalation)", "Складна модель (ескалація)"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        agyPanel.Children.Add(new TextBlock { Text = L.T("Heavy reasoning model (escalation)", "Складна модель (ескалація)"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
         var strongIdx = Math.Max(0, caps.StrongModels.ToList().FindIndex(m => m.Id == settings.Model.Strong));
-        brainCard.Children.Add(Chips("strong-model", caps.StrongModels.Select(m => m.Label).ToArray(), strongIdx, i =>
+        agyPanel.Children.Add(Chips("strong-model", caps.StrongModels.Select(m => m.Label).ToArray(), strongIdx, i =>
         {
             var chosen = caps.StrongModels[i].Id;
             if (settings.Model.Strong == chosen) return;
             settings.Model.Strong = chosen;
             main.ReloadModel();
         }));
+        brainCard.Children.Add(agyPanel);
+
+        // Claude Code panel
+        var claudeFast = new[] { "claude-sonnet-5-5", "claude-sonnet-4-6" };
+        var claudeStrong = new[] { "claude-opus-5-5", "claude-opus-4-6" };
+        claudePanel.Children.Add(new TextBlock { Text = L.T("Fast planner model", "Швидка модель"), Foreground = Look.Soft, Margin = new Thickness(0, 12, 0, 6) });
+        claudePanel.Children.Add(Chips("claude-fast", claudeFast, Math.Max(0, Array.IndexOf(claudeFast, settings.Model.Model)), i => { settings.Model.Model = claudeFast[i]; main.ReloadModel(); }));
+        claudePanel.Children.Add(new TextBlock { Text = L.T("Heavy reasoning model", "Складна модель"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        claudePanel.Children.Add(Chips("claude-strong", claudeStrong, Math.Max(0, Array.IndexOf(claudeStrong, settings.Model.Strong)), i => { settings.Model.Strong = claudeStrong[i]; main.ReloadModel(); }));
+        claudePanel.Children.Add(Note(L.T("Uses your local Claude Code login (zero API keys). Strips ANTHROPIC_API_KEY.", "Використовує ваш локальний вхід Claude Code (без API-ключів).")));
+        brainCard.Children.Add(claudePanel);
+
+        // GPT Codex panel
+        var codexFast = new[] { "gpt-5.4-mini", "gpt-5.3-codex" };
+        var codexStrong = new[] { "gpt-5.4", "o3" };
+        codexPanel.Children.Add(new TextBlock { Text = L.T("Fast planner model", "Швидка модель"), Foreground = Look.Soft, Margin = new Thickness(0, 12, 0, 6) });
+        codexPanel.Children.Add(Chips("codex-fast", codexFast, Math.Max(0, Array.IndexOf(codexFast, settings.Model.Model)), i => { settings.Model.Model = codexFast[i]; main.ReloadModel(); }));
+        codexPanel.Children.Add(new TextBlock { Text = L.T("Heavy reasoning model", "Складна модель"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        codexPanel.Children.Add(Chips("codex-strong", codexStrong, Math.Max(0, Array.IndexOf(codexStrong, settings.Model.Strong)), i => { settings.Model.Strong = codexStrong[i]; main.ReloadModel(); }));
+        codexPanel.Children.Add(Note(L.T("Uses your ChatGPT Codex CLI login (npm i -g @openai/codex && codex login). Strips OPENAI_API_KEY.", "Використовує ваш вхід ChatGPT Codex CLI (без API-ключів).")));
+        brainCard.Children.Add(codexPanel);
+
+        // Local / API server panel
+        localPresetRow.Margin = new Thickness(0, 10, 0, 6);
+        var lmBtn = new Button { Content = "LM Studio (:1234)", Margin = new Thickness(0, 0, 8, 0) };
+        lmBtn.Click += (_, _) => { serverUrlBox.Text = "http://localhost:1234/v1"; settings.Model.Address = serverUrlBox.Text; main.ReloadModel(); };
+        var ollamaBtn = new Button { Content = "Ollama (:11434)" };
+        ollamaBtn.Click += (_, _) => { serverUrlBox.Text = "http://localhost:11434/v1"; settings.Model.Address = serverUrlBox.Text; main.ReloadModel(); };
+        localPresetRow.Orientation = Orientation.Horizontal;
+        localPresetRow.Children.Add(lmBtn);
+        localPresetRow.Children.Add(ollamaBtn);
+        serverPanel.Children.Add(localPresetRow);
+
+        apiPresetRow.Margin = new Thickness(0, 10, 0, 6);
+        apiPresetRow.Orientation = Orientation.Horizontal;
+        foreach (var (pName, pAddr, pModel) in new[]
+        {
+            ("Gemini AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+            ("OpenAI", "https://api.openai.com/v1", "gpt-4.1-mini"),
+            ("OpenRouter", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
+        })
+        {
+            var pb = new Button { Content = pName, Margin = new Thickness(0, 0, 8, 0) };
+            pb.Click += (_, _) =>
+            {
+                serverUrlBox.Text = pAddr;
+                serverFastBox.Text = pModel;
+                serverStrongBox.Text = "";
+                settings.Model.Address = pAddr;
+                settings.Model.Model = pModel;
+                settings.Model.Strong = "";
+                serverModelPick.Visibility = Visibility.Collapsed;
+                main.ReloadModel();
+            };
+            apiPresetRow.Children.Add(pb);
+        }
+        serverPanel.Children.Add(apiPresetRow);
+
+        void StyleBox(TextBox tb)
+        {
+            tb.Background = new SolidColorBrush(Color.FromArgb(0x99, 0x05, 0x0B, 0x15));
+            tb.Foreground = Look.Ink;
+            tb.CaretBrush = Look.Accent;
+            tb.BorderBrush = Look.Line;
+            tb.BorderThickness = new Thickness(1);
+            tb.Padding = new Thickness(8, 5, 8, 5);
+            tb.FontFamily = Look.Mono;
+            tb.FontSize = 11;
+        }
+        StyleBox(serverUrlBox);
+        StyleBox(serverFastBox);
+        StyleBox(serverStrongBox);
+        serverUrlBox.Text = settings.Model.Address;
+        serverFastBox.Text = settings.Model.Model;
+        serverStrongBox.Text = settings.Model.Strong;
+
+        serverPanel.Children.Add(new TextBlock { Text = L.T("Server URL (OpenAI-compatible /v1)", "URL сервера (OpenAI-сумісний /v1)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 3) });
+        serverPanel.Children.Add(serverUrlBox);
+
+        var modelRow = new Grid { Margin = new Thickness(0, 8, 0, 0) };
+        modelRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        modelRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+        modelRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var mf = new StackPanel();
+        mf.Children.Add(new TextBlock { Text = L.T("Fast model ID", "Швидка модель"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        mf.Children.Add(serverFastBox);
+        var ms = new StackPanel();
+        ms.Children.Add(new TextBlock { Text = L.T("Strong model ID (optional)", "Складна модель (опційно)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        ms.Children.Add(serverStrongBox);
+        Grid.SetColumn(mf, 0); Grid.SetColumn(ms, 2);
+        modelRow.Children.Add(mf); modelRow.Children.Add(ms);
+        serverPanel.Children.Add(modelRow);
+
+        serverModelPick.SelectionChanged += (_, _) =>
+        {
+            if (fillingServerModels || serverModelPick.SelectedItem is not string chosen) return;
+            serverFastBox.Text = chosen;
+        };
+        serverPanel.Children.Add(serverModelPick);
+
+        serverKeyBox.Background = new SolidColorBrush(Color.FromArgb(0x99, 0x05, 0x0B, 0x15));
+        serverKeyBox.Foreground = Look.Ink;
+        serverKeyBox.CaretBrush = Look.Accent;
+        serverKeyBox.BorderBrush = Look.Line;
+        serverKeyBox.BorderThickness = new Thickness(1);
+        serverKeyBox.Padding = new Thickness(8, 5, 8, 5);
+        serverKeyBox.Width = 260;
+        var saveKeyBtn = new Button { Content = L.T("Save key (DPAPI)", "Зберегти ключ"), Margin = new Thickness(8, 0, 6, 0), BorderBrush = Look.Accent };
+        saveKeyBtn.Click += (_, _) =>
+        {
+            settings.Model.Address = serverUrlBox.Text.Trim();
+            if (settings.Model.KeyName is not { } kn) { serverKeyStatus.Text = L.T("Enter a valid https URL first.", "Введіть коректний https URL."); return; }
+            var secret = serverKeyBox.Password.Trim();
+            if (secret.Length == 0) return;
+            serverKeyBox.Clear();
+            main.SaveProviderKey(kn, secret);
+        };
+        var delKeyBtn = new Button { Content = L.T("Delete key", "Видалити") };
+        delKeyBtn.Click += (_, _) =>
+        {
+            settings.Model.Address = serverUrlBox.Text.Trim();
+            if (settings.Model.KeyName is { } kn) main.DeleteProviderKey(kn);
+        };
+        serverKeyRow.Margin = new Thickness(0, 8, 0, 0);
+        serverKeyRow.Children.Add(new TextBlock { Text = L.T("API key (encrypted with Windows DPAPI, never stored in plaintext)", "API-ключ (шифрується Windows DPAPI)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        var keyWrap = new WrapPanel();
+        keyWrap.Children.Add(serverKeyBox);
+        keyWrap.Children.Add(saveKeyBtn);
+        keyWrap.Children.Add(delKeyBtn);
+        serverKeyRow.Children.Add(keyWrap);
+        serverKeyRow.Children.Add(serverKeyStatus);
+        serverPanel.Children.Add(serverKeyRow);
+
+        var serverActions = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var fetchModelsBtn = new Button { Content = L.T("Fetch models", "Отримати моделі"), Margin = new Thickness(0, 0, 8, 0) };
+        fetchModelsBtn.Click += async (_, _) =>
+        {
+            settings.Model.Address = serverUrlBox.Text.Trim();
+            serverFetchNote.Text = L.T("Fetching /models...", "Завантаження /models...");
+            try
+            {
+                var models = await main.FetchServerModelsAsync();
+                fillingServerModels = true;
+                serverModelPick.Items.Clear();
+                foreach (var m in models) serverModelPick.Items.Add(m);
+                fillingServerModels = false;
+                serverModelPick.Visibility = models.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (models.Count > 0 && string.IsNullOrWhiteSpace(serverFastBox.Text)) serverFastBox.Text = models[0];
+                serverFetchNote.Text = L.T($"Loaded {models.Count} models.", $"Завантажено {models.Count} моделей.");
+            }
+            catch (Exception ex)
+            {
+                fillingServerModels = false;
+                serverFetchNote.Text = ex.Message;
+            }
+        };
+        var applyServerBtn = new Button { Content = L.T("Apply & Check", "Застосувати"), BorderBrush = Look.Accent };
+        applyServerBtn.Click += (_, _) =>
+        {
+            settings.Model.Address = serverUrlBox.Text.Trim();
+            settings.Model.Model = serverFastBox.Text.Trim();
+            settings.Model.Strong = serverStrongBox.Text.Trim();
+            main.ReloadModel();
+        };
+        serverActions.Children.Add(fetchModelsBtn);
+        serverActions.Children.Add(applyServerBtn);
+        serverPanel.Children.Add(serverActions);
+        serverPanel.Children.Add(serverFetchNote);
+        brainCard.Children.Add(serverPanel);
+
+        SyncProviderPanels();
+
         checkBrain.Click += (_, _) => _ = main.Engine.CheckBrain();
-        signInBtn.Click += (_, _) => main.LaunchAgyLogin();
+        signInBtn.Click += (_, _) => main.LaunchProviderLogin();
         getAgyBtn.Click += (_, _) => main.OpenAntigravityInstallPage();
         var brainBtns = new WrapPanel();
         brainBtns.Children.Add(checkBrain);
@@ -1240,8 +1922,8 @@ internal sealed class SettingsWindow : Window
         brainBtns.Children.Add(getAgyBtn);
         brainCard.Children.Add(brainBtns);
         brainCard.Children.Add(Note(L.T(
-            "Autonomous long-task mode keeps the ACP session alive across multi-stage tasks with automatic quota failover between Gemini and Claude pools.",
-            "Автономний режим утримує сесію ACP для складних задач та автоматично перемикається між пулами Gemini і Claude при ліміті квоти.")));
+            "Antigravity stays the zero-key default. Switch anytime to Claude Code, GPT Codex, local LM Studio/Ollama, or your own API key.",
+            "Antigravity залишається за замовчуванням без API-ключів. Можна будь-коли перемкнутись на Claude Code, GPT Codex, LM Studio/Ollama або API-ключ.")));
         pageCore.Children.Add(brainCard.Parent as UIElement);
 
         var visionCard = Card(L.T("OPTICAL VISION & ON-SCREEN HUD", "ОПТИЧНИЙ ЗІР ТА HUD НА ЕКРАНІ"));
@@ -1298,6 +1980,91 @@ internal sealed class SettingsWindow : Window
             "Zero API keys: samples the window locally and only asks Gemini when pixels change. Say \"watch OBS and tell me when the fingers change\" or \"stop watching\".",
             "Без API-ключів: перевіряє вікно локально й запитує Gemini лише при зміні зображення.")));
         pageCore.Children.Add(watchCard.Parent as UIElement);
+
+        // Optional Gemini Live / Duplex SkyDive card
+        var geminiLiveCard = Card(L.T("GEMINI LIVE // SKYDIVE CONTINUOUS AV (OPTIONAL)", "GEMINI LIVE // SKYDIVE АУДІО Й ВІДЕО (ОПЦІЙНО)"));
+        geminiLiveCard.Children.Add(liveStatusText);
+        var capStack = new StackPanel();
+        capStack.Children.Add(liveUserCaption);
+        capStack.Children.Add(liveModelCaption);
+        liveCaptionsBox.Child = capStack;
+        geminiLiveCard.Children.Add(liveCaptionsBox);
+
+        var liveKeyBox = new PasswordBox
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x99, 0x05, 0x0B, 0x15)),
+            Foreground = Look.Ink,
+            CaretBrush = Look.Accent,
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 5, 8, 5),
+            Width = 260,
+        };
+        var saveLiveKeyBtn = new Button { Content = L.T("Save key (DPAPI)", "Зберегти ключ"), Margin = new Thickness(8, 0, 6, 0), BorderBrush = Look.Accent };
+        saveLiveKeyBtn.Click += (_, _) =>
+        {
+            var s = liveKeyBox.Password.Trim();
+            if (s.Length == 0) return;
+            liveKeyBox.Clear();
+            main.SaveLiveApiKey(s);
+        };
+        var delLiveKeyBtn = new Button { Content = L.T("Delete", "Видалити") };
+        delLiveKeyBtn.Click += (_, _) => main.DeleteLiveApiKey();
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Optional Google AI Studio API key (DPAPI-encrypted)", "Опційний ключ Google AI Studio (DPAPI)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 3) });
+        var liveKeyWrap = new WrapPanel();
+        liveKeyWrap.Children.Add(liveKeyBox);
+        liveKeyWrap.Children.Add(saveLiveKeyBtn);
+        liveKeyWrap.Children.Add(delLiveKeyBtn);
+        geminiLiveCard.Children.Add(liveKeyWrap);
+        geminiLiveCard.Children.Add(liveKeyStatus);
+
+        var liveModels = new[] { GeminiLiveClient.Live1Model, GeminiLiveClient.Duplex1Model };
+        var liveModelLabels = new[]
+        {
+            "gemini-live-1 (EN+UA · ~$0.038/min)",
+            "gemini-live-duplex-1 (EN SkyDive · ~$0.105/min)",
+        };
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Live model", "Модель Live"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        geminiLiveCard.Children.Add(Chips("live-model", liveModelLabels, Math.Max(0, Array.IndexOf(liveModels, settings.LiveModel)), i =>
+        {
+            settings.LiveModel = liveModels[i];
+            main.Save();
+        }));
+
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Continuous screen video", "Безперервне відео екрана"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        geminiLiveCard.Children.Add(Chips("live-video", new[] { L.T("On (pixel-diff 1 FPS)", "Увімк. (1 FPS)"), L.T("Audio only", "Лише аудіо") }, settings.LiveVideoEnabled ? 0 : 1, i =>
+        {
+            settings.LiveVideoEnabled = i == 0;
+            main.Save();
+        }));
+
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Voice preset", "Голос"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        var voices = GeminiLiveClient.PresetVoices;
+        geminiLiveCard.Children.Add(Chips("live-voice", voices, Math.Max(0, Array.IndexOf(voices, settings.LiveVoice)), i =>
+        {
+            settings.LiveVoice = voices[i];
+            main.Save();
+        }));
+
+        var capsUsd = new[] { 4.0, 8.0, 10.0 };
+        var capsLabels = new[] { "$4 / mo", "$8 / mo", "$10 / mo" };
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Monthly spend guard", "Ліміт витрат на місяць"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        var capIdx = Math.Max(0, Array.FindIndex(capsUsd, v => Math.Abs(v - settings.LiveMonthlyBudgetUsd) < 0.5));
+        geminiLiveCard.Children.Add(Chips("live-budget", capsLabels, capIdx, i =>
+        {
+            settings.LiveMonthlyBudgetUsd = capsUsd[i];
+            main.Save();
+        }));
+        geminiLiveCard.Children.Add(liveBudgetText);
+
+        var liveBtns = new WrapPanel();
+        liveStartBtn.Click += (_, _) => main.ToggleLiveStream();
+        liveBtns.Children.Add(liveStartBtn);
+        geminiLiveCard.Children.Add(liveBtns);
+        geminiLiveCard.Children.Add(Note(L.T(
+            "Optional feature for Google AI Studio credits. gemini-live-1 auto-suspends during silence ($0 idle) and supports EN+UA. gemini-live-duplex-1 provides full-duplex overlapping SkyDive AV in English and auto-pauses after inactivity.",
+            "Опційна функція для кредитів Google AI Studio. gemini-live-1 не витрачає токени в тиші (EN+UA). gemini-live-duplex-1 дає повний дуплекс SkyDive англійською з автопаузою.")));
+        pageCore.Children.Add(geminiLiveCard.Parent as UIElement);
 
         // ---- Page 1: Voice & Audio ----
         var pageVoice = new StackPanel();
@@ -1367,6 +2134,12 @@ internal sealed class SettingsWindow : Window
             settings.WakeWordGuard = gIds[i];
             main.Save();
         }));
+        guardCard.Children.Add(new TextBlock { Text = L.T("Pause during calls / meetings", "Пауза під час дзвінків / мітингів"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        guardCard.Children.Add(Chips("call-auto-pause", new[] { L.T("On (require \"Jarvis\")", "Увімк. (лише «Джарвіс»)"), L.T("Off", "Вимк.") }, settings.CallAutoPause ? 0 : 1, i =>
+        {
+            settings.CallAutoPause = i == 0;
+            main.Save();
+        }));
         guardCard.Children.Add(mediaPill);
         guardCard.Children.Add(mic);
         guardCard.Children.Add(micPick);
@@ -1375,9 +2148,14 @@ internal sealed class SettingsWindow : Window
             if (fillingMics || micPick.SelectedItem is not ComboBoxItem { Tag: var tag }) return;
             main.SetMic(tag as string);
         };
-        var privacy = new Button { Content = L.T("Windows microphone privacy", "Дозволи мікрофона Windows"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0) };
+        var micBtns = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var refreshMicsBtn = new Button { Content = L.T("Refresh mics", "Оновити мікрофони"), Margin = new Thickness(0, 0, 8, 0) };
+        refreshMicsBtn.Click += (_, _) => RefreshMic();
+        var privacy = new Button { Content = L.T("Windows microphone privacy", "Дозволи мікрофона Windows") };
         privacy.Click += (_, _) => Apps.Shell("ms-settings:privacy-microphone");
-        guardCard.Children.Add(privacy);
+        micBtns.Children.Add(refreshMicsBtn);
+        micBtns.Children.Add(privacy);
+        guardCard.Children.Add(micBtns);
         guardCard.Children.Add(Note(L.T(
             "JARVIS tracks its own spoken output to filter echoes, ducks playback when you speak, and stops mid-sentence on barge-in.",
             "JARVIS фільтрує власну луну з динаміків і миттєво замовкає, коли ви перебиваєте або натискаєте Ctrl+Alt+S.")));
@@ -1481,8 +2259,134 @@ internal sealed class SettingsWindow : Window
         talkCard.Children.Add(stopComboText);
         pageInput.Children.Add(talkCard.Parent as UIElement);
 
-        // ---- Page 3: Memory & Playbooks ----
+        // ---- Page 4: Brain, Instructions, To-Do, Tutorial Importer, Memory & Playbooks ----
         var pageMem = new StackPanel();
+
+        var instrCard = Card(L.T("CUSTOM INSTRUCTIONS // PC RULES", "ВЛАСНІ ІНСТРУКЦІЇ // ПРАВИЛА ПК"));
+        var instrBox = GlassTextBox("", multiLine: true, minHeight: 74);
+        instrBox.Text = main.Engine.CustomInstructions;
+        instrCard.Children.Add(instrBox);
+        var saveInstrBtn = new Button { Content = L.T("Save instructions", "Зберегти інструкції"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0), BorderBrush = Look.Accent };
+        saveInstrBtn.Click += (_, _) =>
+        {
+            main.Engine.SaveCustomInstructions(instrBox.Text);
+            instrStatus.Text = L.T("Saved. Active for all new requests.", "Збережено. Діє для нових запитів.");
+            instrStatus.Foreground = Look.Good;
+        };
+        instrCard.Children.Add(saveInstrBtn);
+        instrCard.Children.Add(instrStatus);
+        instrCard.Children.Add(Note(L.T(
+            "Tell JARVIS how you like things done (preferred browser, folders, language tone, app rules). Max 2000 chars.",
+            "Опишіть власні правила роботи JARVIS (браузер, папки, стиль відповідей). До 2000 символів.")));
+        pageMem.Children.Add(instrCard.Parent as UIElement);
+
+        var todoCard = Card(L.T("TO-DO LIST // TASKS", "СПИСОК СПРАВ // ЗАДАЧІ"));
+        var todoInput = GlassTextBox("", multiLine: false);
+        var todoAddBtn = new Button { Content = L.T("Add", "Додати"), Margin = new Thickness(8, 0, 0, 0), BorderBrush = Look.Accent };
+        void SubmitTodo()
+        {
+            var t = todoInput.Text.Trim();
+            if (t.Length == 0) return;
+            todoInput.Clear();
+            main.Engine.AddTodo(t);
+        }
+        todoAddBtn.Click += (_, _) => SubmitTodo();
+        todoInput.KeyDown += (_, ke) => { if (ke.Key == Key.Enter) { SubmitTodo(); ke.Handled = true; } };
+        var todoRow = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
+        DockPanel.SetDock(todoAddBtn, Dock.Right);
+        todoRow.Children.Add(todoAddBtn);
+        todoRow.Children.Add(todoInput);
+        todoCard.Children.Add(todoRow);
+        todoCard.Children.Add(todoList);
+        var clearTodosBtn = new Button { Content = L.T("Clear completed", "Прибрати виконані"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0), BorderBrush = Look.Line };
+        clearTodosBtn.Click += (_, _) => main.Engine.ClearCompletedTodos();
+        todoCard.Children.Add(clearTodosBtn);
+        pageMem.Children.Add(todoCard.Parent as UIElement);
+
+        var tutCard = Card(L.T("TUTORIAL IMPORTER // PHOTO & VIDEO → PLAYBOOK", "ІМПОРТ ТУТОРІАЛІВ // ФОТО Й ВІДЕО → ПЛЕЙБУК"));
+        var tutAppBox = GlassTextBox("", multiLine: false);
+        var tutGoalBox = GlassTextBox("", multiLine: false);
+        var tutForm = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+        tutForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) });
+        tutForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+        tutForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var appWrap = new StackPanel();
+        appWrap.Children.Add(new TextBlock { Text = L.T("App name", "Назва програми"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        appWrap.Children.Add(tutAppBox);
+        var goalWrap = new StackPanel();
+        goalWrap.Children.Add(new TextBlock { Text = L.T("Optional goal / workflow", "Ціль / опис (опційно)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        goalWrap.Children.Add(tutGoalBox);
+        Grid.SetColumn(appWrap, 0);
+        Grid.SetColumn(goalWrap, 2);
+        tutForm.Children.Add(appWrap);
+        tutForm.Children.Add(goalWrap);
+        tutCard.Children.Add(tutForm);
+
+        tutorialFilesText.Text = L.T("Drop screenshots (PNG/JPG/WEBP) or a screen recording (MP4/MOV/MKV) here", "Перетягніть скріншоти (PNG/JPG/WEBP) або запис екрана (MP4/MOV/MKV)");
+        var dropZone = new Border
+        {
+            AllowDrop = true,
+            Background = new SolidColorBrush(Color.FromArgb(0x55, 0x05, 0x0B, 0x15)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(14, 16, 14, 16),
+            Child = tutorialFilesText,
+        };
+        void SetTutorialFiles(IEnumerable<string> paths)
+        {
+            tutorialFiles.Clear();
+            foreach (var p in paths.Where(f => TutorialImporter.IsImage(f) || TutorialImporter.IsVideo(f)).Take(6))
+                tutorialFiles.Add(p);
+            tutorialFilesText.Text = tutorialFiles.Count == 0
+                ? L.T("No supported media selected (PNG/JPG/WEBP/MP4/MOV/MKV).", "Немає підтримуваних файлів.")
+                : string.Join(" · ", tutorialFiles.Select(System.IO.Path.GetFileName));
+        }
+        dropZone.PreviewDragOver += (_, e) => { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
+        dropZone.Drop += (_, e) =>
+        {
+            if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
+                SetTutorialFiles(files);
+        };
+        tutCard.Children.Add(dropZone);
+        var tutBtns = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var browseBtn = new Button { Content = L.T("Browse files", "Вибрати файли"), Margin = new Thickness(0, 0, 8, 0) };
+        browseBtn.Click += (_, _) =>
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Multiselect = true,
+                Filter = "Screenshots & Videos|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.mp4;*.mov;*.mkv;*.webm;*.avi;*.wmv|All files|*.*",
+            };
+            if (dlg.ShowDialog(this) == true) SetTutorialFiles(dlg.FileNames);
+        };
+        var extractBtn = new Button { Content = L.T("Extract Playbook", "Створити плейбук"), BorderBrush = Look.Accent };
+        extractBtn.Click += async (_, _) =>
+        {
+            extractBtn.IsEnabled = false;
+            tutorialStatus.Foreground = Look.Soft;
+            try
+            {
+                var prog = new Progress<string>(msg => Dispatcher.BeginInvoke(() => tutorialStatus.Text = msg));
+                var rules = await main.Engine.ImportTutorialAsync(tutorialFiles.ToArray(), tutAppBox.Text, tutGoalBox.Text, prog, CancellationToken.None);
+                tutorialStatus.Foreground = rules.Count > 0 ? Look.Good : Look.Warn;
+            }
+            catch (Exception ex)
+            {
+                tutorialStatus.Text = ex.Message;
+                tutorialStatus.Foreground = Look.Warn;
+            }
+            finally { extractBtn.IsEnabled = true; Refresh(); }
+        };
+        tutBtns.Children.Add(browseBtn);
+        tutBtns.Children.Add(extractBtn);
+        tutCard.Children.Add(tutBtns);
+        tutCard.Children.Add(tutorialStatus);
+        tutCard.Children.Add(Note(L.T(
+            "Gemini analyzes 6 keyframes from your recording (or screenshots) and saves adaptive shortcuts & workflow steps into the app's Playbook.",
+            "Gemini аналізує 6 кадрів із відео (або скріншоти) і зберігає адаптивні кроки у плейбук програми.")));
+        pageMem.Children.Add(tutCard.Parent as UIElement);
+
         var memCard = Card(L.T("MEMORY // PERSISTENT CONTEXT & RECALL", "ПАМ'ЯТЬ // КОНТЕКСТ І СПОГАДИ"));
         memCard.Children.Add(Chips("memory", new[] { L.T("Enabled (session + saved facts)", "Увімк. (сесія + факти)"), L.T("Off (stateless)", "Вимкнено") }, settings.MemoryEnabled ? 0 : 1, i =>
         {
@@ -1540,7 +2444,187 @@ internal sealed class SettingsWindow : Window
             "Окремі файли для кожної програми: підставляються лише коли ця програма активна.")));
         pageMem.Children.Add(playbookCard.Parent as UIElement);
 
-        // ---- Page 4: Appearance (Liquid Glass & Circuit Animations) ----
+        // ---- Page 5: Timers & Task Scheduler ----
+        var pageSched = new StackPanel();
+        var newSchedCard = Card(L.T("NEW TIMER, REMINDER OR SCHEDULED TASK", "НОВИЙ ТАЙМЕР, НАГАДУВАННЯ АБО ЗАДАЧА"));
+        bool schedIsDirective = false;
+        var schedRec = ScheduleRecurrence.Once;
+        newSchedCard.Children.Add(new TextBlock { Text = L.T("Type", "Тип"), Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 5) });
+        newSchedCard.Children.Add(Chips("sched-kind", new[] { L.T("Reminder / Alarm", "Нагадування / будильник"), L.T("Auto-Directive (runs JARVIS)", "Авто-команда JARVIS") }, 0, i => schedIsDirective = i == 1));
+        newSchedCard.Children.Add(new TextBlock { Text = L.T("Recurrence", "Повторення"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 5) });
+        var recOrder = new[] { ScheduleRecurrence.Once, ScheduleRecurrence.Daily, ScheduleRecurrence.Weekdays, ScheduleRecurrence.IntervalMinutes, ScheduleRecurrence.Cron };
+        newSchedCard.Children.Add(Chips("sched-rec", new[] { L.T("Once", "Одноразово"), L.T("Daily", "Щодня"), L.T("Weekdays", "Будні"), L.T("Every N min", "Кожні N хв"), "Cron" }, 0, i => schedRec = recOrder[i]));
+
+        var schedWhenBox = GlassTextBox("", multiLine: false);
+        var schedMsgBox = GlassTextBox("", multiLine: false);
+        var schedGrid = new Grid { Margin = new Thickness(0, 10, 0, 8) };
+        schedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
+        schedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+        schedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var whenWrap = new StackPanel();
+        whenWrap.Children.Add(new TextBlock { Text = L.T("When (10m / 09:00 / cron)", "Коли (10m / 09:00 / cron)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        whenWrap.Children.Add(schedWhenBox);
+        var msgWrap = new StackPanel();
+        msgWrap.Children.Add(new TextBlock { Text = L.T("Message or directive", "Текст або команда"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 3) });
+        msgWrap.Children.Add(schedMsgBox);
+        Grid.SetColumn(whenWrap, 0);
+        Grid.SetColumn(msgWrap, 2);
+        schedGrid.Children.Add(whenWrap);
+        schedGrid.Children.Add(msgWrap);
+        newSchedCard.Children.Add(schedGrid);
+
+        var schedBtns = new WrapPanel();
+        var addSchedBtn = new Button { Content = L.T("Add schedule", "Додати в розклад"), Margin = new Thickness(0, 0, 8, 0), BorderBrush = Look.Accent };
+        addSchedBtn.Click += (_, _) =>
+        {
+            var payload = schedMsgBox.Text.Trim();
+            var whenRaw = schedWhenBox.Text.Trim();
+            if (payload.Length == 0 || whenRaw.Length == 0)
+            {
+                schedFeedback.Text = L.T("Enter both time/schedule and message.", "Вкажіть час і текст.");
+                schedFeedback.Foreground = Look.Warn;
+                return;
+            }
+            var nowLocal = DateTimeOffset.Now;
+            var kind = schedIsDirective ? ScheduleKind.Directive : ScheduleKind.Reminder;
+            ScheduledItem? built = null;
+            if (schedRec == ScheduleRecurrence.Cron)
+            {
+                if (CronParser.NextOccurrence(whenRaw, nowLocal) is { } next)
+                    built = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], Native.Prefix(payload, 80), kind, schedRec, next.ToUniversalTime(), 0, null, whenRaw, payload, true, DateTimeOffset.UtcNow);
+            }
+            else if (schedRec == ScheduleRecurrence.IntervalMinutes)
+            {
+                if ((int.TryParse(whenRaw, out var m) && m >= 1) || (ScheduleParser.TryParseDuration(whenRaw, out var iv, out _) && (m = Math.Max(1, (int)Math.Ceiling(iv.TotalMinutes))) >= 1))
+                    built = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], Native.Prefix(payload, 80), kind, schedRec, DateTimeOffset.UtcNow.AddMinutes(m), m, null, null, payload, true, DateTimeOffset.UtcNow);
+            }
+            else if (schedRec is ScheduleRecurrence.Daily or ScheduleRecurrence.Weekdays)
+            {
+                if (ScheduleParser.TryParseTimeOfDay(whenRaw, out var tod))
+                {
+                    var next = ScheduleParser.NextTimeOfDay(nowLocal, tod, weekdaysOnly: schedRec == ScheduleRecurrence.Weekdays);
+                    built = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], Native.Prefix(payload, 80), kind, schedRec, next.ToUniversalTime(), 0, $"{tod.Hours:00}:{tod.Minutes:00}", null, payload, true, DateTimeOffset.UtcNow);
+                }
+            }
+            else
+            {
+                if (ScheduleParser.TryParseDuration(whenRaw, out var span, out _))
+                    built = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], Native.Prefix(payload, 80), schedIsDirective ? ScheduleKind.Directive : ScheduleKind.Timer, ScheduleRecurrence.Once, (nowLocal + span).ToUniversalTime(), 0, null, null, payload, true, DateTimeOffset.UtcNow);
+                else if (ScheduleParser.TryParseTimeOfDay(whenRaw, out var tod))
+                {
+                    var next = ScheduleParser.NextTimeOfDay(nowLocal, tod);
+                    built = new ScheduledItem(Guid.NewGuid().ToString("N")[..10], Native.Prefix(payload, 80), schedIsDirective ? ScheduleKind.Directive : ScheduleKind.Alarm, ScheduleRecurrence.Once, next.ToUniversalTime(), 0, $"{tod.Hours:00}:{tod.Minutes:00}", null, payload, true, DateTimeOffset.UtcNow);
+                }
+            }
+            if (built is null)
+            {
+                schedFeedback.Text = L.T("Invalid time. Examples: 10m, 09:00, 30, or 0 9 * * 1-5.", "Невірний формат. Приклади: 10m, 09:00, 30, або 0 9 * * 1-5.");
+                schedFeedback.Foreground = Look.Warn;
+                return;
+            }
+            main.Engine.AddSchedule(built);
+            schedWhenBox.Clear();
+            schedMsgBox.Clear();
+            schedFeedback.Text = L.T($"Scheduled for {TimeZoneInfo.ConvertTime(built.NextRunUtc, TimeZoneInfo.Local):yyyy-MM-dd HH:mm}.", $"Заплановано на {TimeZoneInfo.ConvertTime(built.NextRunUtc, TimeZoneInfo.Local):yyyy-MM-dd HH:mm}.");
+            schedFeedback.Foreground = Look.Good;
+        };
+        var testChimeBtn = new Button { Content = L.T("Test chime", "Тест сигналу") };
+        testChimeBtn.Click += (_, _) => Chime.Play(subtle: false);
+        schedBtns.Children.Add(addSchedBtn);
+        schedBtns.Children.Add(testChimeBtn);
+        newSchedCard.Children.Add(schedBtns);
+        newSchedCard.Children.Add(schedFeedback);
+        pageSched.Children.Add(newSchedCard.Parent as UIElement);
+
+        var activeSchedCard = Card(L.T("ACTIVE TIMERS & SCHEDULES", "АКТИВНІ ТАЙМЕРИ ТА РОЗКЛАД"));
+        activeSchedCard.Children.Add(scheduleList);
+        activeSchedCard.Children.Add(Note(L.T(
+            "Also works by voice with zero delay: \"set a timer for 10 minutes\", \"remind me at 18:30 to call mom\", \"таймер на 5 хвилин\".",
+            "Працює миттєво голосом: «таймер на 10 хвилин», «нагадай о 18:30 подзвонити мамі», «будильник на 7:30».")));
+        pageSched.Children.Add(activeSchedCard.Parent as UIElement);
+
+        // ---- Page 6: Connectors, MCP Bridge, Live App Tracking & HUD Widget ----
+        var pageConn = new StackPanel();
+        var mcpCard = Card(L.T("AGY CONNECTORS & MCP BRIDGE", "КОНЕКТОРИ AGY ТА MCP-МІСТ"));
+        mcpCard.Children.Add(Chips("mcp-enabled", new[] { L.T("Enabled (reuse AGY MCPs)", "Увімк. (MCP з AGY)"), L.T("Off (GUI only)", "Вимк. (лише GUI)") }, settings.McpEnabled ? 0 : 1, i =>
+        {
+            settings.McpEnabled = i == 0;
+            main.Save();
+        }));
+        var refreshConnBtn = new Button { Content = L.T("Refresh connectors", "Оновити конектори"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 8) };
+        refreshConnBtn.Click += (_, _) => main.Engine.RefreshConnectors();
+        mcpCard.Children.Add(refreshConnBtn);
+        mcpCard.Children.Add(new TextBlock { Text = L.T("CONNECTED", "ПІДКЛЮЧЕНІ"), FontFamily = Look.Mono, FontSize = 10, FontWeight = FontWeights.Bold, Foreground = Look.Good, Margin = new Thickness(0, 2, 0, 4) });
+        mcpCard.Children.Add(connectedConnectorsList);
+        mcpCard.Children.Add(new TextBlock { Text = L.T("RECOMMENDED / AVAILABLE", "РЕКОМЕНДОВАНІ / ДОСТУПНІ"), FontFamily = Look.Mono, FontSize = 10, FontWeight = FontWeights.Bold, Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 4) });
+        mcpCard.Children.Add(availableConnectorsList);
+        mcpCard.Children.Add(Note(L.T(
+            "Reuses your already-authenticated Antigravity plugins & MCP servers (no extra API keys). Read calls run silently; mutating actions ask confirmation in Confirm mode.",
+            "Використовує вже підключені плагіни та MCP у вашому Antigravity без додаткових API-ключів.")));
+        pageConn.Children.Add(mcpCard.Parent as UIElement);
+
+        var liveCard = Card(L.T("LIVE APP TRACKING // NOTIFICATIONS", "LIVE-МОНІТОРИНГ // СПОВІЩЕННЯ"));
+        liveCard.Children.Add(Chips("live-notif", new[] { L.T("On (Windows toast watcher)", "Увімк. (сповіщення Windows)"), L.T("Off", "Вимк.") }, settings.LiveNotifEnabled ? 0 : 1, i =>
+        {
+            settings.LiveNotifEnabled = i == 0;
+            main.Save();
+            main.Engine.SetLiveNotificationsEnabled(settings.LiveNotifEnabled);
+        }));
+        liveCard.Children.Add(new TextBlock { Text = L.T("Spoken announcements", "Голосові оголошення"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 5) });
+        var alertModes = new[] { "off", "messages", "all" };
+        liveCard.Children.Add(Chips("live-alerts-mode", new[] { L.T("Off (silent feed)", "Вимк. (тихо)"), L.T("Messages (TG/Gmail/Discord)", "Повідомлення (TG/Gmail/Discord)"), L.T("All apps", "Усі програми") }, Math.Max(0, Array.IndexOf(alertModes, settings.LiveAlertsMode)), i =>
+        {
+            settings.LiveAlertsMode = alertModes[i];
+            main.Save();
+        }));
+        var notifBtns = new WrapPanel { Margin = new Thickness(0, 8, 0, 8) };
+        var readNotifBtn = new Button { Content = L.T("Read latest aloud", "Озвучити останні"), Margin = new Thickness(0, 0, 8, 0), BorderBrush = Look.Accent };
+        readNotifBtn.Click += (_, _) => main.Engine.ReadLatestNotifications();
+        var clearNotifBtn = new Button { Content = L.T("Clear feed", "Очистити") };
+        clearNotifBtn.Click += (_, _) => main.Engine.ClearNotifications();
+        notifBtns.Children.Add(readNotifBtn);
+        notifBtns.Children.Add(clearNotifBtn);
+        liveCard.Children.Add(notifBtns);
+        liveCard.Children.Add(notifFeedList);
+        pageConn.Children.Add(liveCard.Parent as UIElement);
+
+        var hudCard = Card(L.T("DESKTOP HUD STATUS WIDGET", "НАСТІЛЬНИЙ HUD-ВІДЖЕТ СТАТУСУ"));
+        widgetToggleBtn.Click += (_, _) => main.ToggleHudWidget();
+        hudCard.Children.Add(widgetToggleBtn);
+        var pinKeyBox = GlassTextBox("", multiLine: false);
+        var pinValBox = GlassTextBox("", multiLine: false);
+        var pinGrid = new Grid { Margin = new Thickness(0, 10, 0, 6) };
+        pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(140) });
+        pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        pinGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var pkWrap = new StackPanel();
+        pkWrap.Children.Add(new TextBlock { Text = L.T("Label", "Назва"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft });
+        pkWrap.Children.Add(pinKeyBox);
+        var pvWrap = new StackPanel();
+        pvWrap.Children.Add(new TextBlock { Text = L.T("Value", "Значення"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft });
+        pvWrap.Children.Add(pinValBox);
+        var pinBtn = new Button { Content = L.T("Pin to HUD", "Закріпити"), VerticalAlignment = VerticalAlignment.Bottom };
+        pinBtn.Click += (_, _) =>
+        {
+            var k = pinKeyBox.Text.Trim();
+            var v = pinValBox.Text.Trim();
+            if (k.Length == 0) return;
+            main.Engine.PinWidget(k, v);
+            main.SetHudWidgetVisible(true);
+            pinKeyBox.Clear();
+            pinValBox.Clear();
+        };
+        Grid.SetColumn(pkWrap, 0); Grid.SetColumn(pvWrap, 2); Grid.SetColumn(pinBtn, 4);
+        pinGrid.Children.Add(pkWrap); pinGrid.Children.Add(pvWrap); pinGrid.Children.Add(pinBtn);
+        hudCard.Children.Add(pinGrid);
+        hudCard.Children.Add(Note(L.T(
+            "Draggable, always-on-top Liquid-Glass widget (excluded from screenshots via WDA_EXCLUDEFROMCAPTURE). Say \"show widget\" or \"hide widget\" anytime.",
+            "Перетягуваний прозорий віджет (невидимий на скріншотах). Скажіть «покажи віджет» або «сховай віджет».")));
+        pageConn.Children.Add(hudCard.Parent as UIElement);
+
+        // ---- Page 7: Appearance (Liquid Glass & Circuit Animations) ----
         var pageLook = new StackPanel();
         var glassCard = Card(L.T("LIQUID GLASS // TRANSPARENCY", "РІДКЕ СКЛО // ПРОЗОРІСТЬ"));
         var readoutRow = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
@@ -1625,6 +2709,35 @@ internal sealed class SettingsWindow : Window
             "Легкі електричні імпульси пробігають по доріжках плати. Автоматично зупиняються, коли вікно приховане.")));
         pageLook.Children.Add(animCard.Parent as UIElement);
 
+        var themeCard = Card(L.T("HOLOGRAM CORE // COLOR PROFILE", "ГОЛОГРАФІЧНЕ ЯДРО // КОЛІРНИЙ ПРОФІЛЬ"));
+        var themeIds = new[] { "stark", "gold", "cyan", "emerald" };
+        var themeLabels = new[]
+        {
+            L.T("Stark Cyan + Gold", "Старк (Бірюза + Золото)"),
+            L.T("MCU Classic Gold", "Класичне золото"),
+            L.T("Arc Reactor Cyan", "Реактор (Бірюза)"),
+            L.T("Stealth Emerald", "Смарагд"),
+        };
+        themeCard.Children.Add(Chips("hud-theme", themeLabels, Math.Max(0, Array.IndexOf(themeIds, settings.HudTheme)), i =>
+        {
+            settings.HudTheme = themeIds[i];
+            main.ApplyAppearance();
+            main.Save();
+        }));
+        var previewHudBtn = new Button
+        {
+            Content = L.T("Preview Holographic Speech HUD", "Переглянути голосовий HUD"),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 10, 0, 0),
+            BorderBrush = Look.Accent,
+        };
+        previewHudBtn.Click += (_, _) => main.PreviewSpeechHud();
+        themeCard.Children.Add(previewHudBtn);
+        themeCard.Children.Add(Note(L.T(
+            "Changes the holographic AI orb, reactive speech waveform, and Stark corner reticles across the floating speech popup, Command Deck, Directive Console, and HUD widget.",
+            "Змінює колір голографічного ядра, хвилі мовлення та кутових міток у всіх вікнах J.A.R.V.I.S.")));
+        pageLook.Children.Add(themeCard.Parent as UIElement);
+
         // ---- Page 5: System & Safety ----
         var pageSys = new StackPanel();
         var bootCard = Card(L.T("STARTUP & SYSTEM", "ЗАПУСК ТА СИСТЕМА"));
@@ -1673,10 +2786,13 @@ internal sealed class SettingsWindow : Window
             "Перевіряє jurast17/JARVIS на GitHub Releases із перевіркою SHA-256 та оновлює програму автоматично.")));
         pageSys.Children.Add(updCard.Parent as UIElement);
 
+        pages.Add(pageConsole);
         pages.Add(pageCore);
         pages.Add(pageVoice);
         pages.Add(pageInput);
         pages.Add(pageMem);
+        pages.Add(pageSched);
+        pages.Add(pageConn);
         pages.Add(pageLook);
         pages.Add(pageSys);
 
@@ -1747,7 +2863,8 @@ internal sealed class SettingsWindow : Window
         };
         ShowPage(ActiveTabIndex);
         UpdateTransparencyReadout(settings.UiTransparency);
-        ApplyAppearance(settings.UiTransparency, settings.UiAnimations);
+        ApplyAppearance(settings.UiTransparency, settings.UiAnimations, settings.HudTheme);
+        IsVisibleChanged += (_, _) => SyncDeckTimer();
         SourceInitialized += (_, _) =>
         {
             lastTranslucent = settings.UiTransparency > 0;
@@ -1757,8 +2874,10 @@ internal sealed class SettingsWindow : Window
         Closed += (_, _) =>
         {
             if (main.Updater is not null) main.Updater.Changed -= onUpdaterChanged;
+            deckTimer.Stop();
             speech.Detach();
             circuitCanvas.SetAnimationsEnabled(false);
+            headerOrb.SelfAnimate = false;
             if (transparencyDirty) { transparencyDirty = false; main.Save(); }
         };
         RefreshMic();
@@ -1770,7 +2889,7 @@ internal sealed class SettingsWindow : Window
         transparencyReadout.Text = $"{pct}%  ·  {L.TransparencyLabel(pct)}";
     }
 
-    public void ApplyAppearance(int transparency, bool animations)
+    public void ApplyAppearance(int transparency, bool animations, string hudTheme = "stark")
     {
         var clamped = Math.Clamp(transparency, 0, 100);
         var translucent = clamped > 0;
@@ -1792,12 +2911,14 @@ internal sealed class SettingsWindow : Window
         footer.Background = chrome;
         topSpecularLine.Opacity = clamped == 0 ? 0.25 : 0.45 + (clamped / 100.0) * 0.55;
 
+        var reticleColor = HudChrome.AccentColorForTheme(hudTheme);
         var cardBg = Look.CardBrush(clamped);
         var cardRim = Look.CardBorderBrush(clamped);
         for (int i = 0; i < glassCards.Count; i++)
         {
             glassCards[i].Background = cardBg;
             glassCards[i].BorderBrush = cardRim;
+            glassCards[i].SetReticleStyle(reticleColor, 0.72, 10);
         }
         pillBadge.BorderBrush = cardRim;
         var pvAlpha = (byte)Math.Round(0xDC + (clamped / 100.0) * (0x90 - 0xDC));
@@ -1806,22 +2927,22 @@ internal sealed class SettingsWindow : Window
         circuitCanvas.SetTransparency(clamped);
         circuitCanvas.SetAnimationsEnabled(animations);
 
-        if (animations)
+        headerOrb.SetState(main.Engine.Speaking ? HologramMode.Speaking : HologramMode.Idle, hudTheme, animations);
+        headerOrb.SelfAnimate = animations;
+        deckOrb.SetState(HologramMode.Idle, hudTheme, animations);
+        deckWave.SetState(HologramMode.Idle, hudTheme, animations);
+        if (animations && IsVisible && ActiveTabIndex == 0)
         {
-            var anim = new DoubleAnimation(0.45, 0.95, TimeSpan.FromSeconds(2.6))
-            {
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
-            };
-            headerReactorRing.BeginAnimation(OpacityProperty, anim);
+            deckLastTick = DateTime.UtcNow;
+            if (!deckTimer.IsEnabled) deckTimer.Start();
         }
         else
         {
-            headerReactorRing.BeginAnimation(OpacityProperty, null);
-            headerReactorRing.Opacity = 0.85;
+            deckTimer.Stop();
         }
     }
+
+    public void RefreshMics() => RefreshMic();
 
     private void RefreshMic()
     {
@@ -1832,7 +2953,7 @@ internal sealed class SettingsWindow : Window
         try
         {
             micPick.Items.Clear();
-            micPick.Items.Add(new ComboBoxItem { Content = L.T("Windows default", "Системний за замовчуванням"), Tag = null });
+            micPick.Items.Add(new ComboBoxItem { Content = L.T("Windows default (auto-switches headphones)", "Системний за замовчуванням (авто-навушники)"), Tag = null });
             foreach (var d in devices) micPick.Items.Add(new ComboBoxItem { Content = d.Name, Tag = d.Id });
             var saved = main.Settings.MicDevice;
             var at = saved is null ? 0 : micPick.Items.Cast<ComboBoxItem>().ToList().FindIndex(i => i.Tag as string == saved);
@@ -1849,16 +2970,27 @@ internal sealed class SettingsWindow : Window
     private StackPanel Card(string head)
     {
         var inner = new StackPanel();
-        inner.Children.Add(new TextBlock
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 9) };
+        titleRow.Children.Add(new Border
+        {
+            Width = 3,
+            Height = 12,
+            CornerRadius = new CornerRadius(1.5),
+            Background = Look.Accent,
+            Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        titleRow.Children.Add(new TextBlock
         {
             Text = head,
             FontFamily = Look.Mono,
             FontWeight = FontWeights.Bold,
             FontSize = 11,
             Foreground = Look.Accent,
-            Margin = new Thickness(0, 0, 0, 8),
+            VerticalAlignment = VerticalAlignment.Center,
         });
-        var border = new Border
+        inner.Children.Add(titleRow);
+        var border = new HudGlassCard
         {
             Background = Look.Card,
             BorderBrush = Look.SpecularBorder,
@@ -1870,6 +3002,27 @@ internal sealed class SettingsWindow : Window
         };
         glassCards.Add(border);
         return inner;
+    }
+
+    private static TextBox GlassTextBox(string placeholder, bool multiLine, double minHeight = 0)
+    {
+        var tb = new TextBox
+        {
+            Foreground = Look.Ink,
+            Background = new SolidColorBrush(Color.FromArgb(0x99, 0x05, 0x0C, 0x18)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            CaretBrush = Look.Accent,
+            FontFamily = Look.Font,
+            FontSize = 12,
+            Padding = new Thickness(9, 6, 9, 6),
+            ToolTip = string.IsNullOrEmpty(placeholder) ? null : placeholder,
+            AcceptsReturn = multiLine,
+            TextWrapping = multiLine ? TextWrapping.Wrap : TextWrapping.NoWrap,
+            VerticalScrollBarVisibility = multiLine ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled,
+        };
+        if (minHeight > 0) tb.MinHeight = minHeight;
+        return tb;
     }
 
     public static TextBlock Note(string t) => new() { Text = t, Foreground = Look.Soft, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
@@ -1897,9 +3050,82 @@ internal sealed class SettingsWindow : Window
         statusPill.Text = e.BrainReady ? L.T("ONLINE", "ОНЛАЙН") : e.BrainChecking ? L.T("SYNCING", "СИНХР.") : L.T("OFFLINE", "ОФЛАЙН");
         statusPill.Foreground = e.BrainReady ? Look.Good : e.BrainChecking ? Look.Accent : Look.Warn;
         checkBrain.IsEnabled = !e.BrainChecking;
-        var hasAgy = AntigravitySession.Executable() is not null;
-        signInBtn.Visibility = hasAgy && !e.BrainReady ? Visibility.Visible : Visibility.Collapsed;
-        getAgyBtn.Visibility = !hasAgy ? Visibility.Visible : Visibility.Collapsed;
+        var kind = main.Settings.Model.Kind;
+        var hasCli = kind switch
+        {
+            ModelKind.Antigravity => AntigravitySession.Executable() is not null,
+            ModelKind.Claude => ClaudeSession.Executable() is not null,
+            ModelKind.ChatGpt => CodexSession.Executable() is not null,
+            _ => true,
+        };
+        signInBtn.Content = kind switch
+        {
+            ModelKind.Claude => L.T("Sign in (claude)", "Увійти (claude)"),
+            ModelKind.ChatGpt => L.T("Sign in (codex login)", "Увійти (codex login)"),
+            _ => L.T("Sign in (agy login)", "Увійти (agy login)"),
+        };
+        signInBtn.Visibility = kind is ModelKind.Antigravity or ModelKind.Claude or ModelKind.ChatGpt && hasCli && !e.BrainReady
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        getAgyBtn.Visibility = kind == ModelKind.Antigravity && !hasCli ? Visibility.Visible : Visibility.Collapsed;
+        if (kind == ModelKind.Api && main.Settings.Model.KeyName is { } kn)
+        {
+            serverKeyStatus.Text = main.Secrets.Has(kn)
+                ? L.T($"Key saved in Windows DPAPI for {kn}.", $"Ключ збережено в DPAPI для {kn}.")
+                : L.T($"No key saved for {kn}.", $"Ключ для {kn} ще не збережено.");
+            serverKeyStatus.Foreground = main.Secrets.Has(kn) ? Look.Good : Look.Soft;
+        }
+
+        // Gemini Live status & budget meter
+        var liveActive = main.LiveStreamActive;
+        var liveConn = main.LiveStreamConnecting;
+        var hasLiveKey = main.Secrets.HasGeminiLiveKey();
+        headerLiveBtn.Visibility = hasLiveKey || liveActive || liveConn ? Visibility.Visible : Visibility.Collapsed;
+        headerLiveBtn.Content = liveActive ? L.T("Stop Live", "Стоп Live") : liveConn ? "..." : "Live";
+        headerLiveBtn.BorderBrush = liveActive ? Look.Warn : Look.Accent;
+        liveStartBtn.Content = liveActive ? L.T("Stop Live Stream", "Зупинити Live Stream") : liveConn ? L.T("Connecting...", "Підключення...") : L.T("Start Live Stream", "Запустити Live Stream");
+        liveStartBtn.IsEnabled = !liveConn && (hasLiveKey || liveActive);
+        liveStartBtn.BorderBrush = liveActive ? Look.Warn : Look.Accent;
+        liveStatusText.Text = liveActive || liveConn
+            ? (main.LiveStream?.StatusText ?? "LIVE")
+            : (hasLiveKey ? L.T("Ready — click Start Live Stream.", "Готово — натисніть Запустити Live Stream.") : L.T("Save an optional Google AI Studio key to enable.", "Збережіть опційний ключ Google AI Studio."));
+        liveStatusText.Foreground = liveActive ? Look.Good : liveConn ? Look.Accent : Look.Soft;
+        liveKeyStatus.Text = main.Secrets.HasDedicatedGeminiLiveKey()
+            ? L.T("Google AI Studio key saved in Windows DPAPI.", "Ключ Google AI Studio збережено в DPAPI.")
+            : hasLiveKey
+                ? L.T("Using saved Gemini API key from Neural Core.", "Використовується ключ Gemini із секції Нейроядро.")
+                : L.T("No key saved (100% optional).", "Ключ не збережено (100% опційно).");
+        liveKeyStatus.Foreground = hasLiveKey ? Look.Good : Look.Soft;
+        var uSnap = main.LiveBudget.Snapshot();
+        var totalMin = (int)((uSnap.AudioSeconds + 0.5) / 60);
+        var remSec = (int)(uSnap.AudioSeconds % 60);
+        liveBudgetText.Text = L.T(
+            $"This month ({uSnap.Month}): {totalMin}m {remSec}s · est. ${uSnap.EstimatedUsd:F2} / ${main.Settings.LiveMonthlyBudgetUsd:F2}",
+            $"Цього місяця ({uSnap.Month}): {totalMin}хв {remSec}с · ~${uSnap.EstimatedUsd:F2} / ${main.Settings.LiveMonthlyBudgetUsd:F2}");
+        var uCap = main.LiveStream?.UserCaption ?? "";
+        var mCap = main.LiveStream?.ModelCaption ?? "";
+        liveCaptionsBox.Visibility = liveActive && (uCap.Length > 0 || mCap.Length > 0) ? Visibility.Visible : Visibility.Collapsed;
+        liveUserCaption.Text = uCap.Length > 0 ? $"You: {uCap}" : "";
+        liveModelCaption.Text = mCap.Length > 0 ? $"J.A.R.V.I.S: {mCap}" : "";
+
+        // Header & Command Deck live telemetry
+        var micTag = main.ContinuousActive ? L.T("MIC ACTIVE", "МІКР. АКТИВНИЙ")
+            : main.StandbyActive ? L.T("STANDBY", "ОЧІКУВАННЯ")
+            : L.T("MIC OFF", "МІКР. ВИМК.");
+        var coreShort = ModelChoice.ProviderLabel(kind).ToUpperInvariant();
+        var sttTag = main.Settings.Engine.ToUpperInvariant();
+        headerTelemetry.Text = $"{coreShort}  ·  {sttTag}  ·  {micTag}";
+        var timersCount = e.ScheduledItems().Count(i => i.Enabled);
+        deckTelemetry.Text = L.T(
+            $"CORE: {(e.BrainReady ? "ONLINE" : "SYNC")}  ·  {micTag}  ·  MCP: {e.ConnectedConnectorCount}  ·  TIMERS: {timersCount}",
+            $"ЯДРО: {(e.BrainReady ? "ОНЛАЙН" : "СИНХР.")}  ·  {micTag}  ·  MCP: {e.ConnectedConnectorCount}  ·  ТАЙМЕРИ: {timersCount}");
+        var orbMode = main.LiveStreamActive ? HologramMode.LiveSkyDive
+            : e.Speaking ? HologramMode.Speaking
+            : e.Listening || main.ContinuousActive ? HologramMode.Listening
+            : e.Phase == Phase.Thinking ? HologramMode.Thinking
+            : e.Phase == Phase.Acting ? HologramMode.Acting
+            : HologramMode.Idle;
+        headerOrb.SetState(orbMode, main.Settings.HudTheme, main.Settings.UiAnimations);
 
         var upd = main.Updater;
         if (upd?.Available is { } avail)
@@ -1935,10 +3161,18 @@ internal sealed class SettingsWindow : Window
         muteOthersStatus.Foreground = main.MutingOthers ? Look.Accent : Look.Soft;
         listenBtn.Content = main.ContinuousActive ? L.T("Stop Mic", "Стоп мікр.") : main.StandbyActive ? L.T("Wake Mic", "Активувати") : L.T("Start Mic", "Мікрофон");
         listenBtn.Visibility = main.Settings.VoiceMode == "toggle" ? Visibility.Visible : Visibility.Collapsed;
-        mediaPill.Text = main.MediaDetected
-            ? L.T("Speaker monitor: Active media/audio detected", "Монітор звуку: виявлено медіа/аудіо")
-            : L.T("Speaker monitor: Quiet (normal conversation mode)", "Монітор звуку: тиша");
-        mediaPill.Foreground = main.MediaDetected ? Look.Warn : Look.Soft;
+        if (main.ActiveCallApp is { } callApp)
+        {
+            mediaPill.Text = L.T($"Call/mic active ({callApp}) — wake-word only", $"Активний дзвінок ({callApp}) — лише «Джарвіс»");
+            mediaPill.Foreground = Look.Warn;
+        }
+        else
+        {
+            mediaPill.Text = main.MediaDetected
+                ? L.T("Speaker monitor: Active media/audio detected", "Монітор звуку: виявлено медіа/аудіо")
+                : L.T("Speaker monitor: Quiet (normal conversation mode)", "Монітор звуку: тиша");
+            mediaPill.Foreground = main.MediaDetected ? Look.Warn : Look.Soft;
+        }
         watchStatus.Text = e.Watching
             ? $"{L.T("ACTIVE", "АКТИВНО")}: {e.WatchSummary}"
             : (main.Settings.WatchModeEnabled ? L.T("Idle — ready to watch any window.", "Очікування — готовий стежити за вікном.") : L.T("Disabled.", "Вимкнено."));
@@ -1980,6 +3214,233 @@ internal sealed class SettingsWindow : Window
         playbookPreview.Text = pbLatest.Count > 0
             ? string.Join("\n", pbLatest)
             : L.T("(no app rules yet — say \"learn that in CapCut Ctrl+B splits a clip\")", "(правил ще немає — скажіть «запам'ятай для CapCut: Ctrl+B ріже кліп»)");
+
+        if (lastHistoryVer != e.HistoryVersion)
+        {
+            lastHistoryVer = e.HistoryVersion;
+            var latestAns = e.LatestAnswer;
+            lastAnswerText.Text = string.IsNullOrWhiteSpace(latestAns)
+                ? L.T("(no replies yet)", "(відповідей ще немає)")
+                : latestAns;
+            historyList.Children.Clear();
+            var items = e.HistoryEntries(25);
+            if (items.Count == 0)
+            {
+                historyList.Children.Add(new TextBlock { Text = L.T("(history is empty)", "(історія порожня)"), Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11 });
+            }
+            else
+            {
+                foreach (var entry in items)
+                {
+                    var row = new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromArgb(0x55, 0x05, 0x0B, 0x15)),
+                        BorderBrush = Look.Line,
+                        BorderThickness = new Thickness(0.8),
+                        CornerRadius = new CornerRadius(7),
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Margin = new Thickness(0, 0, 0, 6),
+                    };
+                    var stack = new StackPanel();
+                    var meta = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
+                    var reqBtns = new StackPanel { Orientation = Orientation.Horizontal };
+                    var rerun = new Button { Content = L.T("Re-run", "Повторити"), Padding = new Thickness(7, 2, 7, 2), FontSize = 10, Margin = new Thickness(4, 0, 0, 0) };
+                    var reqCopy = entry.Request;
+                    rerun.Click += (_, _) => main.Engine.Handle(reqCopy);
+                    reqBtns.Children.Add(rerun);
+                    if (!string.IsNullOrWhiteSpace(entry.Answer))
+                    {
+                        var cp = new Button { Content = L.T("Copy", "Коп."), Padding = new Thickness(7, 2, 7, 2), FontSize = 10, Margin = new Thickness(4, 0, 0, 0) };
+                        var ansCopy = entry.Answer!;
+                        cp.Click += (_, _) => { try { Clipboard.SetText(ansCopy); historyNote.Text = L.T("Copied.", "Скопійовано."); } catch { } };
+                        reqBtns.Children.Add(cp);
+                    }
+                    DockPanel.SetDock(reqBtns, Dock.Right);
+                    meta.Children.Add(reqBtns);
+                    var localTime = TimeZoneInfo.ConvertTime(entry.AtUtc, TimeZoneInfo.Local);
+                    meta.Children.Add(new TextBlock
+                    {
+                        Text = $"#{entry.Id} · {localTime:HH:mm}" + (string.IsNullOrWhiteSpace(entry.App) ? "" : $" · {entry.App}"),
+                        FontFamily = Look.Mono,
+                        FontSize = 10,
+                        Foreground = Look.Accent,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                    stack.Children.Add(meta);
+                    stack.Children.Add(new TextBlock { Text = entry.Request, Foreground = Look.Ink, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+                    if (!string.IsNullOrWhiteSpace(entry.Answer))
+                        stack.Children.Add(new TextBlock { Text = entry.Answer, Foreground = Look.Soft, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) });
+                    row.Child = stack;
+                    historyList.Children.Add(row);
+                }
+            }
+        }
+
+        if (lastTodoVer != e.TodoVersion)
+        {
+            lastTodoVer = e.TodoVersion;
+            todoList.Children.Clear();
+            var items = e.TodoItems();
+            if (items.Count == 0)
+            {
+                todoList.Children.Add(new TextBlock { Text = L.T("(no tasks yet — add one above or say \"add ... to my to-do list\")", "(задач поки немає)"), Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11 });
+            }
+            else
+            {
+                foreach (var it in items)
+                {
+                    var row = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+                    var del = new Button { Content = "×", Padding = new Thickness(7, 2, 7, 2), FontSize = 11, Margin = new Thickness(6, 0, 0, 0) };
+                    var id = it.Id;
+                    del.Click += (_, _) => main.Engine.RemoveTodo(id);
+                    DockPanel.SetDock(del, Dock.Right);
+                    row.Children.Add(del);
+                    var cb = new CheckBox
+                    {
+                        IsChecked = it.Done,
+                        Content = new TextBlock
+                        {
+                            Text = it.Text,
+                            Foreground = it.Done ? Look.Soft : Look.Ink,
+                            TextDecorations = it.Done ? TextDecorations.Strikethrough : null,
+                            TextWrapping = TextWrapping.Wrap,
+                        },
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                    };
+                    cb.Checked += (_, _) => main.Engine.ToggleTodo(id, true);
+                    cb.Unchecked += (_, _) => main.Engine.ToggleTodo(id, false);
+                    row.Children.Add(cb);
+                    todoList.Children.Add(row);
+                }
+            }
+        }
+
+        if (lastScheduleVer != e.ScheduleVersion)
+        {
+            lastScheduleVer = e.ScheduleVersion;
+            scheduleList.Children.Clear();
+            var items = e.ScheduledItems();
+            if (items.Count == 0)
+            {
+                scheduleList.Children.Add(new TextBlock { Text = L.T("(no active timers or schedules)", "(немає активних таймерів чи розкладів)"), Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11 });
+            }
+            else
+            {
+                foreach (var it in items)
+                {
+                    var row = new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromArgb(0x55, 0x05, 0x0B, 0x15)),
+                        BorderBrush = Look.Line,
+                        BorderThickness = new Thickness(0.8),
+                        CornerRadius = new CornerRadius(7),
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Margin = new Thickness(0, 0, 0, 6),
+                    };
+                    var dock = new DockPanel();
+                    var btns = new StackPanel { Orientation = Orientation.Horizontal };
+                    var id = it.Id;
+                    var nextEnabled = !it.Enabled;
+                    var toggle = new Button { Content = it.Enabled ? L.T("Pause", "Пауза") : L.T("Resume", "Відн."), Padding = new Thickness(7, 2, 7, 2), FontSize = 10, Margin = new Thickness(4, 0, 0, 0) };
+                    toggle.Click += (_, _) => main.Engine.ToggleSchedule(id, nextEnabled);
+                    var del = new Button { Content = "×", Padding = new Thickness(7, 2, 7, 2), FontSize = 11, Margin = new Thickness(4, 0, 0, 0) };
+                    del.Click += (_, _) => main.Engine.RemoveSchedule(id);
+                    btns.Children.Add(toggle);
+                    btns.Children.Add(del);
+                    DockPanel.SetDock(btns, Dock.Right);
+                    dock.Children.Add(btns);
+                    var localNext = TimeZoneInfo.ConvertTime(it.NextRunUtc, TimeZoneInfo.Local);
+                    var info = new StackPanel();
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = $"[{it.Kind.ToString().ToUpperInvariant()} · {it.Recurrence}]  {localNext:yyyy-MM-dd HH:mm}",
+                        FontFamily = Look.Mono,
+                        FontSize = 10,
+                        Foreground = it.Enabled ? Look.Accent : Look.Soft,
+                    });
+                    info.Children.Add(new TextBlock { Text = it.Payload, Foreground = it.Enabled ? Look.Ink : Look.Soft, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+                    dock.Children.Add(info);
+                    row.Child = dock;
+                    scheduleList.Children.Add(row);
+                }
+            }
+        }
+        widgetToggleBtn.Content = main.Settings.ShowHudWidget
+            ? L.T("Hide HUD widget", "Сховати HUD-віджет")
+            : L.T("Show HUD widget", "Показати HUD-віджет");
+
+        if (lastConnVer != e.ConnectorsVersion)
+        {
+            lastConnVer = e.ConnectorsVersion;
+            connectedConnectorsList.Children.Clear();
+            availableConnectorsList.Children.Clear();
+            var connected = e.Connectors.Where(c => c.Status == ConnectorStatus.Connected).ToList();
+            var others = e.Connectors.Where(c => c.Status != ConnectorStatus.Connected).ToList();
+            if (connected.Count == 0)
+            {
+                connectedConnectorsList.Children.Add(new TextBlock { Text = L.T("(none detected in ~/.gemini)", "(не знайдено в ~/.gemini)"), Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11 });
+            }
+            else
+            {
+                foreach (var c in connected)
+                {
+                    var row = new Border { Background = new SolidColorBrush(Color.FromArgb(0x55, 0x05, 0x16, 0x1A)), BorderBrush = Look.Line, BorderThickness = new Thickness(0.8), CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 5, 9, 5), Margin = new Thickness(0, 0, 0, 4) };
+                    var dock = new DockPanel();
+                    var badge = new TextBlock { Text = c.ToolCount > 0 ? $"{c.Source.ToUpperInvariant()} · {c.ToolCount} tools" : c.Source.ToUpperInvariant(), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Good, VerticalAlignment = VerticalAlignment.Center };
+                    DockPanel.SetDock(badge, Dock.Right);
+                    dock.Children.Add(badge);
+                    dock.Children.Add(new TextBlock { Text = $"{c.Name}  ({c.Category})", Foreground = Look.Ink, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+                    row.Child = dock;
+                    connectedConnectorsList.Children.Add(row);
+                }
+            }
+            foreach (var c in others)
+            {
+                var row = new Border { Background = new SolidColorBrush(Color.FromArgb(0x40, 0x05, 0x0B, 0x15)), BorderBrush = Look.Line, BorderThickness = new Thickness(0.8), CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 5, 9, 5), Margin = new Thickness(0, 0, 0, 4) };
+                var dock = new DockPanel();
+                if (!string.IsNullOrWhiteSpace(c.InstallCommand))
+                {
+                    var btn = new Button { Content = c.Status == ConnectorStatus.Disabled ? L.T("Enable", "Увімк.") : L.T("Connect", "Підключити"), Padding = new Thickness(9, 2, 9, 2), FontSize = 10 };
+                    var target = c;
+                    btn.Click += (_, _) => main.InstallConnector(target);
+                    DockPanel.SetDock(btn, Dock.Right);
+                    dock.Children.Add(btn);
+                }
+                var info = new StackPanel();
+                info.Children.Add(new TextBlock { Text = $"{c.Name}  ({c.Category})", Foreground = Look.Soft, FontSize = 12 });
+                info.Children.Add(new TextBlock { Text = c.Description, Foreground = Look.Soft, FontSize = 10, Opacity = 0.85, TextWrapping = TextWrapping.Wrap });
+                dock.Children.Add(info);
+                row.Child = dock;
+                availableConnectorsList.Children.Add(row);
+            }
+        }
+
+        if (lastNotifVer != e.NotificationsVersion)
+        {
+            lastNotifVer = e.NotificationsVersion;
+            notifFeedList.Children.Clear();
+            var feed = e.RecentNotifications(8);
+            if (feed.Count == 0)
+            {
+                notifFeedList.Children.Add(new TextBlock { Text = L.T("(no recent notifications captured)", "(сповіщень поки немає)"), Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11 });
+            }
+            else
+            {
+                foreach (var n in feed)
+                {
+                    var row = new Border { Background = new SolidColorBrush(Color.FromArgb(0x50, 0x05, 0x0B, 0x15)), BorderBrush = Look.Line, BorderThickness = new Thickness(0.8), CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 6, 9, 6), Margin = new Thickness(0, 0, 0, 4) };
+                    var stack = new StackPanel();
+                    var local = TimeZoneInfo.ConvertTime(n.ArrivedAtUtc, TimeZoneInfo.Local);
+                    stack.Children.Add(new TextBlock { Text = $"{n.AppName} · {local:HH:mm}" + (n.IsMessagingApp ? " · MSG" : ""), FontFamily = Look.Mono, FontSize = 10, Foreground = n.IsMessagingApp ? Look.Accent : Look.Soft });
+                    stack.Children.Add(new TextBlock { Text = n.Title, Foreground = Look.Ink, FontSize = 12, TextWrapping = TextWrapping.Wrap });
+                    if (!string.IsNullOrWhiteSpace(n.Body))
+                        stack.Children.Add(new TextBlock { Text = n.Body, Foreground = Look.Soft, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+                    row.Child = stack;
+                    notifFeedList.Children.Add(row);
+                }
+            }
+        }
+
         speech.Refresh();
     }
 
@@ -1998,12 +3459,12 @@ internal sealed class Tray : IDisposable
 {
     private readonly Forms.NotifyIcon icon;
     private readonly Drawing.Icon idleIcon, listeningIcon;
-    private readonly Forms.ToolStripMenuItem hint, listenItem, muteOthersItem, stopItem, watchItem, typeItem, problem;
+    private readonly Forms.ToolStripMenuItem hint, listenItem, liveItem, muteOthersItem, stopItem, watchItem, typeItem, problem;
     private readonly Forms.ToolStripMenuItem update = new("") { Visible = false };
     private readonly Forms.ToolStripSeparator updateGap = new() { Visible = false };
     private Action? onUpdate;
 
-    public Tray(Action type, Action toggleListen, Action toggleMuteOthers, Action stopResponse, Action stopWatch, Action settings, Action logs, Action quit)
+    public Tray(Action type, Action toggleListen, Action toggleLive, Action toggleMuteOthers, Action stopResponse, Action stopWatch, Action toggleWidget, Action settings, Action logs, Action quit)
     {
         var menu = new Forms.ContextMenuStrip();
         hint = new Forms.ToolStripMenuItem("") { Enabled = false };
@@ -2017,12 +3478,15 @@ internal sealed class Tray : IDisposable
         menu.Items.Add(new Forms.ToolStripSeparator());
         listenItem = new Forms.ToolStripMenuItem(L.T("Start listening", "Слухати"), null, (_, _) => toggleListen());
         menu.Items.Add(listenItem);
+        liveItem = new Forms.ToolStripMenuItem(L.T("Start Live Stream (SkyDive)", "Запустити Live Stream (SkyDive)"), null, (_, _) => toggleLive());
+        menu.Items.Add(liveItem);
         muteOthersItem = new Forms.ToolStripMenuItem(L.T("Mute other apps (keep JARVIS)", "Приглушити інші програми"), null, (_, _) => toggleMuteOthers());
         menu.Items.Add(muteOthersItem);
         stopItem = new Forms.ToolStripMenuItem(L.T("Stop / silence JARVIS", "Зупинити / замовкнути JARVIS"), null, (_, _) => stopResponse());
         menu.Items.Add(stopItem);
         watchItem = new Forms.ToolStripMenuItem(L.T("Stop watching", "Зупинити спостереження"), null, (_, _) => stopWatch()) { Visible = false };
         menu.Items.Add(watchItem);
+        menu.Items.Add(new Forms.ToolStripMenuItem(L.T("Toggle HUD status widget", "Показати/сховати віджет"), null, (_, _) => toggleWidget()));
         typeItem = new Forms.ToolStripMenuItem(L.T("Open directive console", "Консоль команд"), null, (_, _) => type());
         menu.Items.Add(typeItem);
         menu.Items.Add(L.T("Control interface", "Панель керування"), null, (_, _) => settings());
@@ -2035,13 +3499,16 @@ internal sealed class Tray : IDisposable
         icon.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) settings(); };
     }
 
-    public void SetText(string talkName, string? typeCombo, string? muteCombo, string? stopCombo, string? trouble, bool toggleMode = true, bool listening = false, bool standby = false, bool watching = false, bool manualMuteOthers = false)
+    public void SetText(string talkName, string? typeCombo, string? muteCombo, string? stopCombo, string? trouble, bool toggleMode = true, bool listening = false, bool standby = false, bool watching = false, bool manualMuteOthers = false, bool liveActive = false)
     {
-        hint.Text = toggleMode
-            ? (listening ? L.T($"Listening — press {talkName} for standby", $"Слухаю — {talkName} для очікування") : standby ? L.T($"Standby — say \"Hey Jarvis\" or press {talkName}", $"Очікування — «Привіт Джарвіс» або {talkName}") : L.T($"Press {talkName} to start listening", $"Натисніть {talkName}, щоб говорити"))
-            : L.T($"Hold {talkName} and speak", $"Утримуйте {talkName} і говоріть");
+        hint.Text = liveActive
+            ? L.T("Gemini Live Stream active", "Gemini Live Stream активний")
+            : toggleMode
+                ? (listening ? L.T($"Listening — press {talkName} for standby", $"Слухаю — {talkName} для очікування") : standby ? L.T($"Standby — say \"Hey Jarvis\" or press {talkName}", $"Очікування — «Привіт Джарвіс» або {talkName}") : L.T($"Press {talkName} to start listening", $"Натисніть {talkName}, щоб говорити"))
+                : L.T($"Hold {talkName} and speak", $"Утримуйте {talkName} і говоріть");
         listenItem.Text = listening ? L.T("Stop listening (standby)", "Пауза (очікування)") : standby ? L.T("Wake microphone", "Активувати мікрофон") : L.T("Start listening", "Слухати");
-        listenItem.Visible = toggleMode;
+        listenItem.Visible = toggleMode && !liveActive;
+        liveItem.Text = liveActive ? L.T("Stop Live Stream", "Зупинити Live Stream") : L.T("Start Live Stream (SkyDive)", "Запустити Live Stream (SkyDive)");
         var muteLabel = manualMuteOthers ? L.T("Unmute other apps", "Повернути звук іншим") : L.T("Mute other apps (keep JARVIS)", "Приглушити інші (JARVIS чутно)");
         muteOthersItem.Text = muteCombo is null ? muteLabel : $"{muteLabel} ({muteCombo})";
         var stopLabel = L.T("Stop / silence JARVIS", "Зупинити / замовкнути JARVIS");

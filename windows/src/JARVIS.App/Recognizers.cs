@@ -36,7 +36,19 @@ internal static class Recognizers
             Native.Log("speech runtime", e);
             throw new DiveError(SpeechSetup.RuntimeMessage);
         }
+        catch (Exception e) when (UnsupportedCpu(e))
+        {
+            Native.Log("speech cpu", e);
+            throw new DiveError("This CPU does not support the required speech runtime instructions for this engine. Try switching to Parakeet v3 or Whisper in Settings.");
+        }
     }
+
+    private static bool UnsupportedCpu(Exception e) => e switch
+    {
+        PlatformNotSupportedException => true,
+        TypeInitializationException t when t.InnerException is not null => UnsupportedCpu(t.InnerException),
+        _ => false,
+    };
 
     /// <summary>The native speech library or one it needs (the Visual C++ runtime) is missing.</summary>
     public static bool MissingRuntime(Exception e) => e switch

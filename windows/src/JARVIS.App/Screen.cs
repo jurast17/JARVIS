@@ -380,7 +380,10 @@ internal sealed class Screen : IDisposable
         timeouts = 0;
 
         // Fast path: single cross-process FindAllBuildCache (5-10x faster on Electron/Chrome/Chromium apps).
-        if (TryFastScan(front, clock, budgetMs) is { } fastShot)
+        // Skip on apps where FindAllDescendants stalls WinUI 3 modal dialogs (e.g. MS Paint Edit Colors).
+        if (Launch.AvoidFastUiaScan(front.Exe))
+            budgetMs = Math.Min(budgetMs, 350);
+        else if (TryFastScan(front, clock, budgetMs) is { } fastShot)
             return fastShot;
 
         timeouts = 0;
@@ -554,7 +557,7 @@ internal sealed class Screen : IDisposable
             if (el.Patterns.Invoke.TryGetPattern(out var invoke))
             {
                 var run = Task.Run(invoke.Invoke);
-                try { run.Wait(1500); } catch (AggregateException) { return false; }
+                try { run.Wait(450); } catch (AggregateException) { return false; }
                 return true;
             }
             if (el.Patterns.SelectionItem.TryGetPattern(out var select)) { select.Select(); return true; }

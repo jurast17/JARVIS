@@ -94,15 +94,28 @@ public sealed record ModelChoice
         }
     }
 
+    public static string ProviderLabel(ModelKind kind) => kind switch
+    {
+        ModelKind.Antigravity => "Antigravity (Gemini Cloud)",
+        ModelKind.Claude => "Claude Code",
+        ModelKind.ChatGpt => "GPT Codex",
+        ModelKind.Local => "Local Server",
+        _ => "API Server",
+    };
+
     /// <summary>Three places: two quick ones and a strong one. Quick ones may be the same object when it can answer twice at once.</summary>
     public (IBrain Fast, IBrain Spare, IBrain Strong) Brains(string folder, IReadOnlyList<string> apps, string? key)
     {
         switch (Kind)
         {
             case ModelKind.Claude:
-                return (new ClaudeSession("claude-sonnet-5-5", true, folder, apps),
-                        new ClaudeSession("claude-sonnet-5-5", true, folder, apps),
-                        new ClaudeSession("claude-opus-5-5", false, folder, apps));
+            {
+                var fastModel = string.IsNullOrWhiteSpace(Model) ? "claude-sonnet-5-5" : Model.Trim();
+                var strongModel = string.IsNullOrWhiteSpace(Strong) ? "claude-opus-5-5" : Strong.Trim();
+                return (new ClaudeSession(fastModel, true, folder, apps),
+                        new ClaudeSession(fastModel, true, folder, apps),
+                        new ClaudeSession(strongModel, false, folder, apps));
+            }
             case ModelKind.Antigravity:
             {
                 // Reuse one warm fast session for Fast/Spare and keep Strong lazy until needed,
@@ -113,8 +126,12 @@ public sealed record ModelChoice
                 return (quick, quick, new AntigravitySession(strongModel, false, folder, apps));
             }
             case ModelKind.ChatGpt:
-                // CodexSession is not ported to Windows.
-                throw new BrainError("ChatGPT sign-in is not available in JARVIS for Windows. Choose Antigravity, Claude or another AI model.");
+            {
+                var fastModel = string.IsNullOrWhiteSpace(Model) ? CodexSession.DefaultFastModel : Model.Trim();
+                var strongModel = string.IsNullOrWhiteSpace(Strong) ? CodexSession.DefaultStrongModel : Strong.Trim();
+                var quick = new CodexSession(fastModel, folder, apps);
+                return (quick, quick, new CodexSession(strongModel, folder, apps));
+            }
             default:
             {
                 var url = Server();

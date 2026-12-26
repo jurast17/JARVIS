@@ -79,6 +79,7 @@ internal sealed class VoiceOut : IDisposable
         try { toCancel?.Cancel(); } catch { }
         try { activePlayer?.Stop(); } catch { }
         try { piper.Dispose(); } catch { }
+        AudioMeter.ResetVoice();
         if (wasSpeaking) SpeakingChanged?.Invoke(false);
     }
 
@@ -290,7 +291,7 @@ internal sealed class VoiceOut : IDisposable
             }
             outDev = dev;
 
-            dev.Init(buffered);
+            dev.Init(new MeteringWaveProvider(buffered));
             cancelReg = token.Register(() =>
             {
                 try { dev.Stop(); } catch { }
@@ -401,6 +402,7 @@ internal sealed class VoiceOut : IDisposable
             changed = speaking != on;
             speaking = on;
         }
+        if (!on) AudioMeter.ResetVoice();
         if (changed) SpeakingChanged?.Invoke(on);
     }
 
@@ -426,7 +428,7 @@ internal sealed class VoiceOut : IDisposable
 
         try
         {
-            outDev.Init(reader);
+            outDev.Init(new MeteringWaveProvider(reader));
             outDev.Play();
             using var _ = token.Register(() => { try { outDev.Stop(); } catch { } done.TrySetResult(); });
             await done.Task.ConfigureAwait(false);

@@ -81,7 +81,7 @@ internal sealed class Mic : IDisposable
             // Handlers never take the gate or touch COM here: the audio service holds its own lock while it calls them.
             notices.DefaultDeviceChanged += (_, e) =>
             {
-                if (e.Flow != DataFlow.Capture || e.Role != Role.Console || deviceId is not null) return;
+                if (e.Flow != DataFlow.Capture || e.Role is not (Role.Console or Role.Communications) || deviceId is not null) return;
                 _ = Task.Run(Reopen);
             };
             notices.DeviceStateChanged += (_, e) => { if (e.DeviceId == openId) _ = Task.Run(Reopen); };
@@ -194,7 +194,8 @@ internal sealed class Mic : IDisposable
                 catch (Exception e) { Native.Log("mic chosen", e); d = null; }
             }
             // The chosen device is gone: use the default rather than fail.
-            if (d is null && !en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Console, out d)) return false;
+            if (d is null && !en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Console, out d)
+                && !en.TryGetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications, out d)) return false;
             WasapiCapture? c = null;
             try
             {
@@ -233,6 +234,7 @@ internal sealed class Mic : IDisposable
             var loud = AudioMath.AppendMono(e.Buffer.AsSpan(0, e.BytesRecorded), kind, channels, scratch);
             if (taking)
             {
+                AudioMeter.PushMic(scratch);
                 take.AddRange(scratch);
                 if (loud > loudest) loudest = loud;
             }

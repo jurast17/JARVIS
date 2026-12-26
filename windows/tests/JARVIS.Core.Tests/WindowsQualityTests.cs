@@ -147,9 +147,11 @@ public class WindowsQualityTests
     {
         var m = SpeechModels.Parakeet;
         Assert.StartsWith("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/", m.Url);
-        Assert.Equal(482_440_461, m.Size);
+        Assert.Equal(482_423_982, m.Size);
         Assert.Equal(64, m.Sha256.Length);
         Assert.True(m.Archive);
+        Assert.Equal(488_140_948, SpeechModels.ParakeetV3.Size);
+        Assert.Equal(64, SpeechModels.ParakeetV3.Sha256.Length);
         Assert.Same(SpeechModels.Parakeet, SpeechModels.For(SpeechEngine.Parakeet, "small.en"));
         Assert.Same(SpeechModels.WhisperSmall, SpeechModels.For(SpeechEngine.Whisper, "small.en"));
         Assert.Same(SpeechModels.WhisperBase, SpeechModels.For(SpeechEngine.Whisper, "anything"));
@@ -163,6 +165,16 @@ public class WindowsQualityTests
         string? marker = m.Sha256;
         bool Check() => SpeechModels.Installed(m, p => files.TryGetValue(p, out var s) ? s : null, p => p == Path.Combine(m.Id, SpeechModels.Marker) ? marker : null);
         Assert.True(Check());
+        marker = m.LegacySha256s![0];
+        Assert.True(Check());
+        marker = "verified:" + new string('a', 64);
+        Assert.True(Check());
+        marker = "verified:short";
+        Assert.False(Check());
+        marker = "verified:" + new string('0', 64);
+        Assert.False(Check());
+        marker = "wrong";
+        Assert.False(Check());
         marker = null;
         Assert.False(Check());
         marker = m.Sha256;
@@ -172,6 +184,36 @@ public class WindowsQualityTests
         var w = SpeechModels.WhisperBase;
         Assert.True(SpeechModels.Installed(w, p => p == "ggml-base.en.bin" ? w.Size : null, _ => null));
         Assert.False(SpeechModels.Installed(w, p => p == "ggml-base.en.bin" ? w.Size - 1 : null, _ => null));
+    }
+
+    [Fact]
+    public void GitHubReleaseAssetHelpers()
+    {
+        var parsed = SpeechModels.ParseGitHubReleaseAssetUrl(SpeechModels.ParakeetV3.Url);
+        Assert.NotNull(parsed);
+        Assert.Equal(("k2-fsa", "sherpa-onnx", "asr-models", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2"), parsed!.Value);
+
+        Assert.Null(SpeechModels.ParseGitHubReleaseAssetUrl(SpeechModels.WhisperBase.Url));
+        Assert.Null(SpeechModels.ParseGitHubReleaseAssetUrl("http://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/file.tar.bz2"));
+        Assert.Null(SpeechModels.ParseGitHubReleaseAssetUrl("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/..%2Fevil.tar.bz2"));
+        Assert.Null(SpeechModels.ParseGitHubReleaseAssetUrl("https://example.com/k2-fsa/sherpa-onnx/releases/download/asr-models/file.tar.bz2"));
+
+        const string json = """
+        {
+          "assets": [
+            { "name": "other.bin", "size": 123, "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" },
+            { "name": "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2", "size": 488140948, "digest": "sha256:45894326B0394A80B928BE7F80DAD937E94275ACD0EBBD8DE356C95F4D539F9D" }
+          ]
+        }
+        """;
+        var meta = SpeechModels.ParseGitHubAssetMetadata(json, "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2");
+        Assert.NotNull(meta);
+        Assert.Equal(488_140_948, meta!.Value.Size);
+        Assert.Equal("45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d", meta.Value.Sha256);
+
+        Assert.Null(SpeechModels.ParseGitHubAssetMetadata(json, "missing.tar.bz2"));
+        Assert.Null(SpeechModels.ParseGitHubAssetMetadata("{not-json", "other.bin"));
+        Assert.Null(SpeechModels.ParseGitHubAssetMetadata("""{"assets":[{"name":"x","size":0}]}""", "x"));
     }
 
     [Fact]

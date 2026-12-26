@@ -27,3 +27,21 @@ jobs:
 
       - name: Build JARVIS.App (Release)
         run: dotnet build windows/src/JARVIS.App/JARVIS.App.csproj -c Release --no-restore --nologo
+
+  macos:
+    name: macOS (Swift Build & Tests)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test

@@ -204,20 +204,22 @@ internal static class SpeechSetup
             if (!Installed(m.Engine, m.Id))
             {
                 fresh = true;
+                var effective = await ResolveLiveModelAsync(m, token);
+                var dynamicDigest = !string.Equals(effective.Sha256, m.Sha256, StringComparison.OrdinalIgnoreCase);
                 Usage.Setup("speech", "started");
                 Directory.CreateDirectory(ModelsFolder);
-                var download = Path.Combine(ModelsFolder, m.Archive ? m.Id + ".tar.bz2" : m.Files[0]);
+                var download = Path.Combine(ModelsFolder, effective.Archive ? effective.Id + ".tar.bz2" : effective.Files[0]);
                 var part = download + ".part";
                 var have = File.Exists(part) ? new FileInfo(part).Length : 0;
-                if (!File.Exists(download)) CheckSpace(m, have);
-                if (!File.Exists(download) || new FileInfo(download).Length != m.Size)
-                    await Download(m, part, progress, token);
+                if (!File.Exists(download)) CheckSpace(effective, have);
+                if (!File.Exists(download) || new FileInfo(download).Length != effective.Size)
+                    await Download(effective, part, progress, token);
                 else File.Move(download, part, true);   // A finished archive whose unpack stopped: check it again first.
-                await Check(m, part, progress, token);
+                await Check(effective, part, progress, token);
                 File.Move(part, download, true);
-                if (m.Archive)
+                if (effective.Archive)
                 {
-                    Unpack(m, download, progress, token);
+                    Unpack(effective, download, progress, token, dynamicDigest);
                     File.Delete(download);
                 }
             }
@@ -255,6 +257,62 @@ internal static class SpeechSetup
             Report(progress, new SpeechProgress(m.Engine, SpeechStage.Failed, 0));
             throw new DiveError(text);
         }
+    }
+
+    /// <summary>Refreshes size and SHA-256 from the official GitHub Releases API so upstream re-uploads never break installs.</summary>
+    private static async Task<SpeechModel> ResolveLiveModelAsync(SpeechModel m, CancellationToken token)
+    {
+        if (SpeechModels.ParseGitHubReleaseAssetUrl(m.Url) is not { } parsed) return m;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var apiUrl = $"https://api.github.com/repos/{Uri.EscapeDataString(parsed.Owner)}/{Uri.EscapeDataString(parsed.Repo)}/releases/tags/{Uri.EscapeDataString(parsed.Tag)}";
+            using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+            req.Headers.Accept.ParseAdd("application/vnd.github+json");
+            using var resp = await Http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return m;
+            var json = await resp.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            if (SpeechModels.ParseGitHubAssetMetadata(json, parsed.Asset) is not { } meta || string.IsNullOrEmpty(meta.Sha256)) return m;
+            if (meta.Size != m.Size || !string.Equals(meta.Sha256, m.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                AppLog.Info("speech", $"refreshed {m.Id} metadata from GitHub release: size={meta.Size} sha256={meta.Sha256[..12]}...");
+                return m with { Size = meta.Size, Sha256 = meta.Sha256 };
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception e) { Native.Log("speech metadata", e); }
+        return m;
+    }
+
+    private static async Task<AuxiliaryModel> ResolveLiveAuxiliaryAsync(AuxiliaryModel m, CancellationToken token)
+    {
+        if (SpeechModels.ParseGitHubReleaseAssetUrl(m.Url) is not { } parsed) return m;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var apiUrl = $"https://api.github.com/repos/{Uri.EscapeDataString(parsed.Owner)}/{Uri.EscapeDataString(parsed.Repo)}/releases/tags/{Uri.EscapeDataString(parsed.Tag)}";
+            using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+            req.Headers.Accept.ParseAdd("application/vnd.github+json");
+            using var resp = await Http.SendAsync(req, timeout.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return m;
+            var json = await resp.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            if (SpeechModels.ParseGitHubAssetMetadata(json, parsed.Asset) is not { } meta) return m;
+            if (meta.Sha256 is not null && (meta.Size != m.Size || !string.Equals(meta.Sha256, m.Sha256, StringComparison.OrdinalIgnoreCase)))
+            {
+                AppLog.Info("speech", $"refreshed {m.Id} metadata from GitHub release: size={meta.Size} sha256={meta.Sha256[..12]}...");
+                return m with { Size = meta.Size, Sha256 = meta.Sha256 };
+            }
+            if (meta.Sha256 is null && m.Sha256 is null && meta.Size != m.Size)
+            {
+                AppLog.Info("speech", $"refreshed {m.Id} size from GitHub release: size={meta.Size}");
+                return m with { Size = meta.Size };
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception e) { Native.Log("speech metadata", e); }
+        return m;
     }
 
     private static void CheckSpace(SpeechModel m, long have)
@@ -342,7 +400,7 @@ internal static class SpeechSetup
     /// Unpacks only the expected files of the archive into a temporary folder, then moves the folder into place and
     /// writes the marker last. .NET reads tar itself; bzip2 comes from SharpCompress.
     /// </summary>
-    private static void Unpack(SpeechModel m, string archive, IProgress<SpeechProgress>? progress, CancellationToken token)
+    private static void Unpack(SpeechModel m, string archive, IProgress<SpeechProgress>? progress, CancellationToken token, bool dynamicDigest = false)
     {
         var final = Path.Combine(ModelsFolder, SpeechModels.Home(m));
         var temp = final + ".unpack";
@@ -380,7 +438,7 @@ internal static class SpeechSetup
             }
             if (Directory.Exists(final)) Directory.Delete(final, true);
             Directory.Move(temp, final);
-            File.WriteAllText(Path.Combine(final, SpeechModels.Marker), m.Sha256);
+            File.WriteAllText(Path.Combine(final, SpeechModels.Marker), dynamicDigest ? "verified:" + m.Sha256 : m.Sha256);
         }
         catch
         {
@@ -558,6 +616,7 @@ internal static class SpeechSetup
 
     private static async Task DownloadAuxiliaryAsync(AuxiliaryModel m, IProgress<string>? status, CancellationToken token)
     {
+        m = await ResolveLiveAuxiliaryAsync(m, token).ConfigureAwait(false);
         Directory.CreateDirectory(ModelsFolder);
         var targetDir = Path.Combine(ModelsFolder, m.TargetSubfolder);
         var tempFile = Path.Combine(ModelsFolder, m.Id + (m.Archive ? ".tar.bz2" : ".bin") + ".part");

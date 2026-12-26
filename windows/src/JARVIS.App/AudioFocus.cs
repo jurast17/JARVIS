@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text.Json;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 using JARVIS.Core;
 
 namespace JARVIS.App;
@@ -30,7 +31,62 @@ internal sealed class AudioFocus : IDisposable
     private readonly HashSet<string> mutedGroupKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly int selfPid = Environment.ProcessId;
     private System.Threading.Timer? watchTimer;
+    private string? cachedCallApp;
+    private long cachedCallAt;
     private bool disposed;
+
+    private static readonly HashSet<string> IgnoredCaptureExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "audiodg", "svchost", "system", "idle", "explorer", "searchhost", "startmenuexperiencehost",
+        "nvidia broadcast", "nvcontainer", "speechruntime",
+    };
+
+    /// <summary>Returns the name of another running app actively capturing microphone audio (e.g. Discord, Zoom, Telegram), or null.</summary>
+    public string? ActiveExternalMicApp()
+    {
+        var now = Environment.TickCount64;
+        if (now - Volatile.Read(ref cachedCallAt) < 1500)
+            return Volatile.Read(ref cachedCallApp);
+        string? found = null;
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+            foreach (var device in devices)
+            {
+                try
+                {
+                    var sessions = device.AudioSessionManager.Sessions;
+                    for (int i = 0; i < sessions.Count; i++)
+                    {
+                        AudioSessionControl? session = null;
+                        try
+                        {
+                            session = sessions[i];
+                            if (session.State != AudioSessionState.AudioSessionStateActive) continue;
+                            var pid = (int)session.GetProcessID;
+                            if (pid <= 4 || pid == selfPid) continue;
+                            var exe = Path.GetFileNameWithoutExtension(Front.ExePathOf(pid) ?? "");
+                            if (!string.IsNullOrWhiteSpace(exe) && !IgnoredCaptureExes.Contains(exe))
+                            {
+                                found = exe;
+                                break;
+                            }
+                        }
+                        catch { }
+                        finally { try { session?.Dispose(); } catch { } }
+                    }
+                    if (found is not null) break;
+                }
+                catch { }
+                finally { try { device.Dispose(); } catch { } }
+            }
+        }
+        catch { found = null; }
+        Volatile.Write(ref cachedCallApp, found);
+        Volatile.Write(ref cachedCallAt, now);
+        return found;
+    }
 
     public event Action? Changed;
 

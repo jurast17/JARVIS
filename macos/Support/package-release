@@ -1,0 +1,23 @@
+#!/bin/zsh
+# Builds .build/JARVIS.app and packages release archives: out/JARVIS-macOS-<arch>.zip and .dmg
+set -e
+cd "${0:A:h}/.."
+./Support/build-app
+
+raw_arch="$(uname -m)"
+case "$raw_arch" in
+  arm64|aarch64) arch="arm64" ;;
+  x86_64|amd64) arch="x64" ;;
+  *) arch="$raw_arch" ;;
+esac
+
+out_dir="out"
+rm -rf "$out_dir"
+mkdir -p "$out_dir/dmg-stage"
+
+ditto -c -k --sequesterRsrc --keepParent ".build/JARVIS.app" "$out_dir/JARVIS-macOS-${arch}.zip"
+cp -R ".build/JARVIS.app" "$out_dir/dmg-stage/JARVIS.app"
+ln -s /Applications "$out_dir/dmg-stage/Applications"
+hdiutil create -volname "J.A.R.V.I.S" -srcfolder "$out_dir/dmg-stage" -ov -format UDZO "$out_dir/JARVIS-macOS-${arch}.dmg"
+rm -rf "$out_dir/dmg-stage"
+ls -lh "$out_dir"

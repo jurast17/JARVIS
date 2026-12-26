@@ -31,3 +31,13 @@ onboarding_state.json
 *.zip
 *.exe
 *.part
+
+# macOS build & extra local data
+.build/
+*.dmg
+secrets.dat
+history.json
+schedules.json
+todos.json
+instructions.txt
+live-usage.json

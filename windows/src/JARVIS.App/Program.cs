@@ -73,9 +73,16 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private const int MuteOthersHotkeyId = 2;
     private const int StopHotkeyId = 3;
     public Settings Settings { get; } = Settings.Load();
+    public DpapiSecretStore Secrets { get; } = new();
+    public LiveBudgetStore LiveBudget { get; } = LiveBudgetStore.Load(Path.Combine(Settings.Folder, "live-usage.json"));
+    public LiveStreamHost? LiveStream { get; private set; }
     public Engine Engine { get; private set; } = null!;
+    private bool liveResumeActive, liveResumeStandby;
+    public bool LiveStreamActive => LiveStream?.Active == true;
+    public bool LiveStreamConnecting => LiveStream?.Connecting == true;
     private Overlay? overlay;
     private AnnotationOverlay? annotations;
+    private WidgetOverlay? widgetOverlay;
     private AskBox? ask;
     private SettingsWindow? window;
     private Tray? tray;
@@ -93,6 +100,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     public bool ContinuousActive => activeListening && openMic?.Active == true;
     public bool StandbyActive => !activeListening && openMic?.Active == true;
     public bool MediaDetected => openMic?.MediaPlaying == true;
+    public string? ActiveCallApp => Settings.CallAutoPause ? audioFocus?.ActiveExternalMicApp() : null;
     public bool ManualMuteOthers => audioFocus?.IsManualMuted == true;
     public bool MutingOthers => audioFocus?.IsMutingOthers == true;
 
@@ -158,7 +166,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             openMic.VoiceChanged += speaking =>
             {
                 if (activeListening && voiceOut?.IsSpeaking != true)
-                    ui.BeginInvoke(() => Engine?.SetHearing(speaking));
+                    ui.BeginInvoke(() =>
+                    {
+                        Engine?.SetHearing(speaking);
+                        if (speaking) Engine?.SpeculativeScan();
+                    });
             };
             openMic.UtteranceReady += audio => _ = ui.BeginInvoke(() => _ = HandleContinuousUtterance(audio));
             openMic.WakeWordDetected += kw => ui.BeginInvoke(() =>
@@ -169,6 +181,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                     voiceOut?.Speak(Settings.Language == "uk" ? "Слухаю." : "Yes?");
             });
             openMic.Failed += msg => ui.BeginInvoke(() => StopContinuousVoice(msg, forceOff: true));
+            openMic.DevicesChanged += () => ui.BeginInvoke(() => window?.RefreshMics());
             voiceOut = new VoiceOut
             {
                 Mode = Settings.TtsMode,
@@ -191,11 +204,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             audioFocus.Changed += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
         });
         // The tray comes first: whatever fails after it, the owner can still open settings, read the log or quit.
-        Try("tray", () => tray = new Tray(() => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle), () => ui.BeginInvoke(ToggleContinuousVoice), () => ui.BeginInvoke(ToggleMuteOtherApps), () => ui.BeginInvoke(StopResponse), () => ui.BeginInvoke(StopWatch), OpenSettings, OpenLogs, () => { RestoreAudio(); Application.Current.Shutdown(); }));
+        Try("tray", () => tray = new Tray(() => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle), () => ui.BeginInvoke(ToggleContinuousVoice), () => ui.BeginInvoke(ToggleLiveStream), () => ui.BeginInvoke(ToggleMuteOtherApps), () => ui.BeginInvoke(StopResponse), () => ui.BeginInvoke(StopWatch), () => ui.BeginInvoke(ToggleHudWidget), OpenSettings, OpenLogs, () => { RestoreAudio(); Application.Current.Shutdown(); }));
         Try("annotations", () => annotations = new AnnotationOverlay { AnimationsEnabled = Settings.UiAnimations });
         Try("engine", () =>
         {
-            Engine = new Engine(Settings);
+            Engine = new Engine(Settings, Secrets);
             Engine.Changed += () => { overlay?.Show(Engine); window?.Refresh(); };
             Engine.Halted += () => { CancelTalk(); speech.Stop(); voiceOut?.Stop(); annotations?.ClearAll(); };
             Engine.Spoken += text => voiceOut?.Speak(text);
@@ -223,26 +236,66 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 UpdateTray();
                 window?.Refresh();
             });
+            Engine.WidgetVisibilityRequested += show => ui.BeginInvoke(() => SetHudWidgetVisible(show));
+            Engine.WidgetDataChanged += () => ui.BeginInvoke(() => widgetOverlay?.RefreshData());
+            Engine.LiveNotificationArrived += n => ui.BeginInvoke(() =>
+            {
+                widgetOverlay?.RefreshData();
+                if (!NotificationParser.ShouldAnnounce(n, Settings.LiveAlertsMode)) return;
+                if (Engine.Running || voiceOut?.IsSpeaking == true || ActiveCallApp is not null) return;
+                Chime.Play(subtle: true);
+                var spoken = string.IsNullOrWhiteSpace(n.Body)
+                    ? $"{n.AppName}: {n.Title}"
+                    : $"{n.AppName}: {n.Title}. {n.Body}";
+                spoken = Native.Prefix(spoken, 180);
+                Engine.Finish(spoken, longer: true);
+                voiceOut?.Speak(spoken);
+            });
             Engine.AppsLoaded += names => ui.BeginInvoke(() => speech.Vocabulary = names);
         });
         if (Engine is null) { UpdateTray(); return; }
+        Try("live stream", () =>
+        {
+            LiveStream = new LiveStreamHost(
+                Settings,
+                Secrets,
+                LiveBudget,
+                () => ActiveCallApp,
+                directive => ui.BeginInvoke(() => Engine?.Handle(directive)),
+                (userText, modelText) => ui.BeginInvoke(() => Engine?.RecordLiveExchange(userText, modelText)));
+            LiveStream.StateChanged += () => ui.BeginInvoke(() =>
+            {
+                if (LiveStreamActive || LiveStreamConnecting)
+                    overlay?.ShowLive(LiveStream, Engine);
+                else if (Engine is not null)
+                    overlay?.Show(Engine);
+                UpdateTray();
+                window?.Refresh();
+            });
+            LiveStream.Stopped += reason => ui.BeginInvoke(() => RestoreMicAfterLiveStream(reason));
+        });
+        Try("widget", () =>
+        {
+            widgetOverlay = new WidgetOverlay(this);
+            if (Settings.ShowHudWidget) widgetOverlay.Show();
+        });
         Try("overlay", () =>
         {
             overlay = new Overlay();
-            overlay.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations);
+            overlay.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations, Settings.HudTheme);
             overlay.Answered += yes => Engine.Reply(yes);
         });
         Try("typed box", () =>
         {
             ask = new AskBox();
-            ask.ApplyAppearance(Settings.UiTransparency);
-            ask.Sent += (text, app) =>
+            ask.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+            ask.SentWithFile += (text, filePath, app) =>
             {
                 // Give the request back to its app before the box goes, so the request never lands on JARVIS.
                 if (app != 0) Raise(app);
                 ask.Hide();
                 Engine.StepAside();
-                Engine.Handle(text);
+                Engine.HandleWithAttachment(text, filePath);
             };
         });
         Try("hooks", () =>
@@ -373,7 +426,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         UpdateTray();
     }
 
-    private void UpdateTray() => tray?.SetText(Settings.HotkeyName, typeCombo?.Name, muteCombo?.Name, stopCombo?.Name, hooks?.Problem, Settings.VoiceMode == "toggle", ContinuousActive, StandbyActive, Engine?.Watching == true, MutingOthers);
+    private void UpdateTray() => tray?.SetText(Settings.HotkeyName, typeCombo?.Name, muteCombo?.Name, stopCombo?.Name, hooks?.Problem, Settings.VoiceMode == "toggle", ContinuousActive, StandbyActive, Engine?.Watching == true, MutingOthers, LiveStreamActive);
 
     private nint OnMessage(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
@@ -528,6 +581,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     /// <summary>Immediately silences JARVIS's spoken reply and halts any running task or pending confirmation.</summary>
     public void StopResponse()
     {
+        if (LiveStreamActive || LiveStreamConnecting)
+        {
+            StopLiveStream(L.T("Gemini Live stopped.", "Gemini Live зупинено."));
+            return;
+        }
         var wasSpeaking = voiceOut?.IsSpeaking == true || Engine?.Speaking == true;
         voiceOut?.Stop();
         if (Engine is null) return;
@@ -553,12 +611,45 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         try { audioFocus?.RestoreAll(); } catch (Exception) { }
     }
 
+    public void SetHudWidgetVisible(bool visible)
+    {
+        Settings.ShowHudWidget = visible;
+        Settings.Save();
+        if (widgetOverlay is not null)
+        {
+            if (visible) { widgetOverlay.RefreshData(); widgetOverlay.Show(); }
+            else widgetOverlay.Hide();
+        }
+        window?.Refresh();
+    }
+
+    public void ToggleHudWidget() => SetHudWidgetVisible(!Settings.ShowHudWidget);
+
+    public void InstallConnector(ConnectorInfo c)
+    {
+        if (string.IsNullOrWhiteSpace(c.InstallCommand)) return;
+        ConnectorBridge.LaunchInstall(c.InstallCommand, () => ui.BeginInvoke(() => Engine?.RefreshConnectors()));
+    }
+
     public void ApplyAppearance()
     {
-        window?.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations);
-        overlay?.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations);
-        ask?.ApplyAppearance(Settings.UiTransparency);
+        window?.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations, Settings.HudTheme);
+        overlay?.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations, Settings.HudTheme);
+        ask?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+        widgetOverlay?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         if (annotations is not null) annotations.AnimationsEnabled = Settings.UiAnimations;
+    }
+
+    public void PreviewSpeechHud()
+    {
+        var line = L.IsUk
+            ? "Усі системи функціонують у штатному режимі. Голографічний інтерфейс активовано."
+            : "All systems operational. Holographic vocal telemetry online.";
+        Engine?.Finish(line, longer: true);
+        if (Settings.TtsMode != "off")
+            voiceOut?.Speak(line);
+        else
+            overlay?.ShowPreview(line, Settings.HudTheme, Settings.UiAnimations);
     }
 
     public void SetBootWithPc(bool enabled)
@@ -640,6 +731,121 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { AppLog.Folder }, UseShellExecute = false });
         }
         catch (Exception e) { Log("open logs", e); }
+    }
+
+    public void LaunchProviderLogin()
+    {
+        try
+        {
+            switch (Settings.Model.Kind)
+            {
+                case ModelKind.Claude:
+                {
+                    var claude = ClaudeSession.Executable();
+                    if (claude is null) { Apps.Shell("https://docs.anthropic.com/en/docs/claude-code/overview"); return; }
+                    var proc = Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{claude}\" & pause\"") { UseShellExecute = true });
+                    if (proc is not null) _ = Task.Run(async () => { try { await proc.WaitForExitAsync(); } catch { } _ = ui.BeginInvoke(() => _ = Engine?.CheckBrain()); });
+                    break;
+                }
+                case ModelKind.ChatGpt:
+                {
+                    var codex = CodexSession.Executable();
+                    if (codex is null) { Apps.Shell("https://github.com/openai/codex"); return; }
+                    var proc = Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"\"{codex}\" login & echo. & echo Sign-in finished. You can close this window. & pause\"") { UseShellExecute = true });
+                    if (proc is not null) _ = Task.Run(async () => { try { await proc.WaitForExitAsync(); } catch { } _ = ui.BeginInvoke(() => _ = Engine?.CheckBrain()); });
+                    break;
+                }
+                default:
+                    LaunchAgyLogin();
+                    break;
+            }
+        }
+        catch (Exception e) { Log("provider login", e); }
+    }
+
+    public void SaveProviderKey(string keyName, string secret)
+    {
+        Secrets.Set(keyName, secret);
+        ReloadModel();
+    }
+
+    public void DeleteProviderKey(string keyName)
+    {
+        Secrets.Delete(keyName);
+        ReloadModel();
+    }
+
+    public void SaveLiveApiKey(string secret)
+    {
+        Secrets.Set(DpapiSecretStore.GeminiLiveKeyName, secret);
+        window?.Refresh();
+    }
+
+    public void DeleteLiveApiKey()
+    {
+        Secrets.Delete(DpapiSecretStore.GeminiLiveKeyName);
+        window?.Refresh();
+    }
+
+    public async Task<IReadOnlyList<string>> FetchServerModelsAsync(CancellationToken ct = default)
+    {
+        var url = Settings.Model.Server();
+        var key = Settings.Model.KeyName is { } kn ? Secrets.Get(kn) : null;
+        return await ServerSession.Models(url, key, cancellationToken: ct);
+    }
+
+    public void ToggleLiveStream()
+    {
+        if (LiveStreamActive || LiveStreamConnecting) StopLiveStream();
+        else _ = StartLiveStreamAsync();
+    }
+
+    public async Task StartLiveStreamAsync()
+    {
+        if (LiveStream is null || LiveStreamActive || LiveStreamConnecting) return;
+        liveResumeActive = ContinuousActive;
+        liveResumeStandby = StandbyActive;
+        voiceOut?.Stop();
+        if (openMic?.Active == true)
+        {
+            activeListening = false;
+            openMic.SetStandbyMode(false);
+            openMic.Stop();
+            Engine?.SetContinuous(false);
+        }
+        if (Settings.AutoMuteMedia) audioFocus?.SetVoiceMute(true);
+        UpdateTray();
+        window?.Refresh();
+        var ok = await LiveStream.StartAsync(Settings.MicDevice);
+        if (!ok) RestoreMicAfterLiveStream(null);
+    }
+
+    public void StopLiveStream(string? reason = null)
+    {
+        if (LiveStream is null) return;
+        _ = LiveStream.StopAsync(reason);
+    }
+
+    private void RestoreMicAfterLiveStream(string? reason)
+    {
+        audioFocus?.SetVoiceMute(false);
+        if (liveResumeActive)
+        {
+            liveResumeActive = liveResumeStandby = false;
+            StartContinuousVoice(quiet: true);
+        }
+        else if (liveResumeStandby && Settings.WakeOnWord && Settings.VoiceMode == "toggle")
+        {
+            liveResumeActive = liveResumeStandby = false;
+            StartStandby(quiet: true);
+        }
+        else
+        {
+            liveResumeActive = liveResumeStandby = false;
+        }
+        if (!string.IsNullOrWhiteSpace(reason)) Engine?.Finish(reason, longer: true);
+        UpdateTray();
+        window?.Refresh();
     }
 
     public void LaunchAgyLogin()
@@ -830,8 +1036,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             }
 
             // Ambient / music / phone-call wake-word guard
+            var callApp = Settings.CallAutoPause ? audioFocus?.ActiveExternalMicApp() : null;
             var requireWake = Settings.WakeWordGuard == "always"
-                              || (Settings.WakeWordGuard == "auto" && openMic?.MediaPlaying == true);
+                              || (Settings.WakeWordGuard == "auto" && openMic?.MediaPlaying == true)
+                              || callApp is not null;
             if (requireWake && Engine.Question is null && direct is null && !called && kind is not (OpenTalkKind.Stop or OpenTalkKind.Off))
             {
                 Engine.EndListening(null);
@@ -975,6 +1183,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         SpeechSetup.Cancel();
         Updater?.Dispose();
         Screen.RestoreAppAccessibility();
+        try { LiveStream?.Dispose(); } catch (Exception e) { Log("live dispose", e); }
         try { Engine?.Shutdown(); } catch (Exception e) { Log("shutdown", e); }
         hooks?.Dispose();
         openMic?.Dispose();

@@ -1,0 +1,21 @@
+#!/bin/zsh
+# Builds .build/JARVIS.app. A stable signature keeps macOS permissions across rebuilds.
+set -e
+cd "${0:A:h}/.."
+swift build -c release
+app=".build/JARVIS.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp ".build/release/JARVIS" "$app/Contents/MacOS/JARVIS"
+cp "Support/Info.plist" "$app/Contents/Info.plist"
+ver_file="../VERSION"
+if [ ! -f "$ver_file" ]; then ver_file="VERSION"; fi
+if [ -f "$ver_file" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(tr -d '[:space:]' < "$ver_file")" "$app/Contents/Info.plist"
+fi
+cp Support/parakeet.py Support/setup-speech Support/JARVIS.icns "$app/Contents/Resources/"
+if [ -f ../LICENSE ]; then cp ../LICENSE "$app/Contents/Resources/"; fi
+if [ -f ../NOTICES.md ]; then cp ../NOTICES.md "$app/Contents/Resources/"; fi
+if ls Support/LICENSE.* >/dev/null 2>&1; then cp Support/LICENSE.* "$app/Contents/Resources/"; fi
+codesign --force --sign "${JARVIS_SIGN_IDENTITY:--}" "$app"
+codesign --verify --strict "$app" && echo "Built $app"

@@ -72,6 +72,87 @@ public static class Launch
 
     /// <summary>Windows 11 (build 22000 and later) opens notifications with Win+N. On Windows 10, Win+A opens the Action Center that holds them.</summary>
     public static string[] NotificationKeys(int build) => build >= 22000 ? new[] { "win", "n" } : new[] { "win", "a" };
+
+    private static readonly System.Text.RegularExpressions.Regex AndroidPackage = new(
+        @"^(com|org|net|io|app|me|de|ru|ua|jp|cn|tv|gg|co|uk|dev|ai)\.[a-z0-9_]+(\.[a-z0-9_]+)+$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>True when a shell:AppsFolder ID belongs to Windows Subsystem for Android (WSA) rather than a native Windows desktop app.</summary>
+    public static bool IsWsaApp(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        if (id.Contains("WindowsSubsystemForAndroid", StringComparison.OrdinalIgnoreCase)
+            || id.Contains("WsaClient", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (id.Contains('\\') || id.Contains('/') || id.Contains(':') || id.Contains('!') || id.Any(char.IsWhiteSpace))
+            return false;
+        if (id.StartsWith("com.squirrel.", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("Chrome._crx_", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("MSEdge._crx_", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("Brave._crx_", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (id.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".url", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".msc", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)
+            || id.EndsWith(".appref-ms", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return AndroidPackage.IsMatch(id);
+    }
+
+    /// <summary>True for apps where UIA FindAllDescendants can stall or deadlock modal WinUI 3 dialogs (Windows 11 Paint).</summary>
+    public static bool AvoidFastUiaScan(string? exe) =>
+        !string.IsNullOrEmpty(exe) && FileName(exe).Equals("mspaint.exe", StringComparison.OrdinalIgnoreCase);
+
+    private static readonly string[] ModalDialogTriggers =
+    {
+        "edit colors", "edit colour", "choose color", "color picker",
+        "save as", "page setup", "resize", "skew", "print...", "properties",
+    };
+
+    /// <summary>True when UIA InvokePattern risks blocking the target's UI thread on a modal dialog; use physical SendInput click instead.</summary>
+    public static bool PreferPhysicalClick(string? exe, string? role, string? label)
+    {
+        if (AvoidFastUiaScan(exe)) return true;
+        if (role is "button" or "menuitem" && !string.IsNullOrWhiteSpace(label))
+            return ModalDialogTriggers.Any(t => label.Contains(t, StringComparison.OrdinalIgnoreCase));
+        return false;
+    }
+}
+
+/// <summary>Pure audio device classification and error messages for Bluetooth headsets and microphones.</summary>
+public static class AudioQuirks
+{
+    private static readonly string[] HeadsetTokens =
+    {
+        "hands-free", "headset", "airpods", "bluetooth", "earbuds", "buds",
+        "major iv", "major iii", "major v", "jabra", "wh-1000", "wf-1000",
+        "bthhfenum", "bthenum",
+    };
+
+    public static bool IsBluetoothOrHeadset(string? friendlyName, string? deviceId = null) =>
+        (!string.IsNullOrEmpty(friendlyName) && HeadsetTokens.Any(t => friendlyName.Contains(t, StringComparison.OrdinalIgnoreCase)))
+        || (!string.IsNullOrEmpty(deviceId) && HeadsetTokens.Any(t => deviceId.Contains(t, StringComparison.OrdinalIgnoreCase)));
+
+    public static string ClassifyMicError(int hresult, string? message)
+    {
+        switch (unchecked((uint)hresult))
+        {
+            case 0x80070005:
+                return "Windows blocked microphone access. Enable desktop app mic access in Windows Settings -> Privacy -> Microphone.";
+            case 0x88890004:
+            case 0x8889000A:
+                return "The microphone is busy or switched Bluetooth profile. Try Windows Default or click Refresh mics in Voice & Audio.";
+            case 0x88890008:
+                return "That microphone uses an unsupported audio format. Switch to Windows Default in Voice & Audio.";
+            default:
+                var clean = Text.Prefix((message ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim(), 140);
+                return "Could not open the microphone" + (clean.Length > 0 ? $": {clean}" : ". Check Voice & Audio settings.");
+        }
+    }
 }
 
 /// <summary>Internet shortcut files (.url), as Steam, Epic and some installers put in the Start menu.</summary>
