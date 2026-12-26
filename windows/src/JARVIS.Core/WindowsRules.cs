@@ -103,9 +103,15 @@ public static class Launch
         return AndroidPackage.IsMatch(id);
     }
 
-    /// <summary>True for apps where UIA FindAllDescendants can stall or deadlock modal WinUI 3 dialogs (Windows 11 Paint).</summary>
+    private static readonly HashSet<string> AvoidFastScanExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // WinUI 3 modal dialogs (Windows 11 Paint) and wxWidgets classic Win32 apps (KiCad) where FindAllDescendants stalls.
+        "mspaint.exe", "kicad.exe", "eeschema.exe", "pcbnew.exe", "gerbview.exe", "pl_editor.exe",
+    };
+
+    /// <summary>True for apps where UIA FindAllDescendants can stall or deadlock modal dialogs / Win32 menu loops.</summary>
     public static bool AvoidFastUiaScan(string? exe) =>
-        !string.IsNullOrEmpty(exe) && FileName(exe).Equals("mspaint.exe", StringComparison.OrdinalIgnoreCase);
+        !string.IsNullOrEmpty(exe) && AvoidFastScanExes.Contains(FileName(exe));
 
     private static readonly string[] ModalDialogTriggers =
     {

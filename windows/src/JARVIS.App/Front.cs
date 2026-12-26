@@ -154,6 +154,34 @@ internal sealed record Front(nint Hwnd, int Pid, int AppPid, string Exe, string 
         return found;
     }
 
+    /// <summary>
+    /// Visible classic Win32 popup menus (#32768, ComboLBox) of the same process above this window.
+    /// Pure Win32 EnumWindows (&lt;1 ms) — never touches UIA so it cannot block on WM_ENTERMENULOOP.
+    /// </summary>
+    public List<nint> MenuPopups(int most = 3)
+    {
+        var found = new List<nint>();
+        if (IsFrameHost) return found;
+        var self = Hwnd;
+        var pid = Pid;
+        Native.EnumWindows((h, _) =>
+        {
+            if (h == self) return false;
+            try
+            {
+                if (Native.IsWindowVisible(h) && Native.Pid(h) == pid && !Native.Cloaked(h))
+                {
+                    var r = Native.Rect(h);
+                    if (r.Right - r.Left > 4 && r.Bottom - r.Top > 4 && Desktop.IsMenuPopupClass(Native.ClassName(h)))
+                        found.Add(h);
+                }
+            }
+            catch (Exception e) { Native.Log("menu popups", e); }
+            return found.Count < most;
+        }, 0);
+        return found;
+    }
+
     /// <summary>True when the owner chain of <paramref name="h"/> reaches <paramref name="top"/>.</summary>
     private static bool OwnedBy(nint h, nint top)
     {

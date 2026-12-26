@@ -42,7 +42,7 @@ internal static class NativeBridge
         var isPhotoApp = isPhotoshop
             || exe is "lightroom.exe" or "lightroomcc.exe" or "affinityphoto2.exe" or "photo.exe" or "gimp-2.10.exe" or "gimp-3.0.exe" or "paintdotnet.exe";
         var isVideoApp = exe is "capcut.exe" or "afterfx.exe" or "adobe premiere pro.exe" or "resolve.exe" or "kdenlive.exe" or "shotcut.exe";
-        var is3dApp = exe is "blender.exe" or "unity.exe" or "unrealeditor.exe" or "ue4editor.exe" or "fusion360.exe" or "inventor.exe" or "acad.exe" or "sldworks.exe" or "freecad.exe" or "openscad.exe" or "rhino.exe";
+        var is3dApp = exe is "blender.exe" or "unity.exe" or "unrealeditor.exe" or "ue4editor.exe" or "fusion360.exe" or "inventor.exe" or "acad.exe" or "sldworks.exe" or "freecad.exe" or "openscad.exe" or "rhino.exe" or "kicad.exe" or "eeschema.exe" or "pcbnew.exe" or "gerbview.exe" or "pl_editor.exe";
         var isDrawApp = isIllustrator
             || exe is "mspaint.exe" or "inkscape.exe" or "krita.exe" or "designer.exe" or "affinitydesigner2.exe" or "figma.exe" or "canva.exe" or "artcraft.exe";
         var isOfficeApp = exe is "winword.exe" or "excel.exe" or "powerpnt.exe" or "obsidian.exe" or "notion.exe" or "soffice.bin";
@@ -83,6 +83,8 @@ internal static class NativeBridge
                     "blender.exe" => $"Blender active: {front.Title} (MCP: blender | apptool 3d blender_recipes/blender_convert/blender_render)",
                     "unity.exe" => $"Unity active: {front.Title} (apptool 3d unity_info/unity_package/unity_script)",
                     "unrealeditor.exe" or "ue4editor.exe" => $"Unreal Editor active: {front.Title} (apptool 3d unreal_info/unreal_py)",
+                    "kicad.exe" or "eeschema.exe" or "pcbnew.exe" or "gerbview.exe" or "pl_editor.exe"
+                        => $"KiCad active ({exe}): {front.Title} (hotkeys: F8 Update PCB, A Symbol, W Wire, M Move, R Rotate, E Properties | MCP: cad)",
                     "fusion360.exe" or "inventor.exe" or "acad.exe" or "sldworks.exe" or "freecad.exe" or "openscad.exe" or "rhino.exe"
                         => $"CAD active ({exe}): {front.Title} (MCP: cad | apptool 3d inspect/openscad/cad_template)",
                     "illustrator.exe" => DrawBridge.TryReadIllustratorContext(),

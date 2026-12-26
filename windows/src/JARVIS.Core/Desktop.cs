@@ -50,6 +50,10 @@ public static class Desktop
     /// <summary>Classes of real popups: a menu, a combo box list.</summary>
     private static readonly HashSet<string> PopupClasses = new(StringComparer.Ordinal) { "#32768", "ComboLBox" };
 
+    /// <summary>True for classic Win32 modal popup menus and combo drop-downs whose owner enters a modal loop.</summary>
+    public static bool IsMenuPopupClass(string? className) =>
+        className is not null && PopupClasses.Contains(className);
+
     /// <summary>
     /// A window above the front one that belongs to it: owned by it (directly or through an owner chain), or a menu or
     /// list popup, or a Chromium popup (Chrome_WidgetWin_1 with WS_POPUP). Tool windows, tooltips and the desktop never count.

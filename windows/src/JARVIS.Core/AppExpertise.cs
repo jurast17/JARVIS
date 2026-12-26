@@ -117,6 +117,14 @@ public static class AppExpertise
         "Editor hotkeys: Ctrl+Space Content Drawer, End Snap to Floor, Alt+2/3/4 Wireframe/Unlit/Lit, Ctrl+Shift+S Save All.",
     };
 
+    private static readonly string[] KiCadRules =
+    {
+        "Prefer direct KiCad hotkeys or mcp \"cad\" (kicad_pcb_and_drc) over navigating the top Win32 menu bar whenever possible.",
+        "Schematic Editor (eeschema) hotkeys: F8 Update PCB from Schematic, A Add Symbol, P Add Power, W Add Wire, B Add Bus, L Net Label, M Move, G Drag (keep wires attached), R Rotate, X/Y Mirror, E Properties, V Edit Value, U Edit Reference, Del Delete, Esc Cancel tool, Ctrl+S Save, Ctrl+Z Undo.",
+        "PCB Editor (pcbnew) hotkeys: X Route Track, V Place Via, M Move, D Drag, R Rotate, F Flip Side, B Refill Zones, E Properties, Alt+3 3D Viewer, Ctrl+S Save.",
+        "When a classic Win32 dropdown menu is open, click the visible menu item or press Esc to close it before typing hotkeys.",
+    };
+
     private static readonly string[] CadRules =
     {
         "Prefer mcp \"cad\" \"...\" (supports Fusion, Inventor, AutoCAD, Revit, SolidWorks, CATIA, NX, Creo, Onshape, FreeCAD, OpenSCAD, Build123d, STEP DFM, FEA) and apptool 3d inspect / openscad / cad_template.",
@@ -444,6 +452,12 @@ public static class AppExpertise
         if (b is "unrealeditor.exe" or "ue4editor.exe" || a.Contains("unreal editor", StringComparison.Ordinal) || a.Contains("unreal engine", StringComparison.Ordinal))
             return "unreal";
 
+        if (b is "kicad.exe" or "eeschema.exe" or "pcbnew.exe" or "gerbview.exe" or "pl_editor.exe"
+            || a.Contains("kicad", StringComparison.Ordinal)
+            || t.Contains("редактор схем", StringComparison.Ordinal)
+            || t.Contains("редактор плат", StringComparison.Ordinal))
+            return "kicad";
+
         if (b is "fusion360.exe" or "inventor.exe" or "acad.exe" or "sldworks.exe" or "cnext.exe" or "ugraf.exe" or "xtop.exe" or "rhino.exe" or "freecad.exe" or "openscad.exe"
             || a.Contains("fusion", StringComparison.Ordinal)
             || a.Contains("solidworks", StringComparison.Ordinal)
@@ -548,6 +562,7 @@ public static class AppExpertise
             "blender" => BlenderRules,
             "unity" => UnityRules,
             "unreal" => UnrealRules,
+            "kicad" => KiCadRules,
             "cad" => CadRules,
             "mspaint" => MsPaintRules,
             "illustrator" => IllustratorRules,

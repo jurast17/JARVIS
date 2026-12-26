@@ -379,8 +379,15 @@ internal sealed class Screen : IDisposable
         var clock = Stopwatch.StartNew();
         timeouts = 0;
 
+        // When a classic Win32 dropdown menu (#32768 / ComboLBox) is open, the owner window sits in
+        // WM_ENTERMENULOOP and stalls UIA FromHandle/FindAllDescendants with 0x80131505 / 0x80040201.
+        // Scan ONLY the open menu popup(s) without touching the blocked main window behind them.
+        var menuPopups = front.MenuPopups();
+        if (menuPopups.Count > 0)
+            return ScanMenuPopups(front, menuPopups, clock, Math.Min(budgetMs, 260));
+
         // Fast path: single cross-process FindAllBuildCache (5-10x faster on Electron/Chrome/Chromium apps).
-        // Skip on apps where FindAllDescendants stalls WinUI 3 modal dialogs (e.g. MS Paint Edit Colors).
+        // Skip on apps where FindAllDescendants stalls modal dialogs / Win32 menu loops (e.g. MS Paint, KiCad).
         if (Launch.AvoidFastUiaScan(front.Exe))
             budgetMs = Math.Min(budgetMs, 350);
         else if (TryFastScan(front, clock, budgetMs) is { } fastShot)
@@ -431,6 +438,43 @@ internal sealed class Screen : IDisposable
             }
         }
         return new Shot(front, frame, items, index == total && !TimedOut, clock.Elapsed.TotalMilliseconds) { Web = web, WebReady = webReady };
+    }
+
+    private Shot ScanMenuPopups(Front front, IReadOnlyList<nint> menuPopups, Stopwatch clock, int budgetMs)
+    {
+        var fr = Native.FrameRect(front.Hwnd);
+        var frame = new RectD(fr.Left, fr.Top, Math.Max(0, fr.Right - fr.Left), Math.Max(0, fr.Bottom - fr.Top));
+        var items = new List<Item>();
+        timeouts = 0;
+        try
+        {
+            using (cache.Activate())
+            {
+                var queue = new List<(AutomationElement El, ControlType Parent, bool KidsCached)>();
+                foreach (var h in menuPopups)
+                {
+                    if (clock.ElapsedMilliseconds >= budgetMs || TimedOut) break;
+                    if (Root(h) is { } p) queue.Add((p, ControlType.Menu, true));
+                }
+                int index = 0;
+                while (index < queue.Count && index < 200 && items.Count < MostItems && clock.ElapsedMilliseconds < budgetMs && !TimedOut)
+                {
+                    var (node, parent, kidsCached) = queue[index++];
+                    if (Read(node) is not { } info) continue;
+                    var box = info.Box;
+                    if (Role(info, parent) is { } role && box.Width > 2 && box.Height > 2 && info.Enabled && !info.Offscreen)
+                    {
+                        var label = Label(node, info, role, kidsCached, deep: false);
+                        items.Add(new Item(new Target(role, label, role is "checkbox" or "radio" ? Checked(node, role) : null, box), node));
+                    }
+                    if (Leaves.Contains(info.Type)) continue;
+                    var kids = Kids(node, kidsCached);
+                    foreach (var k in kids.Kids.Take(120)) queue.Add((k, info.Type, kids.Cached));
+                }
+            }
+        }
+        catch (Exception e) { Failed("menu popup scan", e); }
+        return new Shot(front, frame, items, items.Count > 0 && !TimedOut, clock.Elapsed.TotalMilliseconds);
     }
 
     private Shot? TryFastScan(Front front, Stopwatch clock, int budgetMs)
@@ -560,11 +604,16 @@ internal sealed class Screen : IDisposable
                 try { run.Wait(450); } catch (AggregateException) { return false; }
                 return true;
             }
-            if (el.Patterns.SelectionItem.TryGetPattern(out var select)) { select.Select(); return true; }
+            if (el.Patterns.SelectionItem.TryGetPattern(out var select))
+            {
+                var run = Task.Run(select.Select);
+                try { return run.Wait(450); } catch (AggregateException) { return false; }
+            }
             if (el.Patterns.ExpandCollapse.TryGetPattern(out var expand))
             {
-                if (expand.ExpandCollapseState.ValueOrDefault == ExpandCollapseState.Expanded) expand.Collapse(); else expand.Expand();
-                return true;
+                var expanded = expand.ExpandCollapseState.ValueOrDefault == ExpandCollapseState.Expanded;
+                var run = Task.Run(() => { if (expanded) expand.Collapse(); else expand.Expand(); });
+                try { return run.Wait(450); } catch (AggregateException) { return false; }
             }
             if (el.Patterns.Toggle.TryGetPattern(out var other)) { other.Toggle(); return true; }
         }

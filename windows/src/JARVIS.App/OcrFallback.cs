@@ -90,6 +90,50 @@ internal static class OcrFallback
     public static Shot Augment(Shot shot)
     {
         if (shot.Blocked || ScreenLook.Secret(shot.Front.Exe)) return shot;
+
+        // Prioritize open classic Win32 menu popups (#32768 / ComboLBox) at 1:1 native scale for crisp menu labels.
+        var menuPopups = shot.Front.MenuPopups();
+        if (menuPopups.Count > 0)
+        {
+            var popupItems = new List<Item>();
+            var seen = new HashSet<string>(
+                shot.Items.Select(i => Router.Key(i.Target.Label)).Where(k => k.Length > 0),
+                StringComparer.Ordinal);
+            foreach (var h in menuPopups)
+            {
+                try
+                {
+                    var r = Rect(h);
+                    var w = r.Right - r.Left;
+                    var hh = r.Bottom - r.Top;
+                    if (w <= 12 || hh <= 12) continue;
+                    var scale = Math.Min(1.0, 1280.0 / Math.Max(w, hh));
+                    var cw = Math.Max(12, (int)Math.Round(w * scale));
+                    var ch = Math.Max(12, (int)Math.Round(hh * scale));
+                    var area = new RectD(r.Left, r.Top, w, hh);
+
+                    using var raw = new Bitmap(w, hh, PixelFormat.Format32bppArgb);
+                    using (var g = Graphics.FromImage(raw))
+                        g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, hh), CopyPixelOperation.SourceCopy);
+
+                    using var scaled = cw == w && ch == hh ? null : new Bitmap(raw, new Size(cw, ch));
+                    foreach (var (text, box) in RecognizeBitmap(scaled ?? raw, area))
+                    {
+                        var key = Router.Key(text);
+                        if (key.Length == 0 || !seen.Add(key)) continue;
+                        popupItems.Add(new Item(new Target("menuitem", text, null, box), null));
+                        if (popupItems.Count >= MaxOcrItems) break;
+                    }
+                }
+                catch (Exception e) { Log("ocr popup", e); }
+            }
+            if (popupItems.Count > 0)
+            {
+                popupItems.AddRange(shot.Items);
+                return shot with { Items = popupItems };
+            }
+        }
+
         var realCount = shot.Items.Count(i => i.Target.Role is not ("window button" or "menu"));
         if (shot.Complete && realCount >= SparseThreshold) return shot;
 

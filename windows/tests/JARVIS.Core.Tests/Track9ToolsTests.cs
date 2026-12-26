@@ -255,4 +255,47 @@ public sealed class Track9ToolsTests
         var all = ConnectorCatalog.Discover(Path.Combine(Path.GetTempPath(), "jarvis_no_home_" + Guid.NewGuid().ToString("N")));
         Assert.Contains(all, c => c.Id == "discord" && c.Category == "Messaging");
     }
+
+    // -------------------------------------------------------------------------
+    // v2.0.2: KiCad & Classic Win32 #32768 Menu Popup Protection
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("#32768", true)]
+    [InlineData("ComboLBox", true)]
+    [InlineData("Chrome_WidgetWin_1", false)]
+    [InlineData("wxWindowNR", false)]
+    public void Desktop_IsMenuPopupClass_IdentifiesClassicWin32Popups(string className, bool expected)
+    {
+        Assert.Equal(expected, Desktop.IsMenuPopupClass(className));
+    }
+
+    [Theory]
+    [InlineData("kicad.exe", true)]
+    [InlineData("eeschema.exe", true)]
+    [InlineData("pcbnew.exe", true)]
+    [InlineData("gerbview.exe", true)]
+    [InlineData("pl_editor.exe", true)]
+    [InlineData("mspaint.exe", true)]
+    [InlineData("chrome.exe", false)]
+    public void Launch_AvoidFastUiaScan_CoversKiCadAndPaint(string exe, bool expected)
+    {
+        Assert.Equal(expected, Launch.AvoidFastUiaScan(exe));
+    }
+
+    [Fact]
+    public void Launch_PreferPhysicalClick_ForcesPhysicalClickForKiCadMenus()
+    {
+        Assert.True(Launch.PreferPhysicalClick("eeschema.exe", "menu", "Інструменти"));
+        Assert.True(Launch.PreferPhysicalClick("kicad.exe", "menuitem", "Оновити плату зі схеми..."));
+    }
+
+    [Fact]
+    public void AppExpertise_DetectsKiCadProfileWithF8HotkeyRule()
+    {
+        Assert.Equal("kicad", AppExpertise.DetectProfileKey("Редактор схем", "eeschema.exe", "12 — Редактор схем", ""));
+        Assert.Equal("kicad", AppExpertise.DetectProfileKey("KiCad", "kicad.exe", "KiCad 8.0", ""));
+        var rules = AppExpertise.RulesFor("Редактор схем", "eeschema.exe", "12 — Редактор схем", "");
+        Assert.Contains(rules, r => r.Contains("F8", StringComparison.Ordinal));
+    }
 }

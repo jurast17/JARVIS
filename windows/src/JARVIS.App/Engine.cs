@@ -1453,6 +1453,7 @@ internal sealed class Engine
         var last = await Look(j);
         while (clock.ElapsedMilliseconds + 70 < SettleMs)
         {
+            if (last.Front.MenuPopups().Count > 0 && last.Targets.Count > 0) return last;
             await Task.Delay(70, j.Token);
             var next = await Look(j);
             if (Settling.Same(next.Front.Same(last.Front), last.Targets, last.Complete, next.Targets, next.Complete)) return next;
@@ -2110,8 +2111,8 @@ internal sealed class Engine
             {
                 shot = await Settled(j);
             }
-            // Automatically capture a fresh screenshot after visual actions (drawing/dragging/pointing) so long tasks proceed autonomously.
-            if (usedVisualAction && picturesOn && j.PendingPicture is null && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
+            // Automatically capture a fresh screenshot after visual actions OR when a UIA scan came back incomplete (e.g. Win32 menu loop).
+            if ((usedVisualAction || !shot.Complete) && picturesOn && j.PendingPicture is null && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
             {
                 try
                 {
