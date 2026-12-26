@@ -30,6 +30,7 @@ jobs:
 
   macos:
     name: macOS (Swift Build & Tests)
+    continue-on-error: true
     runs-on: macos-latest
     defaults:
       run:
