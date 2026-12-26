@@ -182,6 +182,7 @@ internal sealed class Engine
     private long grace, earlyAtMs;
     private Task<Shot?>? early;
     private Glimpse? pendingAttachment;
+    private string? pendingAttachmentPath;
     /// <summary>The last app in front that was not JARVIS.</summary>
     public nint LastApp { get; set; }
 
@@ -327,6 +328,8 @@ internal sealed class Engine
                 try
                 {
                     pendingAttachment = TutorialImporter.BuildImageGlimpse(filePath);
+                    pendingAttachmentPath = filePath;
+                    PainterBridge.LastAttachedImagePath = filePath;
                     if (text.Length == 0) text = "Describe and analyze the attached image.";
                 }
                 catch (Exception e) { Native.Log("attach image", e); }
@@ -1169,6 +1172,11 @@ internal sealed class Engine
             j.Looks++;
             pendingAttachment = null;
         }
+        if (pendingAttachmentPath is { } attPath)
+        {
+            j.Trail.Add($"attached image path: {Prompt.Quote(attPath, 180)}");
+            pendingAttachmentPath = null;
+        }
         job = j;
         var scan = early; early = null;
         Show(j, text);
@@ -1893,7 +1901,7 @@ internal sealed class Engine
                                 history.Add($"apptool {at.Domain} {at.Action}: ok");
                                 j.Acted();
                                 if ((at.Domain == "photo" && at.Action is not ("info" or "presets" or "xmp" or "retouch" or "auto_retouch"))
-                                    || (at.Domain == "draw" && at.Action is "ai_shape" or "ai_trace" or "ai_jsx"))
+                                    || (at.Domain == "draw" && at.Action is "ai_shape" or "ai_trace" or "ai_jsx" or "paint_live"))
                                     visualWorkDone = true;
                             }
                             catch (Miss miss)
@@ -1902,7 +1910,7 @@ internal sealed class Engine
                             }
                             if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files"
                                 || (at.Domain == "game" && at.Action is "presets" or "game_info" or "sample_pixel" or "list_macros" or "save_macro" or "delete_macro")
-                                || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export"))
+                                || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export" or "paint_live"))
                                 || (at.Domain == "office" && at.Action is not ("word_insert" or "word_replace" or "excel_write" or "ppt_add_slide"))
                                 || at.Action is "info" or "presets" or "xmp" or "retouch" or "auto_retouch")
                                 usedBgOnly = true;

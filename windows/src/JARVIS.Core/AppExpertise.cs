@@ -10,7 +10,7 @@ public static class AppExpertise
     private static readonly string[] PhotoshopRules =
     {
         "Prefer apptool photo ... (direct COM ExtendScript, instant, single Ctrl+Z undo via suspendHistory) or mcp \"photoshop\" \"...\" over clicking sliders/menus blindly.",
-        "Always inspect document and layer state first with apptool photo info when layers matter.",
+        "Always inspect document and layer state first with apptool photo info when layers matter. For painterly reproductions of a reference image, use apptool draw paint_image \"style=oil photoshop=true\" or live Brush Tool strokes via apptool draw paint_live \"style=oil strokes=220\".",
         "Always work non-destructively: use apptool photo camera_raw \"...\" (auto-wraps active layer as Smart Object), apptool photo freq_sep \"radius=5\" (skin retouch preserving pores), and apptool photo dodge_burn (50% gray Soft Light).",
         "Use apptool photo grade \"portrait|cinematic|editorial|vivid|matte_film|bw_dramatic|clean_studio\" for cohesive Smart Filter looks, and apptool photo adjust \"curves|levels|hue_sat|color_balance|vibrance|bw\" for Adjustment Layers.",
         "Use apptool photo layer \"new|duplicate|stamp_visible|smart_object|mask|invert_mask|opacity <0-100>|blend <mode>|select <name>|toggle <name>|delete <name>\" and apptool photo export \"format=jpg|png|psd quality=10 path=...\" to keep source PSD intact.",
@@ -133,7 +133,7 @@ public static class AppExpertise
 
     private static readonly string[] MsPaintRules =
     {
-        "STABILITY GUARDRAIL: Avoid clicking Windows 11 Paint's 'Edit Colors' custom color modal repeatedly (it can freeze Paint). Use the 20 ribbon swatches for interactive strokes, OR use apptool draw canvas_render / palette_swatch with clipboard=true and paste (Ctrl+V) for exact custom colors, gradients, and crisp typography.",
+        "STABILITY GUARDRAIL: Avoid clicking Windows 11 Paint's 'Edit Colors' custom color modal repeatedly (it can freeze Paint). Use the 20 ribbon swatches for interactive strokes, OR use apptool draw canvas_render / paint_image (oil|watercolor|impressionist|sketch|realistic) with clipboard=true and paste (Ctrl+V) for full-color exact art. Use apptool draw paint_live for live curved sketch strokes.",
         "Batch cohesive curve/stroke/drag shapes per turn, then look to visually verify and Ctrl+Z undo if misaligned.",
         "Verified Win11 Paint hotkeys: P Pencil, B Bucket Fill, E Eraser, S Select, T Text, Z Magnifier, Ctrl++/Ctrl+- Brush size, Ctrl+0 100%, Ctrl+1 Fit screen, Ctrl+Shift+C Copy Visible Layers, Ctrl+Shift+H Toggle Background, Shift+drag straight lines (Left=Primary color, Right=Secondary color).",
     };
@@ -147,7 +147,7 @@ public static class AppExpertise
 
     private static readonly string[] ArtCraftRules =
     {
-        "Composition-first AI canvas workflow: block layout, shapes, and references on separate layers first, then guide rendering non-destructively.",
+        "Composition-first AI canvas workflow: block layout, shapes, and references on separate layers first, then guide rendering non-destructively. Use apptool draw paint_image \"clipboard=true\" or paint_live for coarse-to-fine brushstroke painting from reference images.",
         "Standard canvas hotkeys: Space+drag Pan, Ctrl+Space+drag Zoom, R Rotate Canvas, [ / ] Brush size, Alt Eyedropper, Shift+drag Straight line, Ctrl+J Duplicate layer, Ctrl+D Deselect.",
     };
 
@@ -165,7 +165,7 @@ public static class AppExpertise
 
     private static readonly string[] KritaRules =
     {
-        "Always paint non-destructively using Paint/Filter/Vector layers and clipping groups (Ctrl+Shift+G).",
+        "Always paint non-destructively using Paint/Filter/Vector layers and clipping groups (Ctrl+Shift+G). For reference-image brushstroke painting, use apptool draw paint_image \"clipboard=true\" or paint_live.",
         "Verified Krita hotkeys: B Freehand Brush, E Toggle Eraser mode, M Mirror Canvas, Tab Canvas-Only, Ctrl+J Duplicate Layer, Space+drag Pan, Shift+drag Resize Brush, Alt+click Sample Color.",
     };
 

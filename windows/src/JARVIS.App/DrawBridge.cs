@@ -87,18 +87,21 @@ internal static class DrawBridge
             "svg_clean" => Task.FromResult(RunSvgClean(args)),
             "svg_create" => Task.FromResult(RunSvgCreate(args)),
             "canvas_render" => Task.Run(() => RunCanvasRender(args), ct),
+            "paint_image" => Task.Run(() => PainterBridge.RunPaintImage(args), ct),
+            "paint_live" => PainterBridge.RunPaintLiveAsync(args, front, ct),
             "inkscape_export" => RunInkscapeExportAsync(args, ct),
             "ai_info" => Task.Run(RunAiInfo, ct),
             "ai_shape" => Task.Run(() => RunAiShape(args), ct),
             "ai_trace" => Task.Run(() => RunAiTrace(args), ct),
             "ai_export" => Task.Run(() => RunAiExport(args), ct),
             "ai_jsx" => Task.Run(() => RunAiJsx(args), ct),
-            _ => throw new Miss($"Unknown draw action '{act}'. Use presets, palette_swatch, svg_info, svg_recolor, svg_clean, svg_create, canvas_render, inkscape_export, ai_info, ai_shape, ai_trace, ai_export, or ai_jsx."),
+            _ => throw new Miss($"Unknown draw action '{act}'. Use presets, palette_swatch, svg_info, svg_recolor, svg_clean, svg_create, canvas_render, paint_image, paint_live, inkscape_export, ai_info, ai_shape, ai_trace, ai_export, or ai_jsx."),
         };
     }
 
     private static string RunPresets() =>
-        "Draw Actions: presets, palette_swatch, svg_info, svg_recolor, svg_clean, svg_create, canvas_render, inkscape_export, ai_info, ai_shape, ai_trace, ai_export, ai_jsx"
+        "Draw Actions: presets, palette_swatch, svg_info, svg_recolor, svg_clean, svg_create, canvas_render, paint_image, paint_live, inkscape_export, ai_info, ai_shape, ai_trace, ai_export, ai_jsx"
+        + "\nPainter styles: " + string.Join(", ", BrushstrokePlanner.Styles)
         + "\nPalette harmonies: " + string.Join(", ", ColorPaletteEngine.HarmonyNames)
         + "\nPalette moods: " + string.Join(", ", ColorPaletteEngine.MoodNames)
         + "\nSVG templates: " + string.Join(", ", SvgEngine.Templates);
@@ -291,7 +294,7 @@ internal static class DrawBridge
         return $"Rendered anti-aliased canvas {w}x{h} -> {outPath}{clipNote}";
     }
 
-    private static void CopyBitmapToClipboardSta(Bitmap source)
+    internal static void CopyBitmapToClipboardSta(Bitmap source)
     {
         using var clone = (Bitmap)source.Clone();
         var thread = new Thread(() =>

@@ -622,7 +622,7 @@ internal static class PhotoBridge
         return $"{(res.Created ? "Created" : "Updated")} XMP sidecar {res.XmpPath} ({res.Summary}). In Lightroom, run Metadata -> Read Metadata from File.";
     }
 
-    private static string RunPhotoshopJsx(string js, bool wrapHistory, string historyName)
+    internal static string RunPhotoshopJsx(string js, bool wrapHistory, string historyName)
     {
         object? psObj = null;
         try

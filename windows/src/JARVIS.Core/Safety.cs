@@ -265,7 +265,7 @@ public static class Safety
                 if (at.Action is "camera_raw" or "freq_sep" or "dodge_burn" or "grade" or "adjust" or "layer" or "xmp" or "retouch" or "auto_retouch"
                     or "trim" or "cut_silence" or "reframe" or "proxy" or "normalize" or "extract_audio" or "thumbnail" or "gif" or "concat" or "srt" or "edl" or "resolve_markers"
                     or "blender_convert" or "blender_render" or "openscad" or "cad_template" or "unity_package" or "unity_script"
-                    or "svg_recolor" or "svg_clean" or "svg_create" or "canvas_render" or "inkscape_export" or "ai_shape" or "ai_trace"
+                    or "svg_recolor" or "svg_clean" or "svg_create" or "canvas_render" or "paint_image" or "paint_live" or "inkscape_export" or "ai_shape" or "ai_trace"
                     or "docx_create" or "xlsx_create" or "pptx_create" or "csv_to_xlsx" or "vault_daily" or "word_insert" or "excel_write" or "ppt_add_slide"
                     or "look" or "combo" or "repeat_key" or "wait_pixel" or "save_macro" or "run_macro"
                     or "clean" or "convert" or "fade" or "tempo" or "obs_scene" or "zip_create")
