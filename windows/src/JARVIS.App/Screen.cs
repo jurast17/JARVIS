@@ -260,33 +260,39 @@ internal sealed class Screen : IDisposable
     /// <summary>Web pages are a Document that holds the page's controls, not a text area.</summary>
     private static bool IsPage(Info i) => i.Framework is "Chrome" or "Gecko" || i.Aria is "document" or "application";
 
-    private static string? Role(Info i, ControlType parent) => i.Type switch
+    private static string? Role(Info i, ControlType parent)
     {
-        ControlType.Button or ControlType.SplitButton => parent == ControlType.TitleBar || WindowButtons.Contains(i.Id) ? "window button" : "button",
-        ControlType.CheckBox => "checkbox",
-        ControlType.RadioButton => "radio",
-        ControlType.Hyperlink => "link",
-        ControlType.ComboBox => "popup",
-        ControlType.MenuItem => parent == ControlType.MenuBar ? "menu" : "menuitem",
-        // The search role comes from the app or page's own role, never from a label. Safety relies on that.
-        ControlType.Edit => i.Password ? "password" : i.Aria is "searchbox" ? "search" : "field",
-        ControlType.Document => IsPage(i) ? null : i.Password ? "password" : "textarea",
-        ControlType.TabItem => "tab",
-        ControlType.ListItem => "listitem",
-        ControlType.DataItem => "row",
-        ControlType.TreeItem => "treeitem",
-        ControlType.Slider => "slider",
-        ControlType.Custom => i.Aria.Trim().ToLowerInvariant() switch
+        var aria = i.Aria.Trim().ToLowerInvariant();
+        if (aria == "searchbox") return "search";
+        if (aria == "textbox") return i.Password ? "password" : "textarea";
+        return i.Type switch
         {
-            "switch" => "checkbox",
-            "button" => "button",
-            "tab" => "tab",
-            "combobox" => "popup",
-            "slider" => "slider",
+            ControlType.Button or ControlType.SplitButton => parent == ControlType.TitleBar || WindowButtons.Contains(i.Id) ? "window button" : "button",
+            ControlType.CheckBox => "checkbox",
+            ControlType.RadioButton => "radio",
+            ControlType.Hyperlink => "link",
+            ControlType.ComboBox => "popup",
+            ControlType.MenuItem => parent == ControlType.MenuBar ? "menu" : "menuitem",
+            // The search role comes from the app or page's own role, never from a label. Safety relies on that.
+            ControlType.Edit => i.Password ? "password" : "field",
+            ControlType.Document => IsPage(i) ? null : i.Password ? "password" : "textarea",
+            ControlType.TabItem => "tab",
+            ControlType.ListItem => "listitem",
+            ControlType.DataItem => "row",
+            ControlType.TreeItem => "treeitem",
+            ControlType.Slider => "slider",
+            ControlType.Custom => aria switch
+            {
+                "switch" => "checkbox",
+                "button" => "button",
+                "tab" => "tab",
+                "combobox" => "popup",
+                "slider" => "slider",
+                _ => null,
+            },
             _ => null,
-        },
-        _ => null,
-    };
+        };
+    }
 
     private static bool IsFieldRole(string role) => role is "field" or "textarea" or "search" or "password";
 
@@ -549,7 +555,20 @@ internal sealed class Screen : IDisposable
             if (el is null || Read(el) is not { } info) return null;
             var pid = el.Properties.ProcessId.ValueOrDefault;
             if (pid != front.Pid && pid != front.AppPid) return null;
-            var role = Role(info, ControlType.Unknown) ?? info.Type.ToString().ToLowerInvariant();
+            var role = Role(info, ControlType.Unknown);
+            if (role is null)
+            {
+                if (Safety.IsTerminalApp(front.Exe) && info.Type is ControlType.Document or ControlType.Pane or ControlType.Text or ControlType.Custom or ControlType.Window)
+                    role = "terminal";
+                else if (info.Password)
+                    role = "password";
+                else if (el.Patterns.Value.TryGetPattern(out var vp) && !vp.IsReadOnly.ValueOrDefault)
+                    role = "textarea";
+                else if (info.Type is ControlType.Document or ControlType.Group or ControlType.Custom or ControlType.Pane && info.Enabled && el.Patterns.Text.IsSupported)
+                    role = "textarea";
+                else
+                    role = info.Type.ToString().ToLowerInvariant();
+            }
             return (new Target(role, Label(el, info, role), Checked(el, role), info.Box), el);
         }
         catch (Exception e) { Native.Log("focus", e); return null; }

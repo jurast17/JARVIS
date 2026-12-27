@@ -157,6 +157,16 @@ public class Phase4Tests
             "minimal");
         var duplexObj = JsonNode.Parse(GeminiLiveClient.BuildCreateInteractionJson(duplexCfg))!.AsObject();
         Assert.Equal("medium", (string?)duplexObj["generation_config"]?["thinking_level"]);
+        Assert.Equal("audio/pcm;rate=16000", (string?)live1Obj["generation_config"]?["audio_config"]?["input_stream"]);
+        Assert.Equal("auto", (string?)live1Obj["generation_config"]?["audio_config"]?["vad_mode"]);
+        Assert.Equal("audio/pcm;rate=16000", (string?)duplexObj["generation_config"]?["audio_config"]?["input_stream"]);
+        Assert.Null(duplexObj["generation_config"]?["audio_config"]?["vad_mode"]);
+
+        // interaction.connect MUST send "id" (not "interaction_id")
+        var connObj = JsonNode.Parse(GeminiLiveClient.BuildConnectEventJson("int-abc-123"))!.AsObject();
+        Assert.Equal("interaction.connect", (string?)connObj["event_type"]);
+        Assert.Equal("int-abc-123", (string?)connObj["id"]);
+        Assert.Null(connObj["interaction_id"]);
     }
 
     [Fact]

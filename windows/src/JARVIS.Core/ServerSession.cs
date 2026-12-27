@@ -139,7 +139,7 @@ public sealed class ServerSession : IBrain, IDisposable
                 foreach (var l in reply.Add(more)) say(l);
             if (first1["finish_reason"] is JsonValue f && f.TryGetValue<string>(out var why))
             {
-                if (why != "stop") throw new BrainError("The AI model's answer was cut off.");
+                if (!string.Equals(why, "stop", StringComparison.OrdinalIgnoreCase)) throw new BrainError("The AI model's answer was cut off.");
                 ended = true;
             }
         }

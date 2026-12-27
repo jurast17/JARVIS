@@ -24,7 +24,7 @@ internal static class ConnectorBridge
         var hint = ConnectorGuidance.PromptHintFor(connector);
         var maxLines = isLong ? 12 : 6;
         var scopedPrompt =
-            $"Use ONLY the connected \"{connector}\" MCP server or plugin to complete this task: {task}. " +
+            $"Use ONLY the connected \"{connector}\" MCP server, plugin CLI, or skill (for Google Workspace plugins like gcalendar/gmail/gdrive/gdocs/gsheets/gslides or github/gh, run the installed plugin CLI directly) to complete this task: {task}. " +
             (hint is not null ? hint + " " : "") +
             $"Do not modify unrelated files or open desktop apps. Return ONLY a concise factual answer (max {maxLines} short lines, include any saved file paths/job IDs/URLs, no markdown fences).";
 
@@ -49,10 +49,12 @@ internal static class ConnectorBridge
             psi.ArgumentList.Add(modelId.Trim());
         }
 
-        // Preserve zero-API-key cloud boundary: strip ambient API keys from child env.
+        // Only drop GEMINI_API_KEY so agy's own LLM stays on the Antigravity cloud login,
+        // while preserving GOOGLE_API_KEY / GOOGLE_APPLICATION_CREDENTIALS / OPENAI_API_KEY / ANTHROPIC_API_KEY
+        // so user-configured stdio MCP servers (like youtube) inherit their credentials cleanly.
         foreach (var key in psi.Environment.Keys.ToList())
         {
-            if (AntigravitySession.Drops(key))
+            if (key.Equals("GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase))
                 psi.Environment.Remove(key);
         }
 
@@ -86,7 +88,50 @@ internal static class ConnectorBridge
 
         var parsed = ExtractResponseText(stdout);
         AppLog.Info("mcp", $"done connector={connector} chars={parsed.Length}");
-        return Native.Prefix(parsed.Length > 0 ? parsed : (stderr.Length > 0 ? stderr : "Connector returned no data."), isLong ? 2400 : 1200);
+        var output = parsed.Length > 0 ? parsed : (stderr.Length > 0 ? stderr : "Connector returned no data.");
+        if (output.Contains("needs authentication", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("not signed in", StringComparison.OrdinalIgnoreCase))
+        {
+            AppLog.Info("mcp", $"auth required for connector={connector}");
+            output += $"\n[Hint: agy CLI needs a one-time OAuth sign-in for '{connector}'. Open Settings -> 06 Connectors & Live -> Sign in (CLI), or run: apptool jarvis action \"name=auth_connector connector={connector}\"]";
+        }
+        else if (output.Contains("API key not valid", StringComparison.OrdinalIgnoreCase)
+                 || output.Contains("API_KEY_INVALID", StringComparison.OrdinalIgnoreCase))
+        {
+            AppLog.Info("mcp", $"invalid api key for connector={connector}");
+            output += $"\n[Hint: '{connector}' MCP server reported an invalid API key. Check its configured env/key in Antigravity MCP config (`agy mcp list`).]";
+        }
+        return Native.Prefix(output, isLong ? 2400 : 1200);
+    }
+
+    public static void LaunchPluginAuth(string connectorId, Action? onClosed = null)
+    {
+        var agy = AntigravitySession.Executable();
+        if (agy is null)
+        {
+            Apps.Shell("https://antigravity.google/");
+            return;
+        }
+        var cleanId = (connectorId ?? "").Trim();
+        if (cleanId.Length == 0) return;
+        try
+        {
+            var prompt = $"Run the {cleanId} plugin CLI to trigger sign-in and guide me through completing OAuth authentication.";
+            var psi = new ProcessStartInfo("cmd.exe", $"/c \"\"{agy}\" -i \"{prompt}\" & echo. & echo Finished. You can close this window. & pause\"")
+            {
+                UseShellExecute = true,
+            };
+            var proc = Process.Start(psi);
+            if (proc is not null && onClosed is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await proc.WaitForExitAsync().ConfigureAwait(false); } catch { }
+                    onClosed();
+                });
+            }
+        }
+        catch (Exception e) { Native.Log("mcp auth", e); }
     }
 
     public static void LaunchInstall(string installCommand, Action? onClosed = null)

@@ -46,6 +46,7 @@ internal sealed class LiveStreamHost : IDisposable
 
     private GeminiLiveClient? client;
     private WasapiCapture? capture;
+    private MMDevice? captureDevice;
     private WasapiOut? player;
     private BufferedWaveProvider? playBuffer;
     private CancellationTokenSource? sessionCts;
@@ -190,6 +191,7 @@ internal sealed class LiveStreamHost : IDisposable
                 videoTask = Task.Run(() => VideoLoopAsync(token), CancellationToken.None);
             budgetTask = Task.Run(() => BudgetAndIdleLoopAsync(isDuplex, token), CancellationToken.None);
 
+            AppLog.Info("live", $"connected model={activeModel} video={settings.LiveVideoEnabled}");
             StateChanged?.Invoke();
             return true;
         }
@@ -227,6 +229,12 @@ internal sealed class LiveStreamHost : IDisposable
         }
 
         var cap = new WasapiCapture(device);
+        captureDevice = device;
+        cap.RecordingStopped += (_, e) =>
+        {
+            if (e.Exception is not null)
+                AppLog.Info("live", $"mic capture stopped: {e.Exception.Message}");
+        };
         var wf = cap.WaveFormat;
         var isFloat = wf.Encoding == WaveFormatEncoding.IeeeFloat || wf.BitsPerSample == 32;
         var channels = Math.Max(1, wf.Channels);
@@ -296,7 +304,7 @@ internal sealed class LiveStreamHost : IDisposable
                     if ((now - lastSpeechUtc).TotalSeconds <= HangoverSeconds && client is { IsOpen: true } c)
                     {
                         Interlocked.Add(ref activeAudioMsPending, 200);
-                        _ = c.SendAudioAsync(bytes);
+                        _ = SendAudioSafeAsync(c, bytes);
                     }
                 }
             }
@@ -304,6 +312,12 @@ internal sealed class LiveStreamHost : IDisposable
 
         capture = cap;
         cap.StartRecording();
+    }
+
+    private static async Task SendAudioSafeAsync(GeminiLiveClient c, byte[] bytes)
+    {
+        try { await c.SendAudioAsync(bytes).ConfigureAwait(false); }
+        catch (Exception ex) { AppLog.Info("live", $"audio send skipped: {ex.Message}"); }
     }
 
     private static float ReadMonoSample(byte[] buf, int frameIdx, int frameStride, int bytesPerSample, int channels, bool isFloat)
@@ -547,7 +561,10 @@ internal sealed class LiveStreamHost : IDisposable
 
             using var raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(raw))
+            {
                 g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                ScreenLook.DrawCursor(g, bounds.Left, bounds.Top, bounds.Width, bounds.Height);
+            }
 
             using var thumbBmp = new Bitmap(WatchMath.ThumbWidth, WatchMath.ThumbHeight, PixelFormat.Format24bppRgb);
             using (var gThumb = Graphics.FromImage(thumbBmp))
@@ -617,6 +634,7 @@ internal sealed class LiveStreamHost : IDisposable
         }
         if (!wasActive) return;
 
+        AppLog.Info("live", $"stopping: {reason ?? "user"}");
         await CleanupAsync().ConfigureAwait(false);
         budget.Save();
         StateChanged?.Invoke();
@@ -629,6 +647,8 @@ internal sealed class LiveStreamHost : IDisposable
         try { capture?.StopRecording(); } catch { }
         try { capture?.Dispose(); } catch { }
         capture = null;
+        try { captureDevice?.Dispose(); } catch { }
+        captureDevice = null;
 
         try { player?.Stop(); } catch { }
         try { player?.Dispose(); } catch { }
@@ -655,6 +675,7 @@ internal sealed class LiveStreamHost : IDisposable
         try { sessionCts?.Cancel(); } catch { }
         try { capture?.StopRecording(); } catch { }
         try { capture?.Dispose(); } catch { }
+        try { captureDevice?.Dispose(); } catch { }
         try { player?.Stop(); } catch { }
         try { player?.Dispose(); } catch { }
         var c = client;

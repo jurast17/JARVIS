@@ -185,6 +185,8 @@ internal sealed class Engine
     private string? pendingAttachmentPath;
     /// <summary>The last app in front that was not JARVIS.</summary>
     public nint LastApp { get; set; }
+    /// <summary>Callback allowing JARVIS to inspect/modify its own settings and actions via <c>apptool jarvis</c>.</summary>
+    public Func<string, string, CancellationToken, Task<string>>? JarvisAppHandler { get; set; }
 
     private static readonly string BrainFolder = Path.Combine(Settings.LocalFolder, "brain");
     private static readonly HashSet<string> Browsers = new(StringComparer.OrdinalIgnoreCase)
@@ -1895,6 +1897,7 @@ internal sealed class Engine
                                     "audio" => await AudioObsBridge.RunAsync(at.Action, at.Args, shot.Front, token),
                                     "dev" => await DevFilesBridge.RunDevAsync(at.Action, at.Args, shot.Front, token),
                                     "files" => await DevFilesBridge.RunFilesAsync(at.Action, at.Args, shot.Front, token),
+                                    "jarvis" => JarvisAppHandler is not null ? await JarvisAppHandler(at.Action, at.Args, token) : throw new Miss("JARVIS self-control is unavailable."),
                                     _ => throw new Miss($"Unknown apptool domain '{at.Domain}'."),
                                 };
                                 text.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
@@ -1908,7 +1911,7 @@ internal sealed class Engine
                             {
                                 history.Add($"failed apptool {at.Domain} {at.Action}: {miss.Text}");
                             }
-                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files"
+                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis"
                                 || (at.Domain == "game" && at.Action is "presets" or "game_info" or "sample_pixel" or "list_macros" or "save_macro" or "delete_macro")
                                 || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export" or "paint_live"))
                                 || (at.Domain == "office" && at.Action is not ("word_insert" or "word_replace" or "excel_write" or "ppt_add_slide"))
@@ -2302,11 +2305,23 @@ internal sealed class Engine
         if (Front.Current() is not { } now || !now.Same(front)) throw new Miss("The app in front changed.");
     }
 
-    /// <summary>After a confirm wait: the focus must still be the one that was approved, and never a password field.</summary>
+    private static bool IsNonEditableControlRole(string? role) =>
+        role is "button" or "window button" or "checkbox" or "radio" or "link" or "tab" or "menu" or "menuitem" or "slider";
+
+    /// <summary>After a confirm wait: the focus must not have moved to a password field or a different non-editable control.</summary>
     private async Task Unmoved(Front front, Target? was, CancellationToken token)
     {
         var now = (await Task.Run(() => screen.Focus(front), token))?.Target;
-        if (now?.Role == "password" || now?.Role != was?.Role || now?.Label != was?.Label) throw new DiveError("The focus moved, so I stopped.");
+        if (now?.Role == "password") throw new DiveError("I never type into password fields.");
+        if (was is null || now is null) return;
+        if (was.IsField)
+        {
+            if (IsNonEditableControlRole(now.Role))
+                throw new DiveError("The focus moved, so I stopped.");
+            return;
+        }
+        if (!SameKind(now.Role, was.Role))
+            throw new DiveError("The focus moved, so I stopped.");
     }
 
     private static bool SameKind(string a, string b) =>
@@ -2359,11 +2374,28 @@ internal sealed class Engine
                     }
                 }
                 var focus = await Task.Run(() => screen.Focus(front), token);
-                if (focus is not { } f || !(f.Target.IsField || f.Target.Role == "password")) throw new Miss("Click into a text field first.");
-                await Gate(j, step, null, f.Target, front.Exe);
+                Target? effective = focus?.Target;
+                var focusEl = focus?.Element;
+                if (effective?.Role != "password" && (effective is null || !effective.IsField))
+                {
+                    if (t.N is null && !Safety.IsPasswordApp(front.Exe)
+                        && (Safety.IsTerminalApp(front.Exe) || effective is null || !IsNonEditableControlRole(effective.Role)))
+                    {
+                        effective = new Target(Safety.IsTerminalApp(front.Exe) ? "terminal" : "textarea", effective?.Label ?? front.Name);
+                    }
+                    else if (t.N is not null && Safety.IsTerminalApp(front.Exe))
+                    {
+                        effective = new Target("terminal", effective?.Label ?? front.Name);
+                    }
+                    else
+                    {
+                        throw new Miss("Click into a text field first.");
+                    }
+                }
+                await Gate(j, step, null, effective, front.Exe);
                 Same(front);
-                // The owner may have waited a while at the question: the focus must be what was approved.
-                await Unmoved(front, f.Target, token);
+                // The owner may have waited a while at the question: the focus must not have moved to a password field or button.
+                await Unmoved(front, effective, token);
                 j.Acted();
                 var chars = new StringInfo(t.Text).LengthInTextElements;
                 // A new search replaces the old one. Adding to it finds nothing.
@@ -2371,7 +2403,7 @@ internal sealed class Engine
                 {
                     Same(front); Input.Keys(new[] { "ctrl", "a" }); await Task.Delay(30, token);
                 }
-                else if (!t.Text.Contains('\n') && await Task.Run(() => screen.SetEmpty(f.Element, t.Text), token))
+                else if (focusEl is not null && effective.Role != "terminal" && !t.Text.Contains('\n') && await Task.Run(() => screen.SetEmpty(focusEl, t.Text), token))
                     return $"typed {chars} characters";
                 await Input.Type(t.Text, () => { token.ThrowIfCancellationRequested(); Same(front); }, async () =>
                 {

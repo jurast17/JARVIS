@@ -223,6 +223,7 @@ internal static class ScreenLook
             using (var g = Graphics.FromImage(raw))
             {
                 g.CopyFromScreen(left, top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                DrawCursor(g, left, top, w, h);
             }
 
             if (outW == w && outH == h)
@@ -261,6 +262,58 @@ internal static class ScreenLook
             raw.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Draws the real Windows mouse cursor (plus a subtle high-contrast cyan hotspot halo) directly onto
+    /// the in-memory capture bitmap so Gemini always sees exactly where the cursor is pointing.
+    /// </summary>
+    internal static void DrawCursor(Graphics g, int captureLeft, int captureTop, int captureW, int captureH)
+    {
+        try
+        {
+            var ci = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
+            if (!GetCursorInfo(ref ci) || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor == 0)
+                return;
+
+            int hx = ci.ptScreenPos.X - captureLeft;
+            int hy = ci.ptScreenPos.Y - captureTop;
+            if (hx < -32 || hy < -32 || hx > captureW + 32 || hy > captureH + 32)
+                return;
+
+            if (hx >= 0 && hy >= 0 && hx <= captureW && hy <= captureH)
+            {
+                var prevSmooth = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using var shadowPen = new Pen(Color.FromArgb(170, 0, 0, 0), 3.0f);
+                using var ringPen = new Pen(Color.FromArgb(225, 0, 212, 255), 1.8f);
+                g.DrawEllipse(shadowPen, hx - 9f, hy - 9f, 18f, 18f);
+                g.DrawEllipse(ringPen, hx - 9f, hy - 9f, 18f, 18f);
+                g.SmoothingMode = prevSmooth;
+            }
+
+            if (GetIconInfo(ci.hCursor, out var ii))
+            {
+                try
+                {
+                    var hdc = g.GetHdc();
+                    try
+                    {
+                        DrawIconEx(hdc, hx - ii.xHotspot, hy - ii.yHotspot, ci.hCursor, 0, 0, 0, 0, DI_NORMAL);
+                    }
+                    finally
+                    {
+                        g.ReleaseHdc(hdc);
+                    }
+                }
+                finally
+                {
+                    if (ii.hbmMask != 0) DeleteObject(ii.hbmMask);
+                    if (ii.hbmColor != 0) DeleteObject(ii.hbmColor);
+                }
+            }
+        }
+        catch { }
     }
 
     /// <summary>

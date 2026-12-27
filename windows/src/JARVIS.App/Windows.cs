@@ -1355,7 +1355,10 @@ internal sealed class SettingsWindow : Window
     private int lastHistoryVer = -1, lastTodoVer = -1, lastScheduleVer = -1, lastConnVer = -1, lastNotifVer = -1;
     private readonly SpeechSetupPanel speech;
     private readonly List<UIElement> pages = new();
+    private readonly List<RadioButton> navButtons = new();
+    private Action<int>? selectTabAction;
     public int ActiveTabIndex { get; private set; }
+    public void SelectTab(int idx) => selectTabAction?.Invoke(Math.Clamp(idx, 0, Math.Max(0, pages.Count - 1)));
 
     public SettingsWindow(Main main, bool welcome, int initialTab = 1)
     {
@@ -1555,9 +1558,12 @@ internal sealed class SettingsWindow : Window
             ActiveTabIndex = idx;
             for (int i = 0; i < pages.Count; i++)
                 pages[i].Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
+            if (idx >= 0 && idx < navButtons.Count && navButtons[idx].IsChecked != true)
+                navButtons[idx].IsChecked = true;
             tabHost.ScrollToTop();
             SyncDeckTimer();
         }
+        selectTabAction = ShowPage;
 
         static UIElement MakeNavIcon(string pathData)
         {
@@ -1613,6 +1619,7 @@ internal sealed class SettingsWindow : Window
                 Style = Look.NavTab,
             };
             rb.Checked += (_, _) => ShowPage(idx);
+            navButtons.Add(rb);
             navStack.Children.Add(rb);
         }
         sidebarBorder.Child = navStack;
@@ -3437,9 +3444,26 @@ internal sealed class SettingsWindow : Window
                 {
                     var row = new Border { Background = new SolidColorBrush(Color.FromArgb(0x55, 0x05, 0x16, 0x1A)), BorderBrush = Look.Line, BorderThickness = new Thickness(0.8), CornerRadius = new CornerRadius(6), Padding = new Thickness(9, 5, 9, 5), Margin = new Thickness(0, 0, 0, 4) };
                     var dock = new DockPanel();
+                    var rightSide = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    var isOAuthPlugin = c.Source == "plugin" && c.Id is "gcalendar" or "gmail" or "gdrive" or "gdocs" or "gsheets" or "gslides" or "github";
+                    if (isOAuthPlugin)
+                    {
+                        var authBtn = new Button
+                        {
+                            Content = L.T("Sign in (CLI)", "Вхід (CLI)"),
+                            Padding = new Thickness(8, 2, 8, 2),
+                            FontSize = 10,
+                            Margin = new Thickness(0, 0, 8, 0),
+                            ToolTip = L.T("Authenticate this plugin inside agy CLI so JARVIS MCP bridge can access it", "Авторизувати плагін у agy CLI для доступу з JARVIS"),
+                        };
+                        var targetConn = c;
+                        authBtn.Click += (_, _) => main.AuthenticateConnector(targetConn);
+                        rightSide.Children.Add(authBtn);
+                    }
                     var badge = new TextBlock { Text = c.ToolCount > 0 ? $"{c.Source.ToUpperInvariant()} · {c.ToolCount} tools" : c.Source.ToUpperInvariant(), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Good, VerticalAlignment = VerticalAlignment.Center };
-                    DockPanel.SetDock(badge, Dock.Right);
-                    dock.Children.Add(badge);
+                    rightSide.Children.Add(badge);
+                    DockPanel.SetDock(rightSide, Dock.Right);
+                    dock.Children.Add(rightSide);
                     dock.Children.Add(new TextBlock { Text = $"{c.Name}  ({c.Category})", Foreground = Look.Ink, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
                     row.Child = dock;
                     connectedConnectorsList.Children.Add(row);

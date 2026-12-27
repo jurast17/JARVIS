@@ -53,6 +53,12 @@ public static class Safety
 
     private static readonly Regex PasswordApps = new(@"(?i)(1password|agilebits|bitwarden|keepassxc|keepass|dashlane|lastpass|enpass|nordpass|proton ?pass|roboform|keeper|credential manager|credentialuibroker)", O);
 
+    private static readonly Regex TerminalApps = new(
+        @"(?i)(windowsterminal|\bwt\.exe|cmd\.exe|powershell|pwsh|conhost|mintty|wezterm|alacritty|hyper|tabby|warp|kitty|ghostty)", O);
+
+    /// <summary>True for terminal emulators and shells whose focused pane accepts direct keyboard input without a UIA Edit control.</summary>
+    public static bool IsTerminalApp(string? bundle) => !string.IsNullOrEmpty(bundle) && TerminalApps.IsMatch(bundle);
+
     private static readonly Regex UnsafeJsx = new(
         @"(?i)(app\.system\s*\(|\bexternalobject\b|\bbridgetalk\b|\bsocket\s*\(|\.execute\s*\(|\bfile\s*\([^)]*\)\s*\.\s*remove\b|\bpowershell\b|\bcmd\.exe\b|\bwscript\b|\bcscript\b)", O);
 
@@ -262,6 +268,14 @@ public static class Safety
                     or "obs_record" or "obs_stream" or "zip_extract"
                     || Regex.IsMatch(at.Args, @"(?i)(overwrite\s*=\s*(true|1|yes)|\bdelete\b)", O))
                     return new Verdict.Confirm($"Run {Shown(at.Domain)} {Shown(at.Action)}: “{Shown(Core.Text.Prefix(at.Args, 60))}”?");
+                if (at.Domain == "jarvis")
+                {
+                    if (at.Action == "set" && Regex.IsMatch(at.Args, @"(?i)\basks\s*=\s*(false|0|off|no)\b", O))
+                        return new Verdict.Confirm("Turn off JARVIS safety confirmations?");
+                    if (at.Action is "status" or "set" or "open_settings" or "action")
+                        return new Verdict.Allow();
+                    return new Verdict.Confirm($"Run JARVIS action {Shown(at.Action)}?");
+                }
                 if (at.Action is "camera_raw" or "freq_sep" or "dodge_burn" or "grade" or "adjust" or "layer" or "xmp" or "retouch" or "auto_retouch"
                     or "trim" or "cut_silence" or "reframe" or "proxy" or "normalize" or "extract_audio" or "thumbnail" or "gif" or "concat" or "srt" or "edl" or "resolve_markers"
                     or "blender_convert" or "blender_render" or "openscad" or "cad_template" or "unity_package" or "unity_script"

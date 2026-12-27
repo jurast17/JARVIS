@@ -209,6 +209,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Try("engine", () =>
         {
             Engine = new Engine(Settings, Secrets);
+            Engine.JarvisAppHandler = HandleJarvisAppToolAsync;
             Engine.Changed += () => { overlay?.Show(Engine); window?.Refresh(); };
             Engine.Halted += () => { CancelTalk(); speech.Stop(); voiceOut?.Stop(); annotations?.ClearAll(); };
             Engine.Spoken += text => voiceOut?.Speak(text);
@@ -460,18 +461,24 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         ask.Open(app);
     }
 
-    public void OpenSettings() => Open(false);
+    public void OpenSettings() => Open(false, null);
 
-    private void OpenWelcome() => Open(true);
+    public void OpenSettingsTab(int tab) => Open(false, tab);
 
-    private void Open(bool welcome)
+    private void OpenWelcome() => Open(true, null);
+
+    private void Open(bool welcome, int? tab)
     {
         // The second-start signal can arrive before Start has built the parts.
         if (Engine is null) return;
         if (window is null)
         {
-            window = new SettingsWindow(this, welcome);
+            window = new SettingsWindow(this, welcome, tab ?? 1);
             window.Closed += (_, _) => window = null;
+        }
+        else if (tab is { } t)
+        {
+            window.SelectTab(t);
         }
         window.Bring();
     }
@@ -637,6 +644,95 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     {
         if (string.IsNullOrWhiteSpace(c.InstallCommand)) return;
         ConnectorBridge.LaunchInstall(c.InstallCommand, () => ui.BeginInvoke(() => Engine?.RefreshConnectors()));
+    }
+
+    public void AuthenticateConnector(ConnectorInfo c)
+    {
+        if (string.IsNullOrWhiteSpace(c.Id)) return;
+        ConnectorBridge.LaunchPluginAuth(c.Id, () => ui.BeginInvoke(() => Engine?.RefreshConnectors()));
+    }
+
+    private async Task<string> HandleJarvisAppToolAsync(string action, string args, CancellationToken ct)
+    {
+        var act = (action ?? "").Trim().ToLowerInvariant();
+        var map = JarvisControlBridge.ParseArgs(args);
+        return await ui.InvokeAsync(() =>
+        {
+            switch (act)
+            {
+                case "status":
+                    return JarvisControlBridge.BuildStatus(Settings, ContinuousActive, LiveStreamActive, MutingOthers, Engine.ConnectedConnectorCount);
+
+                case "open_settings":
+                {
+                    var tabName = map.TryGetValue("tab", out var tn) ? tn : "core";
+                    var idx = JarvisControlBridge.TabIndex(tabName);
+                    OpenSettingsTab(idx);
+                    return $"Opened JARVIS Settings on tab {idx} ({tabName}).";
+                }
+
+                case "set":
+                {
+                    if (map.Count == 0)
+                        return "No settings specified. Pass key=value pairs (e.g. transparency=70 hud_theme=gold tts_mode=cloud).";
+                    var res = JarvisControlBridge.ApplySettings(Settings, map);
+                    if (res.BootChanged) SetBootWithPc(Settings.BootWithPc);
+                    if (res.AppearanceChanged) ApplyAppearance();
+                    if (res.WidgetChanged) SetHudWidgetVisible(Settings.ShowHudWidget);
+                    if (res.LiveNotifChanged) Engine.SetLiveNotificationsEnabled(Settings.LiveNotifEnabled);
+                    if (res.UiLangChanged)
+                    {
+                        var lang = Settings.UiLanguage;
+                        Settings.UiLanguage = lang == "uk" ? "en" : "uk"; // ensure SetUiLanguage detects transition
+                        SetUiLanguage(lang);
+                    }
+                    else if (res.GeneralSaveNeeded)
+                    {
+                        Save();
+                    }
+                    if (res.ModelChanged) ReloadModel();
+                    window?.Refresh();
+
+                    var parts = new List<string>();
+                    if (res.Changed.Count > 0) parts.Add("Updated: " + string.Join(", ", res.Changed));
+                    if (res.Unknown.Count > 0) parts.Add("Unknown/invalid: " + string.Join(", ", res.Unknown));
+                    return parts.Count > 0 ? string.Join(" | ", parts) : "No settings changed.";
+                }
+
+                case "action":
+                {
+                    var name = (map.TryGetValue("name", out var n) ? n : "").Trim().ToLowerInvariant();
+                    switch (name)
+                    {
+                        case "toggle_mic": ToggleContinuousVoice(); return $"Mic toggled (active={ContinuousActive}).";
+                        case "start_mic": if (!ContinuousActive) ToggleContinuousVoice(); return $"Mic started (active={ContinuousActive}).";
+                        case "stop_mic": if (ContinuousActive) StopContinuousVoice("Stopped listening", forceOff: true); return "Mic stopped.";
+                        case "toggle_live": ToggleLiveStream(); return "Toggled Gemini Live stream.";
+                        case "start_live": if (!LiveStreamActive && !LiveStreamConnecting) ToggleLiveStream(); return "Starting Gemini Live stream.";
+                        case "stop_live": if (LiveStreamActive || LiveStreamConnecting) StopLiveStream(); return "Stopped Gemini Live stream.";
+                        case "toggle_mute_others": ToggleMuteOtherApps(); return $"Mute other apps toggled (muted={MutingOthers}).";
+                        case "test_voice": TestVoice(); return "Playing test voice.";
+                        case "preview_hud": PreviewSpeechHud(); return "Showing HUD preview.";
+                        case "check_update": _ = Updater?.CheckNowAsync(); return "Checking for JARVIS updates.";
+                        case "refresh_connectors": Engine.RefreshConnectors(); return "Refreshing connectors.";
+                        case "clear_highlights": ClearHighlights(); return "Cleared screen highlights.";
+                        case "open_logs": OpenLogs(); return "Opened logs folder.";
+                        case "auth_connector":
+                        {
+                            var cid = map.TryGetValue("connector", out var cn) ? cn.Trim() : "";
+                            if (string.IsNullOrWhiteSpace(cid)) return "Missing connector=... parameter (e.g. connector=gcalendar).";
+                            ConnectorBridge.LaunchPluginAuth(cid, () => ui.BeginInvoke(() => Engine?.RefreshConnectors()));
+                            return $"Launched agy CLI OAuth sign-in window for '{cid}'.";
+                        }
+                        default:
+                            return $"Unknown JARVIS action '{name}'. Use toggle_mic, start_mic, stop_mic, toggle_live, stop_live, toggle_mute_others, test_voice, preview_hud, check_update, refresh_connectors, auth_connector, clear_highlights, or open_logs.";
+                    }
+                }
+
+                default:
+                    return $"Unknown jarvis action '{act}'. Use status, set, open_settings, or action.";
+            }
+        });
     }
 
     public void ApplyAppearance()

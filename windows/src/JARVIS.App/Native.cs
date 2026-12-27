@@ -38,6 +38,14 @@ internal static class Native
     [DllImport("user32.dll")] public static extern short VkKeyScanW(char ch);
     [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    public const int CURSOR_SHOWING = 0x00000001;
+    public const uint DI_NORMAL = 0x0003;
+    [StructLayout(LayoutKind.Sequential)] public struct CURSORINFO { public int cbSize; public int flags; public nint hCursor; public POINT ptScreenPos; }
+    [StructLayout(LayoutKind.Sequential)] public struct ICONINFO { public bool fIcon; public int xHotspot; public int yHotspot; public nint hbmMask; public nint hbmColor; }
+    [DllImport("user32.dll")] public static extern bool GetCursorInfo(ref CURSORINFO pci);
+    [DllImport("user32.dll")] public static extern bool GetIconInfo(nint hIcon, out ICONINFO piconinfo);
+    [DllImport("user32.dll")] public static extern bool DrawIconEx(nint hdc, int xLeft, int yTop, nint hIcon, int cxWidth, int cyHeight, int istepIfAniCur, nint hbrFlickerFreeDraw, uint diFlags);
+    [DllImport("gdi32.dll")] public static extern bool DeleteObject(nint hObject);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
     /// <summary>High bit set: the key is down now. Reflects real and injected keys.</summary>
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);

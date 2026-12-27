@@ -196,6 +196,7 @@ public sealed class GeminiLiveClient : IAsyncDisposable
     private Task? receiveTask;
     private string? activeApiKey;
     private string? activeInteractionId;
+    private TaskCompletionSource<string?>? connectReady;
     private bool reconnectedOnce;
     private bool closing;
 
@@ -231,6 +232,14 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         var lang = string.IsNullOrWhiteSpace(cfg.LanguageCode) ? "en-US" : cfg.LanguageCode.Trim();
         var model = string.IsNullOrWhiteSpace(cfg.Model) ? Live1Model : cfg.Model.Trim();
 
+        var isDuplex = string.Equals(model, Duplex1Model, StringComparison.OrdinalIgnoreCase);
+        var audioCfg = new JsonObject
+        {
+            ["input_stream"] = "audio/pcm;rate=16000",
+        };
+        if (!isDuplex)
+            audioCfg["vad_mode"] = "auto";
+
         var body = new JsonObject
         {
             ["model"] = model,
@@ -262,6 +271,7 @@ public sealed class GeminiLiveClient : IAsyncDisposable
             ["generation_config"] = new JsonObject
             {
                 ["thinking_level"] = NormalizeThinkingLevel(model, cfg.ThinkingLevel),
+                ["audio_config"] = audioCfg,
                 ["speech_config"] = new JsonArray
                 {
                     new JsonObject
@@ -279,7 +289,7 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         new JsonObject
         {
             ["event_type"] = "interaction.connect",
-            ["interaction_id"] = interactionId,
+            ["id"] = interactionId,
         }.ToJsonString(WireJson);
 
     public static string BuildAudioAppendJson(ReadOnlySpan<byte> pcm16k) =>
@@ -336,6 +346,7 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         switch (eventType)
         {
             case "interaction.connected":
+            case "interaction.created":
                 return new LiveServerEvent.Connected();
 
             case "interaction.requires_reconnection":
@@ -425,12 +436,23 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         if (!resp.IsSuccessStatusCode)
         {
             var code = (int)resp.StatusCode;
+            string detail = "";
+            try
+            {
+                if (JsonNode.Parse(respBody) is JsonObject errRoot)
+                {
+                    var rawMsg = Str(errRoot["error"] as JsonObject, "message") ?? Str(errRoot, "message") ?? "";
+                    rawMsg = rawMsg.Replace(activeApiKey, "[redacted]").Replace('\r', ' ').Replace('\n', ' ').Trim();
+                    if (rawMsg.Length > 0) detail = " " + Core.Text.Prefix(rawMsg, 160);
+                }
+            }
+            catch { }
             throw new BrainError(code switch
             {
-                401 or 403 => "Google AI Studio rejected the API key (check permissions/billing).",
-                429 => "Gemini Live rate or quota limit reached. Wait a moment and try again.",
-                404 => $"Gemini Live model '{cfg.Model}' is not available on this key/tier.",
-                _ => $"Gemini Live session failed to start (HTTP {code}).",
+                401 or 403 => $"Google AI Studio rejected the API key (HTTP {code}, check permissions/billing).{detail}",
+                429 => $"Gemini Live rate or quota limit reached.{detail}",
+                404 => $"Gemini Live model '{cfg.Model}' is not available on this key/tier.{detail}",
+                _ => $"Gemini Live session failed to start (HTTP {code}).{detail}",
             });
         }
 
@@ -443,13 +465,15 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         await OpenWebSocketAsync(activeApiKey, activeInteractionId, ct).ConfigureAwait(false);
     }
 
-    private async Task OpenWebSocketAsync(string apiKey, string interactionId, CancellationToken ct)
+    private async Task OpenWebSocketAsync(string apiKey, string interactionId, CancellationToken ct, bool waitForConnected = true)
     {
         var socket = new ClientWebSocket();
         socket.Options.SetRequestHeader("x-goog-api-key", apiKey);
         await socket.ConnectAsync(new Uri(BaseWsUrl), ct).ConfigureAwait(false);
 
         ws = socket;
+        var ready = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        connectReady = ready;
         receiveCts?.Cancel();
         receiveCts?.Dispose();
         receiveCts = new CancellationTokenSource();
@@ -457,6 +481,32 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         await SendRawAsync(BuildConnectEventJson(interactionId), ct).ConfigureAwait(false);
         var token = receiveCts.Token;
         receiveTask = Task.Run(() => ReceiveLoopAsync(socket, token), CancellationToken.None);
+
+        if (waitForConnected)
+        {
+            using var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            hsCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                using var _ = hsCts.Token.Register(() => ready.TrySetResult("Timed out waiting for Gemini Live interaction.connected handshake."));
+                var err = await ready.Task.ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(err))
+                {
+                    try { receiveCts?.Cancel(); } catch { }
+                    try { socket.Dispose(); } catch { }
+                    if (ReferenceEquals(ws, socket)) ws = null;
+                    throw new BrainError($"Gemini Live handshake failed: {err}");
+                }
+            }
+            catch (BrainError) { throw; }
+            catch (Exception ex)
+            {
+                try { receiveCts?.Cancel(); } catch { }
+                try { socket.Dispose(); } catch { }
+                if (ReferenceEquals(ws, socket)) ws = null;
+                throw new BrainError($"Gemini Live handshake failed: {ex.Message}");
+            }
+        }
     }
 
     public Task SendAudioAsync(ReadOnlyMemory<byte> pcm16k, CancellationToken ct = default) =>
@@ -503,7 +553,25 @@ public sealed class GeminiLiveClient : IAsyncDisposable
                     res = await socket.ReceiveAsync(buffer, ct).ConfigureAwait(false);
                     if (res.MessageType == WebSocketMessageType.Close)
                     {
-                        if (!closing) EventReceived?.Invoke(new LiveServerEvent.Completed());
+                        var closeCode = socket.CloseStatus;
+                        var closeDesc = (socket.CloseStatusDescription ?? "").Trim();
+                        var abnormal = closeCode is not null && closeCode != WebSocketCloseStatus.NormalClosure;
+                        if (!closing)
+                        {
+                            if (abnormal || closeDesc.Length > 0)
+                            {
+                                var msg = closeDesc.Length > 0
+                                    ? $"WebSocket closed ({closeCode}): {closeDesc}"
+                                    : $"WebSocket closed ({closeCode}).";
+                                connectReady?.TrySetResult(msg);
+                                EventReceived?.Invoke(new LiveServerEvent.Error($"ws_{(int?)closeCode}", msg));
+                            }
+                            else
+                            {
+                                connectReady?.TrySetResult("WebSocket closed before handshake completed.");
+                                EventReceived?.Invoke(new LiveServerEvent.Completed());
+                            }
+                        }
                         return;
                     }
                     if (res.Count > 0) ms.Write(buffer, 0, res.Count);
@@ -512,6 +580,10 @@ public sealed class GeminiLiveClient : IAsyncDisposable
                 if (res.MessageType != WebSocketMessageType.Text || ms.Length == 0) continue;
                 var text = Encoding.UTF8.GetString(ms.ToArray());
                 var ev = ParseServerEvent(text);
+                if (ev is LiveServerEvent.Connected)
+                    connectReady?.TrySetResult(null);
+                else if (ev is LiveServerEvent.Error errEv)
+                    connectReady?.TrySetResult($"{errEv.Code}: {errEv.Message}");
                 if (ev is LiveServerEvent.RequiresReconnection)
                 {
                     if (!closing && !reconnectedOnce && activeApiKey is not null && activeInteractionId is not null)
@@ -520,7 +592,7 @@ public sealed class GeminiLiveClient : IAsyncDisposable
                         try
                         {
                             try { socket.Dispose(); } catch { }
-                            await OpenWebSocketAsync(activeApiKey, activeInteractionId, CancellationToken.None).ConfigureAwait(false);
+                            await OpenWebSocketAsync(activeApiKey, activeInteractionId, CancellationToken.None, waitForConnected: false).ConfigureAwait(false);
                             return;
                         }
                         catch (Exception ex)
@@ -536,6 +608,7 @@ public sealed class GeminiLiveClient : IAsyncDisposable
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
+            connectReady?.TrySetResult(ex.Message);
             if (!closing) TransportFailed?.Invoke(ex);
         }
     }
