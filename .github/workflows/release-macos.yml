@@ -1,0 +1,67 @@
+name: Release macOS Bundle
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach macOS bundle to (defaults to v<VERSION>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  JARVIS_NO_ANALYTICS: "1"
+
+jobs:
+  release-macos:
+    name: Build & Attach macOS Bundle
+    runs-on: macos-15
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: macos
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ -n "${{ github.event.release.tag_name }}" ]]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v$(tr -d '[:space:]' < ../VERSION)"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Attaching macOS bundle to $TAG"
+
+      - name: Swift version & tests
+        run: |
+          swift --version
+          swift test
+
+      - name: Build & package macOS bundle
+        run: |
+          chmod +x Support/build-app Support/install Support/package-release
+          ./Support/package-release
+          cd out
+          sha256sum JARVIS-macOS-* > SHA256SUMS-macos.txt
+          ls -lh
+          cat SHA256SUMS-macos.txt
+
+      - name: Attach macOS assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          files: |
+            macos/out/JARVIS-macOS-*.dmg
+            macos/out/JARVIS-macOS-*.zip
+            macos/out/SHA256SUMS-macos.txt

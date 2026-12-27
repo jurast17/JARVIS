@@ -103,7 +103,7 @@ jobs:
             2. On first launch, click **1. Sign in (`agy login`)** to link your Google account via Antigravity CLI (zero API keys).
             3. Click **2. Setup Local Voice** to download Parakeet v3 (English + Ukrainian speech recognition, with non-AVX Whisper fallback for older CPUs).
 
-            ### macOS 14+ (Apple Silicon — attached automatically when runner is available)
+            ### macOS 14+ (Apple Silicon — attached automatically via Release macOS Bundle workflow when runner is available)
             1. Download **`JARVIS-macOS-arm64.dmg`** (or `.zip`), drag **`JARVIS.app`** into **Applications**.
             2. Grant **Accessibility**, **Microphone**, and optional **Screen Recording** permissions when prompted.
 
@@ -113,39 +113,3 @@ jobs:
             out/release/JARVIS-win-x64.zip
             out/release/JARVIS-win-arm64.zip
             out/release/SHA256SUMS.txt
-
-  release-macos:
-    name: Build & Attach macOS Bundle (Non-Blocking)
-    needs: [release-windows]
-    continue-on-error: true
-    runs-on: macos-latest
-    defaults:
-      run:
-        working-directory: macos
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Swift version & tests
-        run: |
-          swift --version
-          swift test
-
-      - name: Build & package macOS bundle
-        run: |
-          chmod +x Support/build-app Support/install Support/package-release
-          ./Support/package-release
-          cd out
-          sha256sum JARVIS-macOS-* > SHA256SUMS-macos.txt
-          ls -lh
-          cat SHA256SUMS-macos.txt
-
-      - name: Attach macOS assets to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.release-windows.outputs.tag }}
-          files: |
-            macos/out/JARVIS-macOS-*.dmg
-            macos/out/JARVIS-macOS-*.zip
-            macos/out/SHA256SUMS-macos.txt

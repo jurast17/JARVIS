@@ -74,7 +74,7 @@ public class AnalyticsTests
     }
 
     [Fact]
-    public void OffSwitchAndEnvironmentStopSending()
+    public async Task OffSwitchAndEnvironmentStopSending()
     {
         var none = new Dictionary<string, string?>();
         Assert.True(Analytics.Allowed(true, none));
@@ -92,7 +92,7 @@ public class AnalyticsTests
             var (r, sent, folder) = Recorder(optedIn, env);
             r.Track("jarvis_app_started", new Dictionary<string, object?> { ["os"] = "windows" });
             r.DailyActive();
-            r.FlushAsync().Wait();
+            await r.FlushAsync();
             r.Finish(TimeSpan.FromSeconds(1));
             Assert.False(r.IsEnabled);
             Assert.Equal(0, r.Pending);
@@ -102,7 +102,7 @@ public class AnalyticsTests
     }
 
     [Fact]
-    public void TurningOffDropsTheQueue()
+    public async Task TurningOffDropsTheQueue()
     {
         var (r, sent, folder) = Recorder(ok: false);
         r.Track("jarvis_app_started", new Dictionary<string, object?> { ["os"] = "windows" });
@@ -111,7 +111,7 @@ public class AnalyticsTests
         r.SetOptedIn(false);
         Assert.Equal(0, r.Pending);
         r.Track("jarvis_task", new Dictionary<string, object?> { ["outcome"] = "finished" });
-        r.FlushAsync().Wait();
+        await r.FlushAsync();
         r.Finish(TimeSpan.FromSeconds(1));
         Assert.Equal(0, r.Pending);
         Assert.Equal(0, sent.Count);
