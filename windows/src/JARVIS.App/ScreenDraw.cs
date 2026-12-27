@@ -455,6 +455,43 @@ internal sealed class AnnotationOverlay : Window
         });
     }
 
+    /// <summary>Renders a sleek translucent Liquid-Glass translated text pill directly over an OCR bounding box.</summary>
+    public void AddTranslationPill(RectD physRect, string translatedText, int ttlMs = 35_000)
+    {
+        if (string.IsNullOrWhiteSpace(translatedText)) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            EnsureVisible();
+            var (mx, my) = DeviceToDipScale();
+            var x = (physRect.X - SystemParameters.VirtualScreenLeft) * mx;
+            var y = (physRect.Y - SystemParameters.VirtualScreenTop) * my;
+            var w = Math.Max(40, physRect.Width * mx);
+
+            var pill = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(0xE8, 0x07, 0x13, 0x22)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0xB8, 0x00, 0xE5, 0xFF)),
+                BorderThickness = new Thickness(0.9),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(5, 2, 5, 2),
+                MaxWidth = Math.Max(w + 60, 260),
+                Effect = InkContrastShadow(),
+                Child = new TextBlock
+                {
+                    Text = translatedText.Trim(),
+                    Foreground = Look.Ink,
+                    FontFamily = Look.Font,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.Medium,
+                    TextWrapping = TextWrapping.Wrap,
+                },
+            };
+            Canvas.SetLeft(pill, Math.Max(4, x - 3));
+            Canvas.SetTop(pill, Math.Max(4, y - 2));
+            AddEntry(pill, ttlMs);
+        });
+    }
+
     private void AddEntry(UIElement el, int ttlMs)
     {
         var until = DateTimeOffset.UtcNow.AddMilliseconds(Math.Max(1500, ttlMs));

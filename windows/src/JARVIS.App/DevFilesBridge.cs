@@ -309,6 +309,7 @@ internal static class DevFilesBridge
 
         var outDir = Path.GetDirectoryName(outZip);
         if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+        UndoBridge.SnapshotBeforeWrite("files", $"Create zip {Path.GetFileName(outZip)}", outZip);
 
         if (Directory.Exists(source))
         {
@@ -425,6 +426,7 @@ internal static class DevFilesBridge
 
         // Safe 2-pass rename using unique temp names so A->B / B->A cycles never collide.
         var staged = new List<(string TempPath, string FinalPath, string Src, string Dst)>();
+        var movedPairs = new List<(string OldPath, string NewPath)>();
         int ok = 0, failed = 0;
         try
         {
@@ -441,6 +443,7 @@ internal static class DevFilesBridge
                 try
                 {
                     File.Move(st.TempPath, st.FinalPath);
+                    movedPairs.Add((Path.Combine(dir, st.Src), st.FinalPath));
                     ok++;
                 }
                 catch
@@ -460,6 +463,9 @@ internal static class DevFilesBridge
             }
             throw new Miss($"Bulk rename aborted and rolled back: {ex.Message}");
         }
+
+        if (movedPairs.Count > 0)
+            UndoBridge.RecordMoveBatch("files", $"Bulk rename in {Path.GetFileName(dir)} ({ok} files)", movedPairs);
 
         return $"Bulk rename applied ({dir}): {ok} renamed, {failed} failed{(plan.Warnings.Count > 0 ? $", {plan.Warnings.Count} warning(s)" : "")}.";
     }
@@ -485,6 +491,7 @@ internal static class DevFilesBridge
         }
 
         int moved = 0, skipped = 0;
+        var movedPairs = new List<(string OldPath, string NewPath)>();
         foreach (var p in plans)
         {
             try
@@ -495,6 +502,7 @@ internal static class DevFilesBridge
                 Directory.CreateDirectory(catDir);
                 var dstPath = UniqueDestinationPath(catDir, p.SourceName);
                 File.Move(srcPath, dstPath);
+                movedPairs.Add((srcPath, dstPath));
                 moved++;
             }
             catch
@@ -502,6 +510,8 @@ internal static class DevFilesBridge
                 skipped++;
             }
         }
+        if (movedPairs.Count > 0)
+            UndoBridge.RecordMoveBatch("files", $"Organize {Path.GetFileName(dir)} ({moved} files)", movedPairs);
         return $"Organized ({dir}): moved {moved} file(s) into {grouped.Count} category folder(s), skipped {skipped}.";
     }
 

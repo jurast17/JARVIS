@@ -203,6 +203,7 @@ internal static class OfficeBridge
         IReadOnlyList<IReadOnlyList<string>>? tableRows = null;
         if (map.TryGetValue("table", out var tblRaw) && !string.IsNullOrWhiteSpace(tblRaw))
             tableRows = ParseInlineRows(tblRaw);
+        UndoBridge.SnapshotBeforeWrite("office", $"Write {Path.GetFileName(outPath)}", outPath);
         OfficeWriter.WriteDocx(outPath, title, paras, tableRows);
         return $"Created DOCX -> {outPath}";
     }
@@ -228,6 +229,7 @@ internal static class OfficeBridge
             rows = ParseInlineRows(rowsRaw);
         else
             throw new Miss("xlsx_create requires rows=\"H1,H2;v1,v2\" or csv_path=<file.csv>.");
+        UndoBridge.SnapshotBeforeWrite("office", $"Write {Path.GetFileName(outPath)}", outPath);
         OfficeWriter.WriteXlsx(outPath, sheet, rows);
         return $"Created XLSX ({rows.Count} rows, sheet '{sheet}') -> {outPath}";
     }
@@ -258,6 +260,7 @@ internal static class OfficeBridge
                 slides.Add((t, bullets));
             }
         }
+        UndoBridge.SnapshotBeforeWrite("office", $"Write {Path.GetFileName(outPath)}", outPath);
         OfficeWriter.WritePptx(outPath, slides);
         return $"Created PPTX ({slides.Count} slides) -> {outPath}";
     }

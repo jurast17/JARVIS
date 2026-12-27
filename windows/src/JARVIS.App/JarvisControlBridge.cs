@@ -63,7 +63,7 @@ internal static class JarvisControlBridge
         sb.AppendLine($"  Audio: auto_mute={s.AutoMuteMedia} | hardware_aec={s.HardwareAec} | wake_guard={s.WakeWordGuard} | call_auto_pause={s.CallAutoPause}");
         sb.AppendLine($"  Input/Lang: language={s.Language} | ui_language={s.UiLanguage} | voice_mode={s.VoiceMode} | wake_on_word={s.WakeOnWord} | auto_mic_on_boot={s.AutoMicOnBoot}");
         sb.AppendLine($"  Appearance: hud_theme={s.HudTheme} | transparency={s.UiTransparency}% | animations={s.UiAnimations} | hud_widget={s.ShowHudWidget}");
-        sb.AppendLine($"  System: memory={s.MemoryEnabled} | clipboard_history={s.ClipboardHistoryEnabled} | mcp={s.McpEnabled} | live_notifications={s.LiveNotifEnabled} ({s.LiveAlertsMode}) | boot_with_pc={s.BootWithPc} | asks={s.Asks}");
+        sb.AppendLine($"  System: memory={s.MemoryEnabled} | clipboard_history={s.ClipboardHistoryEnabled} | timeline={s.TimelineEnabled} ({s.TimelineRetention}) | subtitle_translate={s.SubtitleTranslate} | remote_web={s.RemoteWebEnabled}:{s.RemoteWebPort} | widget_telemetry={s.WidgetShowTelemetry} | mcp={s.McpEnabled} | live_notifications={s.LiveNotifEnabled} ({s.LiveAlertsMode}) | boot_with_pc={s.BootWithPc} | asks={s.Asks}");
         sb.Append($"  Gemini Live: model={s.LiveModel} | voice={s.LiveVoice} | video={s.LiveVideoEnabled} | budget=${s.LiveMonthlyBudgetUsd:0.##}/mo");
         return sb.ToString();
     }
@@ -162,6 +162,23 @@ internal static class JarvisControlBridge
                     break;
                 case "clipboard_history":
                     if (TryBool(low, out var ch)) { s.ClipboardHistoryEnabled = ch; save = true; changed.Add($"clipboard_history={ch}"); }
+                    break;
+                case "timeline":
+                    if (TryBool(low, out var tl)) { s.TimelineEnabled = tl; save = true; changed.Add($"timeline={tl}"); }
+                    break;
+                case "timeline_retention":
+                    if (low is "24h" or "72h" or "7d") { s.TimelineRetention = low; save = true; changed.Add($"timeline_retention={low}"); }
+                    else unknown.Add("timeline_retention (use 24h|72h|7d)");
+                    break;
+                case "subtitle_translate":
+                    if (low is "off" or "to_uk" or "to_en") { s.SubtitleTranslate = low; save = true; changed.Add($"subtitle_translate={low}"); }
+                    else unknown.Add("subtitle_translate (use off|to_uk|to_en)");
+                    break;
+                case "remote_web":
+                    if (TryBool(low, out var rw)) { s.RemoteWebEnabled = rw; save = true; changed.Add($"remote_web={rw}"); }
+                    break;
+                case "widget_telemetry":
+                    if (TryBool(low, out var wt)) { s.WidgetShowTelemetry = wt; widget = true; save = true; changed.Add($"widget_telemetry={wt}"); }
                     break;
                 case "transparency":
                     if (int.TryParse(low.TrimEnd('%'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tr))

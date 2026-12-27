@@ -198,6 +198,44 @@ public static class Desktop
         foreach (var c in StopCombos) if (c != first) yield return c;
     }
 
+    // ---- Snip & Ask visual lasso hotkey ----------------------------------------------------------------------------
+
+    public static readonly IReadOnlyList<Combo> SnipCombos = new[]
+    {
+        new Combo("alt+shift+s", "Alt+Shift+S", ModAlt | ModShift, 0x53),
+        new Combo("ctrl+alt+f", "Ctrl+Alt+F", ModControl | ModAlt, 0x46),
+        new Combo("ctrl+shift+s", "Ctrl+Shift+S", ModControl | ModShift, 0x53),
+        new Combo("win+alt+c", "Win+Alt+C", ModWin | ModAlt, 0x43),
+    };
+
+    public static Combo SnipCombo(string? id) => SnipCombos.FirstOrDefault(c => c.Id == id) ?? SnipCombos[0];
+
+    public static IEnumerable<Combo> SnipComboOrder(string? id)
+    {
+        var first = SnipCombo(id);
+        yield return first;
+        foreach (var c in SnipCombos) if (c != first) yield return c;
+    }
+
+    // ---- Stark Radial Command Wheel hotkey -------------------------------------------------------------------------
+
+    public static readonly IReadOnlyList<Combo> RadialCombos = new[]
+    {
+        new Combo("alt+shift+r", "Alt+Shift+R", ModAlt | ModShift, 0x52),
+        new Combo("ctrl+alt+r", "Ctrl+Alt+R", ModControl | ModAlt, 0x52),
+        new Combo("ctrl+shift+r", "Ctrl+Shift+R", ModControl | ModShift, 0x52),
+        new Combo("win+alt+r", "Win+Alt+R", ModWin | ModAlt, 0x52),
+    };
+
+    public static Combo RadialCombo(string? id) => RadialCombos.FirstOrDefault(c => c.Id == id) ?? RadialCombos[0];
+
+    public static IEnumerable<Combo> RadialComboOrder(string? id)
+    {
+        var first = RadialCombo(id);
+        yield return first;
+        foreach (var c in RadialCombos) if (c != first) yield return c;
+    }
+
     // ---- Modifiers -------------------------------------------------------------------------------------------------
 
     /// <summary>Shift, Ctrl, Alt and both Windows keys. Injected keys pick these up when the owner still holds one.</summary>

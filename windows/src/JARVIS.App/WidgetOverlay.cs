@@ -18,14 +18,17 @@ internal sealed class WidgetOverlay : Window
     private readonly Main main;
     private readonly HudGlassCard shell;
     private readonly TextBlock pulseText = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock telemetryText = new() { FontFamily = Look.Mono, FontSize = 9.5, Foreground = Look.Accent, Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
     private readonly StackPanel timersSection = new();
     private readonly StackPanel timersList = new();
+    private readonly StackPanel missionsSection = new();
+    private readonly StackPanel missionsList = new();
     private readonly StackPanel pinsSection = new();
     private readonly StackPanel pinsList = new();
     private readonly StackPanel alertsSection = new();
     private readonly StackPanel alertsList = new();
     private readonly DispatcherTimer tick;
-    private int lastNotifVer = -1;
+    private int lastNotifVer = -1, lastMissionVer = -1;
 
     public WidgetOverlay(Main main)
     {
@@ -76,6 +79,10 @@ internal sealed class WidgetOverlay : Window
             }
         };
 
+        missionsSection.Children.Add(SectionLabel(L.T("ACTIVE MISSIONS", "АКТИВНІ МІСІЇ")));
+        missionsSection.Children.Add(missionsList);
+        missionsSection.Margin = new Thickness(0, 8, 0, 0);
+
         timersSection.Children.Add(SectionLabel(L.T("TIMERS & SCHEDULE", "ТАЙМЕРИ ТА РОЗКЛАД")));
         timersSection.Children.Add(timersList);
         timersSection.Margin = new Thickness(0, 8, 0, 0);
@@ -102,6 +109,8 @@ internal sealed class WidgetOverlay : Window
         var body = new StackPanel();
         body.Children.Add(header);
         body.Children.Add(pulseText);
+        body.Children.Add(telemetryText);
+        body.Children.Add(missionsSection);
         body.Children.Add(timersSection);
         body.Children.Add(pinsSection);
         body.Children.Add(alertsSection);
@@ -153,6 +162,66 @@ internal sealed class WidgetOverlay : Window
         var watchState = e.Watching ? " · WATCH ON" : "";
         pulseText.Text = $"{coreState} · MCP: {e.ConnectedConnectorCount}{watchState}";
         pulseText.Foreground = e.BrainReady ? Look.Good : Look.Warn;
+
+        if (main.Settings.WidgetShowTelemetry)
+        {
+            telemetryText.Visibility = Visibility.Visible;
+            telemetryText.Text = SystemTelemetryRules.FormatCompactHudBar(SystemDiagnosticsBridge.TakeSnapshot());
+        }
+        else
+        {
+            telemetryText.Visibility = Visibility.Collapsed;
+        }
+
+        // Active Missions (Foreground + Parallel Background Workers)
+        if (lastMissionVer != e.Missions.Version)
+        {
+            lastMissionVer = e.Missions.Version;
+            var activeMissions = e.Missions.SnapshotActive();
+            missionsSection.Visibility = activeMissions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            missionsList.Children.Clear();
+            foreach (var m in activeMissions)
+            {
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                var btns = new StackPanel { Orientation = Orientation.Horizontal };
+                var idCopy = m.Id;
+                var pauseBtn = new Button
+                {
+                    Content = m.State == MissionState.Paused ? "▶" : "⏸",
+                    Padding = new Thickness(5, 0, 5, 1),
+                    FontSize = 9,
+                    Margin = new Thickness(4, 0, 2, 0),
+                };
+                pauseBtn.Click += (_, _) => e.TogglePauseMission(idCopy);
+                var cancelBtn = new Button
+                {
+                    Content = "×",
+                    Padding = new Thickness(5, 0, 5, 1),
+                    FontSize = 9,
+                    BorderBrush = Look.Line,
+                };
+                cancelBtn.Click += (_, _) => e.CancelMission(idCopy);
+                btns.Children.Add(pauseBtn);
+                btns.Children.Add(cancelBtn);
+                DockPanel.SetDock(btns, Dock.Right);
+                row.Children.Add(btns);
+
+                var laneTag = m.Lane == MissionLane.Foreground ? "FG" : "BG";
+                var doneSteps = m.Checklist.Count(s => s.State == MissionStepState.Done);
+                var prog = m.Checklist.Count > 0 ? $" {doneSteps}/{m.Checklist.Count}" : "";
+                var lbl = new TextBlock
+                {
+                    Text = $"[{laneTag}{prog}] {Native.Prefix(m.Title, 26)}",
+                    FontFamily = Look.Mono,
+                    FontSize = 10,
+                    Foreground = m.State == MissionState.Paused ? Look.Warn : (m.Lane == MissionLane.Foreground ? Look.Accent : Look.Good),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                row.Children.Add(lbl);
+                missionsList.Children.Add(row);
+            }
+        }
 
         // Active Timers & Upcoming Schedules
         var sched = e.ScheduledItems().Where(i => i.Enabled).Take(3).ToList();

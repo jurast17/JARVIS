@@ -1289,6 +1289,17 @@ internal sealed class SettingsWindow : Window
     private readonly Button muteOthersBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0), BorderBrush = Look.Accent };
     private readonly TextBlock muteComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
     private readonly TextBlock stopComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
+    private readonly TextBlock snipComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
+    private readonly TextBlock radialComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
+    private readonly TextBlock meetingStatusText = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+    private readonly Button meetingToggleBtn = new() { Margin = new Thickness(0, 0, 8, 6), BorderBrush = Look.Accent };
+    private readonly Button subtitlesToggleBtn = new() { Margin = new Thickness(0, 0, 8, 6) };
+    private readonly TextBlock timelineStatusText = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly StackPanel automationsList = new();
+    private readonly TextBlock remoteWebStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 4) };
+    private readonly TextBlock remotePinText = new() { Foreground = Look.Accent, FontFamily = Look.Mono, FontSize = 14, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 2, 0, 6) };
+    private readonly TextBlock telegramStatusText = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 6) };
+    private int lastAutoVer = -1;
     private readonly Button checkBrain = new() { Content = L.T("Re-check core", "Перевірити ядро"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0) };
     private readonly Button signInBtn = new() { Content = L.T("Sign in", "Увійти"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
     private readonly Button getAgyBtn = new() { Content = L.T("Get Antigravity CLI", "Завантажити Antigravity CLI"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0) };
@@ -1358,7 +1369,12 @@ internal sealed class SettingsWindow : Window
     private readonly StackPanel availableConnectorsList = new();
     private readonly StackPanel notifFeedList = new();
     private readonly Button widgetToggleBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, BorderBrush = Look.Accent };
-    private int lastHistoryVer = -1, lastTodoVer = -1, lastScheduleVer = -1, lastConnVer = -1, lastNotifVer = -1;
+    private readonly TextBlock missionsSummary = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, Margin = new Thickness(0, 0, 0, 6) };
+    private readonly StackPanel missionsList = new();
+    private readonly Button browserPopBtn = new() { BorderBrush = Look.Accent };
+    private readonly StackPanel undoList = new();
+    private readonly TextBlock undoFeedback = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 10, Margin = new Thickness(0, 6, 0, 0) };
+    private int lastHistoryVer = -1, lastTodoVer = -1, lastScheduleVer = -1, lastConnVer = -1, lastNotifVer = -1, lastMissionVer = -1, lastUndoVer = -1;
     private readonly SpeechSetupPanel speech;
     private readonly List<UIElement> pages = new();
     private readonly List<RadioButton> navButtons = new();
@@ -1673,6 +1689,42 @@ internal sealed class SettingsWindow : Window
         cmdRow.Children.Add(cmdBox);
         cmdCard.Children.Add(cmdRow);
         pageConsole.Children.Add(cmdCard.Parent as UIElement);
+
+        var missionCard = Card(L.T("MISSION CONTROL // PARALLEL AGENTS", "ЦЕНТР МІСІЙ // ПАРАЛЕЛЬНІ АГЕНТИ"));
+        var missionHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        browserPopBtn.Content = L.T("Pop out Invisible Browser", "Відкрити фоновий браузер");
+        browserPopBtn.Click += (_, _) => main.ToggleInvisibleBrowser();
+        DockPanel.SetDock(browserPopBtn, Dock.Right);
+        missionHdr.Children.Add(browserPopBtn);
+        missionHdr.Children.Add(missionsSummary);
+        missionCard.Children.Add(missionHdr);
+        missionCard.Children.Add(missionsList);
+        pageConsole.Children.Add(missionCard.Parent as UIElement);
+
+        var undoCard = Card(L.T("UNDO JOURNAL // REVERSIBLE FILE ACTIONS", "ЖУРНАЛ ВІДМІНИ // ЗВОРОТНІ ДІЇ З ФАЙЛАМИ"));
+        var undoBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var undoLastBtn = new Button { Content = L.T("Undo Last", "Скасувати останню"), Margin = new Thickness(0, 0, 8, 4), BorderBrush = Look.Accent };
+        undoLastBtn.Click += (_, _) =>
+        {
+            var (ok, msg) = UndoBridge.Revert();
+            undoFeedback.Text = msg;
+            undoFeedback.Foreground = ok ? Look.Good : Look.Warn;
+            Refresh();
+        };
+        var undoClearBtn = new Button { Content = L.T("Clear journal", "Очистити журнал"), Margin = new Thickness(0, 0, 0, 4), BorderBrush = Look.Line };
+        undoClearBtn.Click += (_, _) =>
+        {
+            UndoBridge.Clear();
+            undoFeedback.Text = L.T("Undo journal cleared.", "Журнал очищено.");
+            undoFeedback.Foreground = Look.Soft;
+            Refresh();
+        };
+        undoBtns.Children.Add(undoLastBtn);
+        undoBtns.Children.Add(undoClearBtn);
+        undoCard.Children.Add(undoBtns);
+        undoCard.Children.Add(undoList);
+        undoCard.Children.Add(undoFeedback);
+        pageConsole.Children.Add(undoCard.Parent as UIElement);
 
         var lastCard = Card(L.T("LATEST RESPONSE // QUICK ACTIONS", "ОСТАННЯ ВІДПОВІДЬ // ШВИДКІ ДІЇ"));
         lastCard.Children.Add(lastAnswerText);
@@ -2228,6 +2280,40 @@ internal sealed class SettingsWindow : Window
             "JARVIS фільтрує власну луну з динаміків і миттєво замовкає, коли ви перебиваєте або натискаєте Ctrl+Alt+S.")));
         pageVoice.Children.Add(guardCard.Parent as UIElement);
 
+        var meetingCard = Card(L.T("MEETING CO-PILOT & LIVE SUBTITLES", "НОТАТКИ ЗУСТРІЧЕЙ ТА ЖИВІ СУБТИТРИ"));
+        meetingCard.Children.Add(meetingStatusText);
+        var meetBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+        meetingToggleBtn.Click += (_, _) => main.ToggleMeetingNotes();
+        var exportMeetBtn = new Button { Content = L.T("Export Notes (.md)", "Експортувати (.md)"), Margin = new Thickness(0, 0, 8, 6) };
+        exportMeetBtn.Click += (_, _) =>
+        {
+            if (main.AudioHub is null) return;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var res = await main.AudioHub.ExportNotesAsync("md", null, main.Engine.TodosStore, addTodos: true);
+                    _ = Dispatcher.BeginInvoke(() => main.Engine.Finish(res, longer: true));
+                }
+                catch (Exception ex) { _ = Dispatcher.BeginInvoke(() => main.Engine.Finish(ex.Message)); }
+            });
+        };
+        subtitlesToggleBtn.Click += (_, _) => main.ToggleSubtitles();
+        meetBtns.Children.Add(meetingToggleBtn);
+        meetBtns.Children.Add(exportMeetBtn);
+        meetBtns.Children.Add(subtitlesToggleBtn);
+        meetingCard.Children.Add(meetBtns);
+        meetingCard.Children.Add(new TextBlock { Text = L.T("Live subtitle translation", "Живий переклад субтитрів"), Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 5) });
+        var subModes = new[] { "off", "to_uk", "to_en" };
+        meetingCard.Children.Add(Chips("sub-tr", new[] { L.T("Off (original)", "Вимкнено (оригінал)"), "EN → UA", "UA → EN" }, Math.Max(0, Array.IndexOf(subModes, settings.SubtitleTranslate)), i =>
+        {
+            main.SetSubtitleTranslateMode(subModes[i]);
+        }));
+        meetingCard.Children.Add(Note(L.T(
+            "Uses WASAPI loopback + your mic locally via Parakeet v3 (zero cloud audio uploads, zero API keys).",
+            "Використовує звук ПК + мікрофон локально через Parakeet v3 (без хмари та без API-ключів).")));
+        pageVoice.Children.Add(meetingCard.Parent as UIElement);
+
         // ---- Page 2: Input & Languages ----
         var pageInput = new StackPanel();
         var langCard = Card(L.T("LANGUAGE // ENGLISH & UKRAINIAN", "МОВА // АНГЛІЙСЬКА ТА УКРАЇНСЬКА"));
@@ -2324,6 +2410,22 @@ internal sealed class SettingsWindow : Window
             main.Save();
         }));
         talkCard.Children.Add(stopComboText);
+        talkCard.Children.Add(new TextBlock { Text = L.T("Snip & Ask visual lasso shortcut", "Гаряча клавіша «Виділити й запитати»"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        var snipCombos = Desktop.SnipCombos.ToList();
+        talkCard.Children.Add(Chips("snip-lasso", snipCombos.Select(c => c.Name).ToArray(), Math.Max(0, snipCombos.FindIndex(c => c.Id == settings.SnipHotkey)), i =>
+        {
+            settings.SnipHotkey = snipCombos[i].Id;
+            main.Save();
+        }));
+        talkCard.Children.Add(snipComboText);
+        talkCard.Children.Add(new TextBlock { Text = L.T("Stark Radial Command Wheel shortcut", "Радіальне меню JARVIS"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        var radialCombos = Desktop.RadialCombos.ToList();
+        talkCard.Children.Add(Chips("radial-wheel", radialCombos.Select(c => c.Name).ToArray(), Math.Max(0, radialCombos.FindIndex(c => c.Id == settings.RadialHotkey)), i =>
+        {
+            settings.RadialHotkey = radialCombos[i].Id;
+            main.Save();
+        }));
+        talkCard.Children.Add(radialComboText);
         pageInput.Children.Add(talkCard.Parent as UIElement);
 
         // ---- Page 4: Brain, Instructions, To-Do, Tutorial Importer, Memory & Playbooks ----
@@ -2609,6 +2711,32 @@ internal sealed class SettingsWindow : Window
         clipCard.Children.Add(clearClipBtn);
         pageMem.Children.Add(clipCard.Parent as UIElement);
 
+        var tlCard = Card(L.T("LOCAL VISUAL TIMELINE // PRIVATE RECALL (OPT-IN)", "ЛОКАЛЬНА ХРОНОЛОГІЯ // ПРИВАТНА ПАМ'ЯТЬ"));
+        tlCard.Children.Add(Chips("timeline-on", new[]
+        {
+            L.T("Off (recommended default)", "Вимкнено (за замовчуванням)"),
+            L.T("On (local SQLite FTS5)", "Увімк. (локальний SQLite FTS5)"),
+        }, settings.TimelineEnabled ? 1 : 0, i =>
+        {
+            settings.TimelineEnabled = i == 1;
+            main.Save();
+        }));
+        var retModes = new[] { "24h", "72h", "7d" };
+        tlCard.Children.Add(new TextBlock { Text = L.T("Auto-prune retention", "Автоочищення"), Foreground = Look.Soft, Margin = new Thickness(0, 6, 0, 4) });
+        tlCard.Children.Add(Chips("timeline-ret", new[] { "24h", "72h", "7d" }, Math.Max(0, Array.IndexOf(retModes, settings.TimelineRetention)), i =>
+        {
+            settings.TimelineRetention = retModes[i];
+            main.Save();
+        }));
+        tlCard.Children.Add(timelineStatusText);
+        var clearTlBtn = new Button { Content = L.T("Clear timeline", "Очистити хронологію"), Margin = new Thickness(0, 8, 0, 0), BorderBrush = Look.Line, HorizontalAlignment = HorizontalAlignment.Left };
+        clearTlBtn.Click += (_, _) => { main.Timeline?.Clear(); Refresh(); };
+        tlCard.Children.Add(clearTlBtn);
+        tlCard.Children.Add(Note(L.T(
+            "Strictly skips password managers and incognito/private browser windows. Stored 100% locally in timeline.db.",
+            "Завжди пропускає менеджери паролів та приватні вікна браузерів. Зберігається 100% локально.")));
+        pageMem.Children.Add(tlCard.Parent as UIElement);
+
         // ---- Page 5: Timers & Task Scheduler ----
         var pageSched = new StackPanel();
         var newSchedCard = Card(L.T("NEW TIMER, REMINDER OR SCHEDULED TASK", "НОВИЙ ТАЙМЕР, НАГАДУВАННЯ АБО ЗАДАЧА"));
@@ -2708,6 +2836,40 @@ internal sealed class SettingsWindow : Window
             "Працює миттєво голосом: «таймер на 10 хвилин», «нагадай о 18:30 подзвонити мамі», «будильник на 7:30».")));
         pageSched.Children.Add(activeSchedCard.Parent as UIElement);
 
+        var autoCard = Card(L.T("EVENT-DRIVEN AUTOMATIONS // PC TRIGGERS", "ПОДІЄВІ АВТОМАТИЗАЦІЇ // ТРИГЕРИ ПК"));
+        var presetRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var pDocs = new Button { Content = L.T("+ Reindex Documents", "+ Індекс Документів"), Margin = new Thickness(0, 0, 8, 6) };
+        pDocs.Click += (_, _) =>
+        {
+            var preset = AutomationStore.BuiltInPresets(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments))[0];
+            main.Automations?.Store.Add(preset with { Id = "" });
+            main.Automations?.RebuildWatchers();
+            Refresh();
+        };
+        var pBat = new Button { Content = L.T("+ Low Battery (<20%)", "+ Батарея <20%"), Margin = new Thickness(0, 0, 8, 6) };
+        pBat.Click += (_, _) =>
+        {
+            var preset = AutomationStore.BuiltInPresets("")[1];
+            main.Automations?.Store.Add(preset with { Id = "" });
+            Refresh();
+        };
+        var pRam = new Button { Content = L.T("+ High RAM (>90%)", "+ ОЗП >90%"), Margin = new Thickness(0, 0, 0, 6) };
+        pRam.Click += (_, _) =>
+        {
+            var preset = AutomationStore.BuiltInPresets("")[2];
+            main.Automations?.Store.Add(preset with { Id = "" });
+            Refresh();
+        };
+        presetRow.Children.Add(pDocs);
+        presetRow.Children.Add(pBat);
+        presetRow.Children.Add(pRam);
+        autoCard.Children.Add(presetRow);
+        autoCard.Children.Add(automationsList);
+        autoCard.Children.Add(Note(L.T(
+            "Add custom rules anytime by voice: \"when I open CapCut mute Discord\" or via apptool automation add.",
+            "Додавайте власні правила голосом або через apptool automation add.")));
+        pageSched.Children.Add(autoCard.Parent as UIElement);
+
         // ---- Page 6: Connectors, MCP Bridge, Live App Tracking & HUD Widget ----
         var pageConn = new StackPanel();
         var mcpCard = Card(L.T("AGY CONNECTORS & MCP BRIDGE", "КОНЕКТОРИ AGY ТА MCP-МІСТ"));
@@ -2788,6 +2950,91 @@ internal sealed class SettingsWindow : Window
             "Draggable, always-on-top Liquid-Glass widget (excluded from screenshots via WDA_EXCLUDEFROMCAPTURE). Say \"show widget\" or \"hide widget\" anytime.",
             "Перетягуваний прозорий віджет (невидимий на скріншотах). Скажіть «покажи віджет» або «сховай віджет».")));
         pageConn.Children.Add(hudCard.Parent as UIElement);
+
+        var remoteCard = Card(L.T("REMOTE PHONE COMPANION // MOBILE PWA & TELEGRAM", "ДИСТАНЦІЙНЕ КЕРУВАННЯ // PWA ТА TELEGRAM"));
+        remoteCard.Children.Add(Chips("remote-web", new[]
+        {
+            L.T("Mobile PWA Off", "Мобільний PWA вимк."),
+            L.T("Mobile PWA On (LAN / Tailscale)", "Мобільний PWA увімк."),
+        }, settings.RemoteWebEnabled ? 1 : 0, i =>
+        {
+            settings.RemoteWebEnabled = i == 1;
+            main.Save();
+        }));
+        remoteCard.Children.Add(remoteWebStatus);
+        remoteCard.Children.Add(remotePinText);
+        var rwBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+        var regenPinBtn = new Button { Content = L.T("New PIN", "Новий PIN"), Margin = new Thickness(0, 0, 8, 6) };
+        regenPinBtn.Click += (_, _) => { main.RemoteWeb?.RegeneratePin(); Refresh(); };
+        var copyUrlBtn = new Button { Content = L.T("Copy Mobile URL", "Копіювати URL"), Margin = new Thickness(0, 0, 8, 6), BorderBrush = Look.Accent };
+        copyUrlBtn.Click += (_, _) =>
+        {
+            var url = main.RemoteWeb?.TailscaleUrl ?? main.RemoteWeb?.LanUrl ?? $"http://localhost:{settings.RemoteWebPort}";
+            try { Clipboard.SetText(url); } catch { }
+            main.Engine.Finish(L.T($"Copied {url}", $"Скопійовано {url}"));
+        };
+        var regenTokBtn = new Button { Content = L.T("Revoke Phones", "Скинути токени"), Margin = new Thickness(0, 0, 0, 6), BorderBrush = Look.Line };
+        regenTokBtn.Click += (_, _) => { main.RemoteWeb?.RegenerateToken(); Refresh(); };
+        rwBtns.Children.Add(regenPinBtn);
+        rwBtns.Children.Add(copyUrlBtn);
+        rwBtns.Children.Add(regenTokBtn);
+        remoteCard.Children.Add(rwBtns);
+
+        remoteCard.Children.Add(new TextBlock { Text = L.T("Optional Telegram Remote Bot (DPAPI token)", "Опційний Telegram-бот (токен у DPAPI)"), Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 5) });
+        var tgBox = new PasswordBox
+        {
+            Foreground = Look.Ink,
+            Background = new SolidColorBrush(Color.FromArgb(0x99, 0x05, 0x0C, 0x18)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 5, 8, 5),
+            Margin = new Thickness(0, 0, 0, 6),
+        };
+        remoteCard.Children.Add(tgBox);
+        var tgBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var tgSave = new Button { Content = L.T("Save Bot Token", "Зберегти токен"), Margin = new Thickness(0, 0, 8, 6), BorderBrush = Look.Accent };
+        tgSave.Click += (_, _) =>
+        {
+            var tok = tgBox.Password.Trim();
+            if (tok.Length == 0) return;
+            main.Secrets.Set(TelegramRemoteBridge.TokenSecretKey, tok);
+            tgBox.Clear();
+            main.SyncRemoteServices();
+            Refresh();
+        };
+        var tgUnpair = new Button { Content = L.T("Unpair Chat", "Відв'язати чат"), Margin = new Thickness(0, 0, 8, 6) };
+        tgUnpair.Click += (_, _) =>
+        {
+            settings.TelegramChatId = 0;
+            main.Save();
+            Refresh();
+        };
+        var tgClear = new Button { Content = L.T("Clear Token", "Видалити токен"), Margin = new Thickness(0, 0, 0, 6), BorderBrush = Look.Line };
+        tgClear.Click += (_, _) =>
+        {
+            main.Secrets.Delete(TelegramRemoteBridge.TokenSecretKey);
+            settings.TelegramRemoteEnabled = false;
+            main.Save();
+            Refresh();
+        };
+        tgBtns.Children.Add(tgSave);
+        tgBtns.Children.Add(tgUnpair);
+        tgBtns.Children.Add(tgClear);
+        remoteCard.Children.Add(tgBtns);
+        remoteCard.Children.Add(Chips("tg-remote", new[]
+        {
+            L.T("Telegram Off", "Telegram вимк."),
+            L.T("Telegram On", "Telegram увімк."),
+        }, settings.TelegramRemoteEnabled ? 1 : 0, i =>
+        {
+            settings.TelegramRemoteEnabled = i == 1;
+            main.Save();
+        }));
+        remoteCard.Children.Add(telegramStatusText);
+        remoteCard.Children.Add(Note(L.T(
+            "Pair your phone using the 6-digit PIN above (or send /pair <PIN> to your Telegram bot). Remote screenshots always skip password apps.",
+            "Підключіть телефон через 6-значний PIN (або /pair <PIN> у Telegram-боті). Скріншоти завжди пропускають менеджери паролів.")));
+        pageConn.Children.Add(remoteCard.Parent as UIElement);
 
         // ---- Page 7: Appearance (Liquid Glass & Circuit Animations) ----
         var pageLook = new StackPanel();
@@ -3312,6 +3559,93 @@ internal sealed class SettingsWindow : Window
         typed.Text = main.TypeComboText;
         muteComboText.Text = main.MuteOthersComboText;
         stopComboText.Text = main.StopComboText;
+        snipComboText.Text = main.SnipComboText;
+        radialComboText.Text = main.RadialComboText;
+
+        var meetOn = main.AudioHub?.MeetingActive == true;
+        var subsOn = main.AudioHub?.SubtitlesActive == true;
+        meetingToggleBtn.Content = meetOn ? L.T("Stop Meeting Notes", "Зупинити запис зустрічі") : L.T("Start Meeting Notes", "Почати запис зустрічі");
+        meetingToggleBtn.BorderBrush = meetOn ? Look.Warn : Look.Accent;
+        subtitlesToggleBtn.Content = subsOn ? L.T("Hide Live Subtitles", "Сховати субтитри") : L.T("Show Live Subtitles", "Показати субтитри");
+        subtitlesToggleBtn.BorderBrush = subsOn ? Look.Good : Look.Line;
+        meetingStatusText.Text = L.T(
+            $"Meeting: {(meetOn ? "RECORDING" : "idle")} ({main.AudioHub?.Session.Count ?? 0} segments) · Subtitles: {(subsOn ? "ON" : "off")} ({main.Settings.SubtitleTranslate})",
+            $"Зустріч: {(meetOn ? "ЗАПИС" : "очікування")} ({main.AudioHub?.Session.Count ?? 0} сегм.) · Субтитри: {(subsOn ? "УВІМК." : "вимк.")} ({main.Settings.SubtitleTranslate})");
+
+        timelineStatusText.Text = main.Timeline?.Active == true
+            ? L.T($"Active — {main.Timeline.Count()} snapshots (auto-pruned after {main.Settings.TimelineRetention})", $"Активно — {main.Timeline.Count()} записів (збереження {main.Settings.TimelineRetention})")
+            : L.T($"Paused — {main.Timeline?.Count() ?? 0} snapshots saved locally.", $"На паузі — {main.Timeline?.Count() ?? 0} записів на диску.");
+
+        if (main.Automations is { } autoEng && lastAutoVer != autoEng.Store.Version)
+        {
+            lastAutoVer = autoEng.Store.Version;
+            automationsList.Children.Clear();
+            var rules = autoEng.Store.Snapshot();
+            if (rules.Count == 0)
+            {
+                automationsList.Children.Add(new TextBlock
+                {
+                    Text = L.T("(no automation rules yet)", "(правил ще немає)"),
+                    Foreground = Look.Soft,
+                    FontFamily = Look.Mono,
+                    FontSize = 11,
+                });
+            }
+            else
+            {
+                foreach (var r in rules)
+                {
+                    var row = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                    var btns = new StackPanel { Orientation = Orientation.Horizontal };
+                    var idCopy = r.Id;
+                    var enCopy = r.Enabled;
+                    var tBtn = new Button { Content = r.Enabled ? "ON" : "OFF", Padding = new Thickness(7, 1, 7, 1), FontSize = 9, Margin = new Thickness(4, 0, 3, 0), BorderBrush = r.Enabled ? Look.Good : Look.Line };
+                    tBtn.Click += (_, _) => { autoEng.Store.SetEnabled(idCopy, !enCopy); autoEng.RebuildWatchers(); Refresh(); };
+                    var dBtn = new Button { Content = "×", Padding = new Thickness(6, 0, 6, 1), FontSize = 10, BorderBrush = Look.Line };
+                    dBtn.Click += (_, _) => { autoEng.Store.Remove(idCopy); autoEng.RebuildWatchers(); Refresh(); };
+                    btns.Children.Add(tBtn);
+                    btns.Children.Add(dBtn);
+                    DockPanel.SetDock(btns, Dock.Right);
+                    row.Children.Add(btns);
+                    row.Children.Add(new TextBlock
+                    {
+                        Text = $"{r.Name} ({r.Trigger} → {r.Action})",
+                        Foreground = r.Enabled ? Look.Ink : Look.Soft,
+                        FontFamily = Look.Mono,
+                        FontSize = 10.5,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                    automationsList.Children.Add(row);
+                }
+            }
+        }
+
+        if (main.RemoteWeb is { } rw)
+        {
+            if (rw.Running)
+            {
+                var urls = new List<string>();
+                if (!string.IsNullOrEmpty(rw.LanUrl)) urls.Add($"LAN: {rw.LanUrl}");
+                if (!string.IsNullOrEmpty(rw.TailscaleUrl)) urls.Add($"Tailscale: {rw.TailscaleUrl}");
+                remoteWebStatus.Text = string.Join("  ·  ", urls);
+                remoteWebStatus.Foreground = Look.Good;
+            }
+            else
+            {
+                remoteWebStatus.Text = rw.LastError is not null
+                    ? L.T($"Error: {rw.LastError}", $"Помилка: {rw.LastError}")
+                    : L.T("Mobile PWA server is stopped (opt-in).", "Сервер Mobile PWA зупинено (опційно).");
+                remoteWebStatus.Foreground = rw.LastError is not null ? Look.Warn : Look.Soft;
+            }
+            remotePinText.Text = L.T($"Pairing PIN: {rw.PairingPin}", $"PIN-код підключення: {rw.PairingPin}");
+        }
+        var hasTgTok = main.Secrets.Has(TelegramRemoteBridge.TokenSecretKey);
+        telegramStatusText.Text = !hasTgTok
+            ? L.T("No Telegram bot token saved.", "Токен Telegram-бота ще не збережено.")
+            : main.Settings.TelegramChatId == 0
+                ? L.T($"Bot ready ({(main.TelegramBridge?.Running == true ? "polling" : "paused")}) — send /pair {main.RemoteWeb?.PairingPin} to lock your chat.", $"Бот готовий — надішліть /pair {main.RemoteWeb?.PairingPin} для прив'язки чату.")
+                : L.T($"Paired to Chat ID {main.Settings.TelegramChatId} ({(main.TelegramBridge?.Running == true ? "active" : "paused")}).", $"Прив'язано до чату {main.Settings.TelegramChatId}.");
         muteOthersBtn.Content = main.MutingOthers
             ? L.T("Unmute other apps", "Повернути звук іншим програмам")
             : L.T("Mute other apps (keep JARVIS)", "Приглушити інші програми (JARVIS чутно)");
@@ -3400,6 +3734,160 @@ internal sealed class SettingsWindow : Window
         clipboardRingInfo.Text = main.Settings.ClipboardHistoryEnabled
             ? L.T($"Cached items: {main.ClipboardHistoryCount} / 30", $"У буфері: {main.ClipboardHistoryCount} / 30")
             : L.T("Paused.", "На паузі.");
+
+        // Mission Control & Autonomous Browser status
+        var browserShown = main.Browser?.IsVisibleToUser == true;
+        browserPopBtn.Content = browserShown
+            ? L.T("Hide Browser", "Сховати браузер")
+            : L.T("Pop out Invisible Browser", "Відкрити фоновий браузер");
+        var fgState = e.ForegroundActive ? L.T("active", "активний") : L.T("idle", "вільний");
+        missionsSummary.Text = L.T(
+            $"Foreground: {fgState} · Background workers: {e.BackgroundActiveCount}/3",
+            $"Основний: {fgState} · Фонові агенти: {e.BackgroundActiveCount}/3");
+
+        if (lastMissionVer != e.Missions.Version)
+        {
+            lastMissionVer = e.Missions.Version;
+            missionsList.Children.Clear();
+            var activeMissions = e.Missions.SnapshotActive();
+            if (activeMissions.Count == 0)
+            {
+                missionsList.Children.Add(new TextBlock
+                {
+                    Text = L.T("(no active missions — send parallel tasks anytime)", "(немає активних місій — можна давати паралельні задачі)"),
+                    Foreground = Look.Soft,
+                    FontFamily = Look.Mono,
+                    FontSize = 11,
+                });
+            }
+            else
+            {
+                foreach (var m in activeMissions)
+                {
+                    var cardBox = new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromArgb(0x66, 0x05, 0x0B, 0x15)),
+                        BorderBrush = m.State == MissionState.Paused ? Look.Warn : (m.Lane == MissionLane.Foreground ? Look.Accent : Look.Good),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Margin = new Thickness(0, 0, 0, 6),
+                    };
+                    var stack = new StackPanel();
+                    var top = new DockPanel();
+                    var actBtns = new StackPanel { Orientation = Orientation.Horizontal };
+                    var idCopy = m.Id;
+                    var pBtn = new Button
+                    {
+                        Content = m.State == MissionState.Paused ? L.T("Resume", "Продовжити") : L.T("Pause", "Пауза"),
+                        Padding = new Thickness(8, 2, 8, 2),
+                        FontSize = 10,
+                        Margin = new Thickness(0, 0, 4, 0),
+                    };
+                    pBtn.Click += (_, _) => e.TogglePauseMission(idCopy);
+                    var cBtn = new Button
+                    {
+                        Content = L.T("Cancel", "Скасувати"),
+                        Padding = new Thickness(8, 2, 8, 2),
+                        FontSize = 10,
+                        BorderBrush = Look.Line,
+                    };
+                    cBtn.Click += (_, _) => e.CancelMission(idCopy);
+                    actBtns.Children.Add(pBtn);
+                    actBtns.Children.Add(cBtn);
+                    DockPanel.SetDock(actBtns, Dock.Right);
+                    top.Children.Add(actBtns);
+
+                    var laneLabel = m.Lane == MissionLane.Foreground ? "FG" : "BG";
+                    top.Children.Add(new TextBlock
+                    {
+                        Text = $"[{laneLabel}] {m.Title}",
+                        Foreground = Look.Ink,
+                        FontFamily = Look.Mono,
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                    stack.Children.Add(top);
+                    stack.Children.Add(new TextBlock
+                    {
+                        Text = m.StatusLine,
+                        Foreground = m.State == MissionState.Paused ? Look.Warn : Look.Soft,
+                        FontFamily = Look.Mono,
+                        FontSize = 10,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Margin = new Thickness(0, 3, 0, 0),
+                    });
+                    if (m.Checklist.Count > 0)
+                    {
+                        foreach (var step in m.Checklist)
+                        {
+                            var mark = step.State switch
+                            {
+                                MissionStepState.Done => "✓",
+                                MissionStepState.Active => "▶",
+                                MissionStepState.Failed => "✕",
+                                _ => "○",
+                            };
+                            stack.Children.Add(new TextBlock
+                            {
+                                Text = $"  {mark} {step.Index}. {step.Label}",
+                                Foreground = step.State == MissionStepState.Done ? Look.Good : step.State == MissionStepState.Active ? Look.Accent : Look.Soft,
+                                FontFamily = Look.Mono,
+                                FontSize = 10,
+                            });
+                        }
+                    }
+                    cardBox.Child = stack;
+                    missionsList.Children.Add(cardBox);
+                }
+            }
+        }
+
+        // Transactional Undo Journal panel
+        if (lastUndoVer != UndoBridge.Journal.Version)
+        {
+            lastUndoVer = UndoBridge.Journal.Version;
+            undoList.Children.Clear();
+            var txs = UndoBridge.Journal.Snapshot(5);
+            if (txs.Count == 0)
+            {
+                undoList.Children.Add(new TextBlock
+                {
+                    Text = L.T("(no reversible file changes yet)", "(ще немає зворотних змін файлів)"),
+                    Foreground = Look.Soft,
+                    FontFamily = Look.Mono,
+                    FontSize = 11,
+                });
+            }
+            else
+            {
+                foreach (var tx in txs)
+                {
+                    var row = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+                    var tag = new TextBlock
+                    {
+                        Text = tx.Reverted ? L.T("[REVERTED]", "[СКАСОВАНО]") : $"[{tx.Ops.Count} op]",
+                        FontFamily = Look.Mono,
+                        FontSize = 10,
+                        Foreground = tx.Reverted ? Look.Soft : Look.Good,
+                        Margin = new Thickness(8, 0, 0, 0),
+                    };
+                    DockPanel.SetDock(tag, Dock.Right);
+                    row.Children.Add(tag);
+                    row.Children.Add(new TextBlock
+                    {
+                        Text = $"{tx.CreatedUtc.LocalDateTime:HH:mm} · {tx.Domain}: {tx.Description}",
+                        Foreground = tx.Reverted ? Look.Soft : Look.Ink,
+                        FontFamily = Look.Mono,
+                        FontSize = 10,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                    });
+                    undoList.Children.Add(row);
+                }
+            }
+        }
 
         if (lastHistoryVer != e.HistoryVersion)
         {

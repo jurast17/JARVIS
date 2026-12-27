@@ -298,6 +298,60 @@ public static class Safety
                     if (at.Action is "clear")
                         return new Verdict.Confirm("Clear JARVIS clipboard history?");
                 }
+                if (at.Domain == "browser")
+                {
+                    if (at.Action is "open" or "state" or "scroll" or "extract" or "screenshot" or "back" or "forward" or "reload" or "show" or "hide" or "close")
+                        return new Verdict.Allow();
+                    if (at.Action is "click" or "type" or "select")
+                        return Risky.IsMatch(at.Args) || Shell.IsMatch(at.Args)
+                            ? new Verdict.Confirm($"Run browser {Shown(at.Action)}: “{Shown(Core.Text.Prefix(at.Args, 60))}”?")
+                            : new Verdict.Allow();
+                }
+                if (at.Domain == "undo")
+                {
+                    if (at.Action is "list")
+                        return new Verdict.Allow();
+                    if (at.Action is "revert" or "clear")
+                        return new Verdict.Confirm($"Run undo {Shown(at.Action)}?");
+                }
+                if (at.Domain == "meeting")
+                {
+                    if (at.Action is "start" or "stop" or "status" or "transcript" or "search" or "export")
+                        return new Verdict.Allow();
+                    if (at.Action is "clear")
+                        return new Verdict.Confirm("Clear current meeting transcript?");
+                }
+                if (at.Domain == "timeline")
+                {
+                    if (at.Action is "status" or "search" or "recent" or "start" or "stop")
+                        return new Verdict.Allow();
+                    if (at.Action is "clear")
+                        return new Verdict.Confirm("Clear local visual activity timeline?");
+                }
+                if (at.Domain == "translate" && at.Action is "window" or "clear")
+                    return new Verdict.Allow();
+                if (at.Domain == "subtitles" && at.Action is "start" or "stop" or "mode" or "status")
+                    return new Verdict.Allow();
+                if (at.Domain == "system")
+                {
+                    if (at.Action is "status" or "processes" or "disks" or "network" or "battery")
+                        return new Verdict.Allow();
+                    if (at.Action == "kill_process")
+                    {
+                        var m = Regex.Match(at.Args, @"(?i)\bname\s*=\s*(?:""([^""]*)""|(\S+))", O);
+                        var procName = m.Success ? (m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value) : "";
+                        if (procName.Length > 0 && SystemTelemetryRules.IsCriticalProcess(procName))
+                            return new Verdict.Deny($"Refusing to terminate critical system process '{Shown(procName)}'.");
+                        return new Verdict.Confirm($"Terminate process: “{Shown(Core.Text.Prefix(at.Args, 50))}”?");
+                    }
+                }
+                if (at.Domain == "automation")
+                {
+                    if (at.Action is "list" or "presets" or "toggle")
+                        return new Verdict.Allow();
+                    if (at.Action is "add" or "remove")
+                        return new Verdict.Confirm($"Automation {Shown(at.Action)}: “{Shown(Core.Text.Prefix(at.Args, 60))}”?");
+                }
                 if (at.Action is "camera_raw" or "freq_sep" or "dodge_burn" or "grade" or "adjust" or "layer" or "xmp" or "retouch" or "auto_retouch"
                     or "trim" or "cut_silence" or "reframe" or "proxy" or "normalize" or "extract_audio" or "thumbnail" or "gif" or "concat" or "srt" or "edl" or "resolve_markers"
                     or "blender_convert" or "blender_render" or "openscad" or "cad_template" or "unity_package" or "unity_script"

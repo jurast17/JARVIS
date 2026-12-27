@@ -84,6 +84,26 @@ internal sealed class Settings
     [JsonPropertyName("muteOthersHotkey")] public string MuteOthersHotkey { get; set; } = Desktop.MuteOthersCombos[0].Id;
     /// <summary>Global hotkey to stop JARVIS's spoken reply or active task: an id from <see cref="Desktop.StopCombos"/>.</summary>
     [JsonPropertyName("stopHotkey")] public string StopHotkey { get; set; } = Desktop.StopCombos[0].Id;
+    /// <summary>Global hotkey to open the Snip &amp; Ask visual region lasso.</summary>
+    [JsonPropertyName("snipHotkey")] public string SnipHotkey { get; set; } = Desktop.SnipCombos[0].Id;
+    /// <summary>Global hotkey to open the cursor-centered Stark Radial Command Wheel.</summary>
+    [JsonPropertyName("radialHotkey")] public string RadialHotkey { get; set; } = Desktop.RadialCombos[0].Id;
+    /// <summary>Opt-in 100% local SQLite FTS5 visual activity timeline ("Private Recall"). Off by default.</summary>
+    [JsonPropertyName("timelineEnabled")] public bool TimelineEnabled { get; set; } = false;
+    /// <summary>Retention window for the local visual timeline ("24h", "72h", or "7d").</summary>
+    [JsonPropertyName("timelineRetention")] public string TimelineRetention { get; set; } = "24h";
+    /// <summary>Live floating subtitle translation mode: "off", "to_uk", or "to_en".</summary>
+    [JsonPropertyName("subtitleTranslate")] public string SubtitleTranslate { get; set; } = "off";
+    /// <summary>Opt-in LAN/Tailscale Stark Mobile Web PWA companion server. Off by default.</summary>
+    [JsonPropertyName("remoteWebEnabled")] public bool RemoteWebEnabled { get; set; } = false;
+    /// <summary>Port for the Stark Mobile Web PWA companion server.</summary>
+    [JsonPropertyName("remoteWebPort")] public int RemoteWebPort { get; set; } = 8787;
+    /// <summary>Opt-in Telegram Bot remote control bridge (token stored in DPAPI). Off by default.</summary>
+    [JsonPropertyName("telegramRemoteEnabled")] public bool TelegramRemoteEnabled { get; set; } = false;
+    /// <summary>Single authorized Telegram owner Chat ID (0 = unpaired).</summary>
+    [JsonPropertyName("telegramChatId")] public long TelegramChatId { get; set; } = 0;
+    /// <summary>Show compact CPU / RAM / Battery telemetry bar on the desktop HUD widget.</summary>
+    [JsonPropertyName("widgetShowTelemetry")] public bool WidgetShowTelemetry { get; set; } = true;
     /// <summary>Selected AI provider. Defaults to cloud-only Antigravity (Gemini) with zero API keys.</summary>
     [JsonPropertyName("model")] public ModelChoice Model { get; set; } = new(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
     /// <summary>Optional Gemini Live API model ("gemini-live-1" or "gemini-live-duplex-1").</summary>
@@ -118,6 +138,11 @@ internal sealed class Settings
                 if (!Desktop.TypeCombos.Any(c => c.Id == s.TypeHotkey)) s.TypeHotkey = Desktop.TypeCombos[0].Id;
                 if (!Desktop.MuteOthersCombos.Any(c => c.Id == s.MuteOthersHotkey)) s.MuteOthersHotkey = Desktop.MuteOthersCombos[0].Id;
                 if (!Desktop.StopCombos.Any(c => c.Id == s.StopHotkey)) s.StopHotkey = Desktop.StopCombos[0].Id;
+                if (!Desktop.SnipCombos.Any(c => c.Id == s.SnipHotkey)) s.SnipHotkey = Desktop.SnipCombos[0].Id;
+                if (!Desktop.RadialCombos.Any(c => c.Id == s.RadialHotkey)) s.RadialHotkey = Desktop.RadialCombos[0].Id;
+                if (s.TimelineRetention is not ("24h" or "72h" or "7d")) s.TimelineRetention = "24h";
+                if (s.SubtitleTranslate is not ("off" or "to_uk" or "to_en")) s.SubtitleTranslate = "off";
+                s.RemoteWebPort = Math.Clamp(s.RemoteWebPort, 1024, 65535);
                 if (s.Engine is not ("parakeet-v3" or "parakeet" or "whisper")) s.Engine = "parakeet-v3";
                 if (s.Speech is not ("base.en" or "small.en" or "base" or "small")) s.Speech = "base";
                 if (s.Language is not ("auto" or "en" or "uk")) s.Language = "auto";

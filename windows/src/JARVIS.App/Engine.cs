@@ -35,12 +35,42 @@ internal sealed class Engine
 
     private sealed record SpeculativeRead(Front Front, Task<Shot?> ScanTask, Task<string?> NativeCtxTask, long AtMs);
 
+    private sealed class PauseGate
+    {
+        private readonly object gate = new();
+        private TaskCompletionSource<bool>? waiter;
+
+        public bool IsPaused { get { lock (gate) return waiter is not null; } }
+
+        public void Pause()
+        {
+            lock (gate)
+                waiter ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        public void Resume()
+        {
+            TaskCompletionSource<bool>? w;
+            lock (gate) { w = waiter; waiter = null; }
+            w?.TrySetResult(true);
+        }
+
+        public Task WaitIfPausedAsync(CancellationToken ct)
+        {
+            TaskCompletionSource<bool>? w;
+            lock (gate) w = waiter;
+            if (w is null) return Task.CompletedTask;
+            return w.Task.WaitAsync(ct);
+        }
+    }
+
     private sealed class Job(int id, string text)
     {
         public int Id { get; } = id;
         public string Text { get; } = text;
         public string Line = text;
         public readonly CancellationTokenSource Cts = new();
+        public readonly PauseGate Pause = new();
         public CancellationToken Token => Cts.Token;
         public readonly Mark Mark = new();
         public readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -56,6 +86,19 @@ internal sealed class Engine
         public int Looks;
         public bool Ended;
         public void Acted() { Mark.Steps++; Mark.First ??= Clock.Elapsed.TotalMilliseconds; }
+    }
+
+    private sealed class BackgroundJob(int id, string text)
+    {
+        public int Id { get; } = id;
+        public string Text { get; } = text;
+        public readonly CancellationTokenSource Cts = new();
+        public readonly PauseGate Pause = new();
+        public CancellationToken Token => Cts.Token;
+        public readonly Stopwatch Clock = Stopwatch.StartNew();
+        public int Steps;
+        public string? LastSaid;
+        public bool Ended;
     }
 
     public const string AdminText = "That app runs as administrator, so Windows blocks JARVIS from controlling it.";
@@ -197,6 +240,95 @@ internal sealed class Engine
     public nint LastApp { get; set; }
     /// <summary>Callback allowing JARVIS to inspect/modify its own settings and actions via <c>apptool jarvis</c>.</summary>
     public Func<string, string, CancellationToken, Task<string>>? JarvisAppHandler { get; set; }
+    /// <summary>Live Mission Control tracker for foreground &amp; parallel background workers.</summary>
+    private readonly MissionTracker missions = new();
+    private const int MaxBackgroundJobs = 3;
+    private readonly Dictionary<int, BackgroundJob> bgJobs = new();
+    private readonly List<IBrain> bgBrainPool = new();
+    private readonly object bgGate = new();
+    /// <summary>Callback allowing <c>apptool browser</c> to drive the persistent off-screen WebView2 browser.</summary>
+    public Func<string, string, CancellationToken, Task<string>>? BrowserHandler { get; set; }
+    /// <summary>Callbacks for Phase 2 meeting co-pilot, local visual timeline, screen translator, and live subtitles.</summary>
+    public Func<string, string, CancellationToken, Task<string>>? MeetingHandler { get; set; }
+    public Func<string, string, CancellationToken, Task<string>>? TimelineHandler { get; set; }
+    public Func<string, string, CancellationToken, Task<string>>? TranslateHandler { get; set; }
+    public Func<string, string, CancellationToken, Task<string>>? SubtitlesHandler { get; set; }
+    /// <summary>Callbacks for Phase 3 system telemetry &amp; event-driven automation rules.</summary>
+    public Func<string, string, CancellationToken, Task<string>>? SystemHandler { get; set; }
+    public Func<string, string, CancellationToken, Task<string>>? AutomationHandler { get; set; }
+    public TodoStore TodosStore => todos;
+
+    public void HandleWithGlimpse(string raw, Glimpse glimpse)
+    {
+        pendingAttachment = glimpse;
+        var text = (raw ?? "").Trim();
+        Handle(text.Length > 0 ? text : "Describe and analyze the attached image.");
+    }
+
+    public async Task<string> QuickTextPromptAsync(string prompt, CancellationToken ct)
+    {
+        if (apps is null) throw new Miss("JARVIS is still starting.");
+        IBrain? worker = null;
+        try
+        {
+            worker = AcquireBackgroundBrain();
+            if (worker is AntigravitySession agy)
+            {
+                await agy.EnsureReadyAsync(ct).ConfigureAwait(false);
+                agy.UseModel(fastModelId ?? AntigravitySession.DefaultFastModel);
+            }
+            var lines = new List<string>();
+            await foreach (var line in worker.Lines(prompt, null, ct).WithCancellation(ct).ConfigureAwait(false))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0) lines.Add(trimmed);
+            }
+            return string.Join("\n", lines);
+        }
+        finally
+        {
+            if (worker is not null) ReleaseBackgroundBrain(worker);
+        }
+    }
+
+    public MissionTracker Missions => missions;
+    public bool ForegroundActive => job is not null;
+    public int BackgroundActiveCount { get { lock (bgGate) return bgJobs.Count; } }
+
+    public void TogglePauseMission(int id)
+    {
+        if (job is { } fg && fg.Id == id)
+        {
+            if (fg.Pause.IsPaused) { fg.Pause.Resume(); missions.SetState(id, MissionState.Running, "Resumed"); }
+            else { fg.Pause.Pause(); missions.SetState(id, MissionState.Paused, "Paused by owner"); }
+            WidgetDataChanged?.Invoke(); Changed?.Invoke();
+            return;
+        }
+        BackgroundJob? bg;
+        lock (bgGate) bgJobs.TryGetValue(id, out bg);
+        if (bg is not null)
+        {
+            if (bg.Pause.IsPaused) { bg.Pause.Resume(); missions.SetState(id, MissionState.Running, "Resumed"); }
+            else { bg.Pause.Pause(); missions.SetState(id, MissionState.Paused, "Paused by owner"); }
+            WidgetDataChanged?.Invoke(); Changed?.Invoke();
+        }
+    }
+
+    public void CancelMission(int id)
+    {
+        if (job is { } fg && fg.Id == id) { Halt(); return; }
+        BackgroundJob? bg;
+        lock (bgGate) bgJobs.TryGetValue(id, out bg);
+        if (bg is not null)
+        {
+            bg.Ended = true;
+            bg.Pause.Resume();
+            try { bg.Cts.Cancel(); } catch { }
+            missions.SetState(id, MissionState.Cancelled, "Cancelled by owner");
+            WidgetDataChanged?.Invoke(); Changed?.Invoke();
+        }
+    }
+
     /// <summary>Callback allowing <c>apptool clipboard</c> to access the local clipboard history ring.</summary>
     public Func<string, string, CancellationToken, Task<string>>? ClipboardHandler { get; set; }
 
@@ -745,6 +877,19 @@ internal sealed class Engine
         try { notifWatcher.Dispose(); } catch { }
         try { workflowRecorder?.Dispose(); } catch { }
         try { ConnectorBridge.Shutdown(); } catch { }
+        lock (bgGate)
+        {
+            foreach (var bg in bgJobs.Values)
+            {
+                bg.Ended = true;
+                bg.Pause.Resume();
+                try { bg.Cts.Cancel(); } catch { }
+            }
+            bgJobs.Clear();
+            foreach (var b in bgBrainPool)
+                try { b.Stop(); } catch { }
+            bgBrainPool.Clear();
+        }
         CancelPendingCheck();
         watcher.Dispose();
         Stop();
@@ -1052,7 +1197,13 @@ internal sealed class Engine
     /// <summary>The owner ends everything that runs.</summary>
     public void Halt()
     {
-        if (job is { } j) { j.Mark.Stopped = true; Log(j); }
+        if (job is { } j)
+        {
+            j.Pause.Resume();
+            j.Mark.Stopped = true;
+            missions.SetState(j.Id, MissionState.Cancelled, "Stopped by owner");
+            Log(j);
+        }
         Stop();
         Finish("Stopped");
     }
@@ -1061,7 +1212,7 @@ internal sealed class Engine
     public void Stop()
     {
         Generation++;
-        if (job is { } j) { j.Ended = true; j.Cts.Cancel(); }
+        if (job is { } j) { j.Ended = true; j.Pause.Resume(); j.Cts.Cancel(); }
         Input.ReleaseAllHeld();
         job = null;
         waiting.Clear();
@@ -1105,10 +1256,21 @@ internal sealed class Engine
                 Begin($"{prior} — correction from owner: {text}");
                 return;
             }
+            // Parallel Multi-Agent Engine: dispatch non-GUI tasks concurrently on background workers without queuing!
+            if (BackgroundTaskClassifier.CanRunInBackground(text) && BackgroundActiveCount < MaxBackgroundJobs)
+            {
+                BeginBackground(text);
+                return;
+            }
             // People repeat themselves when nothing seems to happen. Doing it twice could send a message twice.
             var key = Router.Key(text);
             if (Router.Key(job.Text) == key || waiting.Any(w => Router.Key(w) == key)) { Finish("Already on it"); return; }
             if (waiting.Count < 5) { waiting.Add(text); Status = "Next: " + text; Visible = true; Changed?.Invoke(); }
+            return;
+        }
+        if (pendingAttachment is null && BackgroundTaskClassifier.IsExplicitBackground(text) && BackgroundActiveCount < MaxBackgroundJobs)
+        {
+            BeginBackground(text);
             return;
         }
         Begin(text);
@@ -1213,9 +1375,288 @@ internal sealed class Engine
             pendingAttachmentPath = null;
         }
         job = j;
+        missions.Start(j.Id, text, MissionLane.Foreground);
+        WidgetDataChanged?.Invoke();
         var scan = early; early = null;
         Show(j, text);
         _ = Run(j, scan);
+    }
+
+    private IBrain AcquireBackgroundBrain()
+    {
+        lock (bgGate)
+        {
+            if (bgBrainPool.Count > 0)
+            {
+                var reused = bgBrainPool[^1];
+                bgBrainPool.RemoveAt(bgBrainPool.Count - 1);
+                return reused;
+            }
+        }
+        var key = CurrentProviderKey();
+        var (bgFast, bgSpare, bgStrong) = settings.Model.Brains(BrainFolder, apps?.Names ?? (IReadOnlyList<string>)Array.Empty<string>(), key);
+        if (!ReferenceEquals(bgSpare, bgFast)) bgSpare?.Stop();
+        if (!ReferenceEquals(bgStrong, bgFast)) bgStrong?.Stop();
+        return bgFast;
+    }
+
+    private void ReleaseBackgroundBrain(IBrain brain)
+    {
+        try
+        {
+            if (brain is AntigravitySession agy) agy.RotateIfHeavy(maxPictures: 0);
+            else brain.Forget();
+        }
+        catch { }
+        lock (bgGate)
+        {
+            if (bgBrainPool.Count < MaxBackgroundJobs) { bgBrainPool.Add(brain); return; }
+        }
+        try { brain.Stop(); } catch { }
+    }
+
+    private void BeginBackground(string text)
+    {
+        var bg = new BackgroundJob(++count, text);
+        lock (bgGate) bgJobs[bg.Id] = bg;
+        missions.Start(bg.Id, text, MissionLane.Background);
+        Status = L.T($"BG started: {Native.Prefix(text, 48)}", $"У фоні: {Native.Prefix(text, 48)}");
+        Visible = true;
+        WidgetDataChanged?.Invoke();
+        Changed?.Invoke();
+        _ = Task.Run(() => RunBackgroundJobAsync(bg));
+    }
+
+    private async Task RunBackgroundJobAsync(BackgroundJob bg)
+    {
+        IBrain? worker = null;
+        var token = bg.Token;
+        var history = new List<string>();
+        var textBuf = new List<string>();
+        int bgLookups = 0;
+        bool sentStatic = false;
+        try
+        {
+            worker = AcquireBackgroundBrain();
+            if (worker is AntigravitySession agy)
+            {
+                await agy.EnsureReadyAsync(token).ConfigureAwait(false);
+                agy.UseModel(fastModelId ?? AntigravitySession.DefaultFastModel);
+            }
+
+            for (int round = 0; round < 25; round++)
+            {
+                await bg.Pause.WaitIfPausedAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                var turn = Prompt.Turn(
+                    "Background Worker (headless — no desktop GUI; do NOT use click/point/drag/type/key/see/look)",
+                    Array.Empty<Target>(),
+                    bg.Text,
+                    Prompt.Recent(history),
+                    text: textBuf,
+                    pictures: false,
+                    memory: settings.MemoryEnabled && !sentStatic ? memory.FactsForPrompt() : null,
+                    now: DateTimeOffset.Now,
+                    language: LanguagePromptHint(bg.Text),
+                    instructions: !sentStatic ? instructions.Get() : null,
+                    todos: !sentStatic ? todos.OpenItemsForPrompt(12) : null,
+                    connectors: settings.McpEnabled && !sentStatic ? ConnectorCatalog.PromptSummary(connectors) : null,
+                    workflows: !sentStatic ? workflows.PromptSummary() : null);
+                sentStatic = true;
+
+                bool again = false, ended = false;
+                await foreach (var line in worker.Lines(turn, null, token).WithCancellation(token).ConfigureAwait(false))
+                {
+                    token.ThrowIfCancellationRequested();
+                    var trimmed = line.Trim();
+                    if (again || ended || trimmed.Length == 0 || trimmed.StartsWith("```", StringComparison.Ordinal)) continue;
+                    var step = Step.Parse(line);
+                    if (step is null) continue;
+                    switch (step)
+                    {
+                        case Step.Done:
+                            ended = true;
+                            break;
+                        case Step.Note n:
+                            history.Add("note: " + Prompt.Quote(n.Text, 500));
+                            var planItems = MissionPlanParser.ParsePlanNote(n.Text);
+                            if (planItems.Count >= 2)
+                            {
+                                missions.SetPlan(bg.Id, planItems);
+                                PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+                            }
+                            break;
+                        case Step.Weather w:
+                            if (bgLookups++ < 5)
+                            {
+                                missions.SetStatus(bg.Id, "Checking weather...", bg.Steps);
+                                foreach (var ln in await BackgroundBrowser.GetWeatherAsync(w.Location, token).ConfigureAwait(false))
+                                    textBuf.Add("[Background weather] " + ln);
+                                history.Add("checked weather");
+                                bg.Steps++;
+                                missions.AdvanceChecklist(bg.Id);
+                            }
+                            again = true;
+                            break;
+                        case Step.Lookup lk:
+                            if (bgLookups++ < 5)
+                            {
+                                missions.SetStatus(bg.Id, "Searching web...", bg.Steps);
+                                foreach (var ln in await BackgroundBrowser.SearchAsync(lk.Query, token).ConfigureAwait(false))
+                                    textBuf.Add("[Background search] " + ln);
+                                history.Add("looked up " + Prompt.Quote(lk.Query, 40));
+                                bg.Steps++;
+                                missions.AdvanceChecklist(bg.Id);
+                            }
+                            again = true;
+                            break;
+                        case Step.Fetch ft:
+                            if (bgLookups++ < 5)
+                            {
+                                missions.SetStatus(bg.Id, "Reading webpage...", bg.Steps);
+                                var (lines, needsJs) = await BackgroundBrowser.FetchTextWithMetaAsync(ft.Url, token).ConfigureAwait(false);
+                                if (needsJs && await WebViewFetcher.FetchRenderedTextAsync(ft.Url, token).ConfigureAwait(false) is { Count: > 0 } rendered)
+                                    lines = rendered;
+                                foreach (var ln in lines) textBuf.Add("[Background page] " + ln);
+                                history.Add("fetched " + Prompt.Quote(ft.Url, 50));
+                                bg.Steps++;
+                                missions.AdvanceChecklist(bg.Id);
+                            }
+                            again = true;
+                            break;
+                        case Step.Mcp mcp:
+                            if (!settings.McpEnabled) { history.Add("failed: MCP disabled"); again = true; break; }
+                            if (Safety.Check(mcp, null, null, "").InMode(settings.Asks) is not Verdict.Allow)
+                            {
+                                history.Add($"blocked: mcp {mcp.Connector} requires confirmation in foreground");
+                                again = true;
+                                break;
+                            }
+                            missions.SetStatus(bg.Id, $"Running MCP {mcp.Connector}...", bg.Steps);
+                            PostToUi(() => Changed?.Invoke());
+                            try
+                            {
+                                var res = await ConnectorBridge.RunAsync(mcp.Connector, mcp.Task, fastModelId, token).ConfigureAwait(false);
+                                textBuf.Add($"[MCP:{mcp.Connector}] {res}");
+                                history.Add($"mcp {mcp.Connector}: ok");
+                                bg.Steps++;
+                                missions.AdvanceChecklist(bg.Id);
+                            }
+                            catch (Miss m) { history.Add($"failed mcp {mcp.Connector}: {m.Text}"); }
+                            again = true;
+                            break;
+                        case Step.AppTool at:
+                            if (Safety.Check(at, null, null, "").InMode(settings.Asks) is not Verdict.Allow)
+                            {
+                                history.Add($"blocked: apptool {at.Domain} {at.Action} requires confirmation in foreground");
+                                again = true;
+                                break;
+                            }
+                            missions.SetStatus(bg.Id, $"Running {at.Domain}.{at.Action}...", bg.Steps);
+                            PostToUi(() => Changed?.Invoke());
+                            try
+                            {
+                                var res = at.Domain switch
+                                {
+                                    "browser" => BrowserHandler is not null ? await BrowserHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Autonomous browser unavailable."),
+                                    "meeting" => MeetingHandler is not null ? await MeetingHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Meeting co-pilot unavailable."),
+                                    "timeline" => TimelineHandler is not null ? await TimelineHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Local visual timeline unavailable."),
+                                    "translate" => TranslateHandler is not null ? await TranslateHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Screen translator unavailable."),
+                                    "subtitles" => SubtitlesHandler is not null ? await SubtitlesHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Live subtitles unavailable."),
+                                    "system" => SystemHandler is not null ? await SystemHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("System telemetry unavailable."),
+                                    "automation" => AutomationHandler is not null ? await AutomationHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Automation engine unavailable."),
+                                    "knowledge" => await knowledge.RunToolAsync(at.Action, at.Args, settings, () => settings.Save(), token).ConfigureAwait(false),
+                                    "clipboard" => ClipboardHandler is not null ? await ClipboardHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Clipboard unavailable."),
+                                    "undo" => await UndoBridge.RunToolAsync(at.Action, at.Args, token).ConfigureAwait(false),
+                                    "files" => await DevFilesBridge.RunFilesAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "dev" => await DevFilesBridge.RunDevAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "office" => await OfficeBridge.RunAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "video" => await VideoBridge.RunAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "audio" => await AudioObsBridge.RunAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "3d" => await ThreeDBridge.RunAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "ai" => await AiBridge.RunAsync(at.Action, at.Args, DesktopFront, fastModelId, token).ConfigureAwait(false),
+                                    "web" => await WebBridge.RunAsync(at.Action, at.Args, DesktopFront, fastModelId, token).ConfigureAwait(false),
+                                    "photo" when at.Action is "info" or "presets" or "xmp" or "retouch" or "auto_retouch"
+                                        => await PhotoBridge.RunAsync(at.Action, at.Args, DesktopFront, token).ConfigureAwait(false),
+                                    "jarvis" => JarvisAppHandler is not null ? await JarvisAppHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("JARVIS self-control unavailable."),
+                                    _ => throw new Miss($"Tool '{at.Domain}.{at.Action}' requires the foreground GUI."),
+                                };
+                                textBuf.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
+                                history.Add($"apptool {at.Domain} {at.Action}: ok");
+                                bg.Steps++;
+                                missions.AdvanceChecklist(bg.Id);
+                            }
+                            catch (Miss m) { history.Add($"failed apptool {at.Domain} {at.Action}: {m.Text}"); }
+                            again = true;
+                            break;
+                        case Step.Timer tm:
+                            var tLabel = string.IsNullOrWhiteSpace(tm.Label) ? $"Timer ({ScheduleParser.FormatDuration(TimeSpan.FromSeconds(tm.Seconds))})" : tm.Label;
+                            scheduler.Add(new ScheduledItem(Guid.NewGuid().ToString("N")[..10], tLabel, ScheduleKind.Timer, ScheduleRecurrence.Once, DateTimeOffset.UtcNow.AddSeconds(tm.Seconds), 0, null, null, tLabel, true, DateTimeOffset.UtcNow));
+                            history.Add($"started timer {tLabel}");
+                            bg.Steps++;
+                            break;
+                        case Step.Todo td:
+                            if (td.Action == "add") todos.Add(td.Text);
+                            else if (td.Action == "done") todos.CompleteMatching(td.Text);
+                            else if (td.Action == "remove") todos.RemoveMatching(td.Text);
+                            else if (td.Action == "list") textBuf.Add("[To-Do] " + string.Join("; ", todos.OpenItemsForPrompt(15)));
+                            history.Add($"todo {td.Action}: ok");
+                            bg.Steps++;
+                            break;
+                        case Step.Remember r:
+                            if (settings.MemoryEnabled) memory.Remember(r.Fact);
+                            history.Add("remembered fact");
+                            break;
+                        case Step.Say s:
+                            bg.LastSaid = s.Text;
+                            break;
+                        default:
+                            history.Add("failed: background worker cannot perform desktop GUI input steps; use background tools (browser, mcp, files, office, knowledge, etc.)");
+                            again = true;
+                            break;
+                    }
+                }
+                if (!again) break;
+            }
+
+            var answer = bg.LastSaid ?? L.T("Background task finished.", "Фонову задачу виконано.");
+            missions.SetState(bg.Id, MissionState.Completed, answer);
+            historyStore.Add(new HistoryEntry(bg.Id, "[BG] " + bg.Text, answer, "Background", "done", bg.Steps, DateTimeOffset.UtcNow));
+            PostToUi(() =>
+            {
+                WidgetDataChanged?.Invoke();
+                Changed?.Invoke();
+                if (!Running && !Speaking)
+                {
+                    Chime.Play(subtle: true);
+                    Finish(answer, longer: true);
+                    Spoken?.Invoke(answer);
+                }
+                else
+                {
+                    Chime.Play(subtle: true);
+                }
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            missions.SetState(bg.Id, MissionState.Cancelled, "Cancelled");
+            PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        }
+        catch (Exception e)
+        {
+            Native.Log("bg worker", e);
+            missions.SetState(bg.Id, MissionState.Failed, Native.Prefix(e.Message, 90));
+            PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        }
+        finally
+        {
+            bg.Ended = true;
+            lock (bgGate) bgJobs.Remove(bg.Id);
+            if (worker is not null) ReleaseBackgroundBrain(worker);
+            PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        }
     }
 
     private async Task Run(Job j, SpeculativeRead? scan)
@@ -1249,7 +1690,16 @@ internal sealed class Engine
         if (job != j) return;
         j.Ended = true;
         job = null;
-        if (failure is null && !j.Mark.Failed) Log(j);
+        if (failure is null && !j.Mark.Failed)
+        {
+            missions.SetState(j.Id, j.Mark.Stopped ? MissionState.Cancelled : MissionState.Completed, j.LastSaid ?? j.Line);
+            Log(j);
+        }
+        else if (failure is not null)
+        {
+            missions.SetState(j.Id, MissionState.Failed, failure);
+        }
+        WidgetDataChanged?.Invoke();
         // The next request may depend on the one that failed, such as "send it" after a missed chat.
         if (failure is not null) waiting.RemoveAll(OpenTalk.Follows);
         Finish(failure ?? j.Line, j.Mark.Said && failure is null);
@@ -1659,6 +2109,7 @@ internal sealed class Engine
                 }
             }
             if (began.Elapsed > TimeSpan.FromMinutes(30)) throw new DiveError("That took over 30 minutes, so I stopped.");
+            await j.Pause.WaitIfPausedAsync(token);
             if (shot.Blocked && !toldBlocked)
             {
                 toldBlocked = true;
@@ -1840,7 +2291,16 @@ internal sealed class Engine
                                 brain = strong!; j.Mark.Lane = "antigravity-strong"; again = true; Show(j, "Thinking harder");
                             }
                             break;
-                        case Step.Note n: history.Add("note: " + Prompt.Quote(n.Text, 600)); break;
+                        case Step.Note n:
+                            history.Add("note: " + Prompt.Quote(n.Text, 600));
+                            var planItems = MissionPlanParser.ParsePlanNote(n.Text);
+                            if (planItems.Count >= 2)
+                            {
+                                missions.SetPlan(j.Id, planItems);
+                                WidgetDataChanged?.Invoke();
+                                Changed?.Invoke();
+                            }
+                            break;
                         case Step.Remember r:
                             if (settings.MemoryEnabled && memory.Remember(r.Fact))
                             {
@@ -1962,11 +2422,20 @@ internal sealed class Engine
                                     "knowledge" => await knowledge.RunToolAsync(at.Action, at.Args, settings, () => settings.Save(), token),
                                     "clipboard" => ClipboardHandler is not null ? await ClipboardHandler(at.Action, at.Args, token) : throw new Miss("Clipboard history is unavailable."),
                                     "workflow" => await HandleWorkflowToolAsync(j, at.Action, at.Args, token),
+                                    "browser" => BrowserHandler is not null ? await BrowserHandler(at.Action, at.Args, token) : throw new Miss("Autonomous browser is unavailable."),
+                                    "meeting" => MeetingHandler is not null ? await MeetingHandler(at.Action, at.Args, token) : throw new Miss("Meeting co-pilot is unavailable."),
+                                    "timeline" => TimelineHandler is not null ? await TimelineHandler(at.Action, at.Args, token) : throw new Miss("Local visual timeline is unavailable."),
+                                    "translate" => TranslateHandler is not null ? await TranslateHandler(at.Action, at.Args, token) : throw new Miss("Screen translator is unavailable."),
+                                    "subtitles" => SubtitlesHandler is not null ? await SubtitlesHandler(at.Action, at.Args, token) : throw new Miss("Live subtitles is unavailable."),
+                                    "system" => SystemHandler is not null ? await SystemHandler(at.Action, at.Args, token) : throw new Miss("System telemetry is unavailable."),
+                                    "automation" => AutomationHandler is not null ? await AutomationHandler(at.Action, at.Args, token) : throw new Miss("Automation engine is unavailable."),
+                                    "undo" => await UndoBridge.RunToolAsync(at.Action, at.Args, token),
                                     _ => throw new Miss($"Unknown apptool domain '{at.Domain}'."),
                                 };
                                 text.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
                                 history.Add($"apptool {at.Domain} {at.Action}: ok");
                                 j.Acted();
+                                missions.AdvanceChecklist(j.Id);
                                 if ((at.Domain == "photo" && at.Action is not ("info" or "presets" or "xmp" or "retouch" or "auto_retouch"))
                                     || (at.Domain == "draw" && at.Action is "ai_shape" or "ai_trace" or "ai_jsx" or "paint_live"))
                                     visualWorkDone = true;
@@ -1975,7 +2444,7 @@ internal sealed class Engine
                             {
                                 history.Add($"failed apptool {at.Domain} {at.Action}: {miss.Text}");
                             }
-                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis" or "knowledge" or "clipboard"
+                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis" or "knowledge" or "clipboard" or "browser" or "undo" or "meeting" or "timeline" or "translate" or "subtitles" or "system" or "automation"
                                 || (at.Domain == "workflow" && at.Action != "run")
                                 || (at.Domain == "game" && at.Action is "presets" or "game_info" or "sample_pixel" or "list_macros" or "save_macro" or "delete_macro")
                                 || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export" or "paint_live"))
@@ -3221,6 +3690,7 @@ internal sealed class Engine
         // A stopped request has nothing more to say, and a waiting question must stay readable.
         if (j.Ended) return;
         j.Line = text;
+        missions.SetStatus(j.Id, text, j.Mark.Steps);
         if (Question is not null || Listening) return;
         hide?.Cancel();
         Status = text; Visible = true;
