@@ -884,4 +884,35 @@ internal sealed class Screen : IDisposable
         }
         return output;
     }
+
+    /// <summary>Lightweight semantic element lookup at a screen coordinate for workflow recording. Returns null for password controls.</summary>
+    public (string Role, string Label)? ElementAtPoint(PointD pt)
+    {
+        try
+        {
+            var el = automation.FromPoint(new System.Drawing.Point((int)pt.X, (int)pt.Y));
+            if (el is null) return null;
+            if (el.Properties.ProcessId.ValueOrDefault == self) return null;
+            if (el.Properties.IsPassword.ValueOrDefault) return ("password", "");
+            var role = RoleOf(el.Properties.ControlType.ValueOrDefault);
+            var label = Native.Prefix((el.Properties.Name.ValueOrDefault ?? "").Trim(), 80);
+            return (role, label);
+        }
+        catch { return null; }
+    }
+
+    private static string RoleOf(ControlType ct) => ct switch
+    {
+        ControlType.Button or ControlType.SplitButton => "button",
+        ControlType.CheckBox => "checkbox",
+        ControlType.RadioButton => "radio",
+        ControlType.Hyperlink => "link",
+        ControlType.ComboBox => "dropdown",
+        ControlType.MenuItem => "menuitem",
+        ControlType.Edit => "field",
+        ControlType.TabItem => "tab",
+        ControlType.ListItem or ControlType.DataItem or ControlType.TreeItem => "item",
+        ControlType.Slider => "slider",
+        _ => ct.ToString().ToLowerInvariant(),
+    };
 }

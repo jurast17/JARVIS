@@ -147,7 +147,13 @@ internal static class Native
     [DllImport("user32.dll")] public static extern nint MonitorFromPoint(POINT p, uint flags);
     public const uint MONITOR_DEFAULTTONEAREST = 2, MONITOR_DEFAULTTOPRIMARY = 1;
     [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+    public const uint MONITORINFOF_PRIMARY = 1;
+    public delegate bool MonitorEnumProc(nint hMonitor, nint hdcMonitor, ref RECT lprcMonitor, nint dwData);
+    [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(nint hdc, nint lprcClip, MonitorEnumProc lpfnEnum, nint dwData);
     [DllImport("user32.dll")] public static extern bool GetMonitorInfoW(nint monitor, ref MONITORINFO info);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool AddClipboardFormatListener(nint hwnd);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool RemoveClipboardFormatListener(nint hwnd);
+    public const int WM_CLIPBOARDUPDATE = 0x031D;
     [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(nint monitor, int type, out uint dpiX, out uint dpiY);
     public const int MDT_EFFECTIVE_DPI = 0;
     public const int WM_DPICHANGED = 0x02E0;

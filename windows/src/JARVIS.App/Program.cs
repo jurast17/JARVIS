@@ -92,6 +92,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private OpenMic? openMic;
     private VoiceOut? voiceOut;
     private AudioFocus? audioFocus;
+    private ClipboardMonitor? clipboardMonitor;
     private readonly SelfEcho selfEcho = new();
     private HwndSource? messages;
     private Desktop.Combo? typeCombo, muteCombo, stopCombo;
@@ -206,10 +207,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         // The tray comes first: whatever fails after it, the owner can still open settings, read the log or quit.
         Try("tray", () => tray = new Tray(() => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle), () => ui.BeginInvoke(ToggleContinuousVoice), () => ui.BeginInvoke(ToggleLiveStream), () => ui.BeginInvoke(ToggleMuteOtherApps), () => ui.BeginInvoke(StopResponse), () => ui.BeginInvoke(StopWatch), () => ui.BeginInvoke(ToggleHudWidget), OpenSettings, OpenLogs, () => { RestoreAudio(); Application.Current.Shutdown(); }));
         Try("annotations", () => annotations = new AnnotationOverlay { AnimationsEnabled = Settings.UiAnimations });
+        Try("clipboard", () =>
+        {
+            clipboardMonitor = new ClipboardMonitor(Settings, ui);
+            clipboardMonitor.Changed += () => ui.BeginInvoke(() => window?.Refresh());
+        });
         Try("engine", () =>
         {
             Engine = new Engine(Settings, Secrets);
             Engine.JarvisAppHandler = HandleJarvisAppToolAsync;
+            Engine.ClipboardHandler = (act, args, ct) => clipboardMonitor is not null
+                ? clipboardMonitor.RunToolAsync(act, args, ct)
+                : Task.FromException<string>(new Miss("Clipboard history is unavailable."));
             Engine.Changed += () => { overlay?.Show(Engine); window?.Refresh(); };
             Engine.Halted += () => { CancelTalk(); speech.Stop(); voiceOut?.Stop(); annotations?.ClearAll(); };
             Engine.Spoken += text => voiceOut?.Speak(text);
@@ -312,6 +321,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             hooks.Front += hwnd => Engine.LastApp = hwnd;
             hooks.Health += _ => { UpdateTray(); window?.Refresh(); };
             if (Front.Current() is { } f) Engine.LastApp = f.Hwnd;
+            Engine.AttachHooks(hooks);
         });
         Try("messages", () =>
         {
@@ -322,6 +332,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             RegisterTypeHotkey();
             RegisterMuteOthersHotkey();
             RegisterStopHotkey();
+            AddClipboardFormatListener(messages.Handle);
             if (!WTSRegisterSessionNotification(messages.Handle, NOTIFY_FOR_THIS_SESSION)) AppLog.Info("session", "lock notifications are off");
         });
         UpdateTray();
@@ -433,6 +444,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     {
         switch (msg)
         {
+            case WM_CLIPBOARDUPDATE: clipboardMonitor?.OnClipboardUpdate(); handled = true; break;
             case WM_HOTKEY when wParam == TypeHotkey: OpenAsk(); handled = true; break;
             case WM_HOTKEY when wParam == MuteOthersHotkeyId: ToggleMuteOtherApps(); handled = true; break;
             case WM_HOTKEY when wParam == StopHotkeyId: StopResponse(); handled = true; break;
@@ -562,6 +574,49 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (openMic.Start())
             openMic.SetStandbyMode(!wasActive);
         UpdateTray();
+        window?.Refresh();
+    }
+
+    public int ClipboardHistoryCount => clipboardMonitor?.Count ?? 0;
+
+    public void ClearClipboardHistory()
+    {
+        clipboardMonitor?.Clear();
+        Engine?.Finish(L.T("Clipboard history cleared.", "Історію буфера очищено."));
+        window?.Refresh();
+    }
+
+    public void AddKnowledgeFolder(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) return;
+        var full = Path.GetFullPath(path);
+        if (!Settings.KnowledgeFolders.Any(f => string.Equals(f, full, StringComparison.OrdinalIgnoreCase)))
+        {
+            Settings.KnowledgeFolders.Add(full);
+            Settings.Save();
+        }
+        ReindexKnowledge();
+    }
+
+    public void ReindexKnowledge()
+    {
+        if (Engine is null) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Engine.Knowledge.IndexFoldersAsync(Settings.KnowledgeFolders, CancellationToken.None);
+                _ = ui.BeginInvoke(() => window?.Refresh());
+            }
+            catch (Exception e) { Log("knowledge index", e); }
+        });
+        window?.Refresh();
+    }
+
+    public void ClearKnowledgeIndex()
+    {
+        Engine?.Knowledge.Clear();
+        Engine?.Finish(L.T("Knowledge index cleared.", "Індекс знань очищено."));
         window?.Refresh();
     }
 
@@ -716,6 +771,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                         case "check_update": _ = Updater?.CheckNowAsync(); return "Checking for JARVIS updates.";
                         case "refresh_connectors": Engine.RefreshConnectors(); return "Refreshing connectors.";
                         case "clear_highlights": ClearHighlights(); return "Cleared screen highlights.";
+                        case "return_focus": Engine.RestoreLastFocusOrigin(); return "Returned focus to previous window.";
                         case "open_logs": OpenLogs(); return "Opened logs folder.";
                         case "auth_connector":
                         {
@@ -1300,6 +1356,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             UnregisterHotKey(messages.Handle, TypeHotkey);
             UnregisterHotKey(messages.Handle, MuteOthersHotkeyId);
             UnregisterHotKey(messages.Handle, StopHotkeyId);
+            RemoveClipboardFormatListener(messages.Handle);
             WTSUnRegisterSessionNotification(messages.Handle);
             messages.Dispose();
         }

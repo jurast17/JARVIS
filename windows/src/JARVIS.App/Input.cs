@@ -112,6 +112,9 @@ internal static class Input
         u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = (up ? KEYEVENTF_KEYUP : 0) | extra, dwExtraInfo = Tag } },
     };
 
+    /// <summary>Moves the mouse cursor directly to a physical desktop point (for focus return).</summary>
+    public static void MoveCursor(PointD p) => SendNow(MoveTo(p));
+
     /// <summary>A move to a desktop point. Absolute input is 0 to 65535 across the whole virtual desktop.</summary>
     private static INPUT MoveTo(PointD p)
     {

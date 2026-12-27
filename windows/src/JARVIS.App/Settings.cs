@@ -66,6 +66,10 @@ internal sealed class Settings
     [JsonPropertyName("watchIntervalMs")] public int WatchIntervalMs { get; set; } = 1200;
     /// <summary>True: persist durable facts and recent conversation turns in memory.json.</summary>
     [JsonPropertyName("memory")] public bool MemoryEnabled { get; set; } = true;
+    /// <summary>True: keep a private local ring of the last 30 clipboard items (skips password apps).</summary>
+    [JsonPropertyName("clipboardHistory")] public bool ClipboardHistoryEnabled { get; set; } = true;
+    /// <summary>Opt-in folders indexed by the local SQLite FTS5 Knowledge Index (private PC RAG).</summary>
+    [JsonPropertyName("knowledgeFolders")] public List<string> KnowledgeFolders { get; set; } = new();
     /// <summary>Liquid-glass window transparency: 0 (completely opaque) to 100 (maximum transparent).</summary>
     [JsonPropertyName("uiTransparency")] public int UiTransparency { get; set; } = 55;
     /// <summary>True: subtle J.A.R.V.I.S. circuit jolts and Arc-Reactor breathing animations.</summary>
@@ -133,6 +137,7 @@ internal sealed class Settings
                 if (string.IsNullOrWhiteSpace(s.LiveVoice)) s.LiveVoice = GeminiLiveClient.DefaultVoice;
                 s.LiveMonthlyBudgetUsd = Math.Clamp(double.IsFinite(s.LiveMonthlyBudgetUsd) ? s.LiveMonthlyBudgetUsd : 8.0, 0.5, 500.0);
                 s.LiveIdleTimeoutSec = Math.Clamp(s.LiveIdleTimeoutSec, 60, 1800);
+                s.KnowledgeFolders ??= new List<string>();
                 s.Model ??= new ModelChoice(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
                 switch (s.Model.Kind)
                 {

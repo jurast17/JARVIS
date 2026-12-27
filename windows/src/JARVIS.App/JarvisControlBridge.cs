@@ -63,7 +63,7 @@ internal static class JarvisControlBridge
         sb.AppendLine($"  Audio: auto_mute={s.AutoMuteMedia} | hardware_aec={s.HardwareAec} | wake_guard={s.WakeWordGuard} | call_auto_pause={s.CallAutoPause}");
         sb.AppendLine($"  Input/Lang: language={s.Language} | ui_language={s.UiLanguage} | voice_mode={s.VoiceMode} | wake_on_word={s.WakeOnWord} | auto_mic_on_boot={s.AutoMicOnBoot}");
         sb.AppendLine($"  Appearance: hud_theme={s.HudTheme} | transparency={s.UiTransparency}% | animations={s.UiAnimations} | hud_widget={s.ShowHudWidget}");
-        sb.AppendLine($"  System: memory={s.MemoryEnabled} | mcp={s.McpEnabled} | live_notifications={s.LiveNotifEnabled} ({s.LiveAlertsMode}) | boot_with_pc={s.BootWithPc} | asks={s.Asks}");
+        sb.AppendLine($"  System: memory={s.MemoryEnabled} | clipboard_history={s.ClipboardHistoryEnabled} | mcp={s.McpEnabled} | live_notifications={s.LiveNotifEnabled} ({s.LiveAlertsMode}) | boot_with_pc={s.BootWithPc} | asks={s.Asks}");
         sb.Append($"  Gemini Live: model={s.LiveModel} | voice={s.LiveVoice} | video={s.LiveVideoEnabled} | budget=${s.LiveMonthlyBudgetUsd:0.##}/mo");
         return sb.ToString();
     }
@@ -159,6 +159,9 @@ internal static class JarvisControlBridge
                     break;
                 case "memory":
                     if (TryBool(low, out var mem)) { s.MemoryEnabled = mem; save = true; changed.Add($"memory={mem}"); }
+                    break;
+                case "clipboard_history":
+                    if (TryBool(low, out var ch)) { s.ClipboardHistoryEnabled = ch; save = true; changed.Add($"clipboard_history={ch}"); }
                     break;
                 case "transparency":
                     if (int.TryParse(low.TrimEnd('%'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tr))

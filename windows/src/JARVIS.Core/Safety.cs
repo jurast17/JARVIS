@@ -223,6 +223,7 @@ public static class Safety
             case Step.Todo: return new Verdict.Allow();
             case Step.ReadClipboard: return new Verdict.Allow();
             case Step.Widget: return new Verdict.Allow();
+            case Step.ReturnFocus: return new Verdict.Allow();
             case Step.Mcp mcp:
                 return ConnectorCatalog.IsWriteAction(mcp.Task)
                     ? new Verdict.Confirm($"Run {Shown(mcp.Connector)} connector action: “{Shown(Core.Text.Prefix(mcp.Task, 65))}”?")
@@ -275,6 +276,27 @@ public static class Safety
                     if (at.Action is "status" or "set" or "open_settings" or "action")
                         return new Verdict.Allow();
                     return new Verdict.Confirm($"Run JARVIS action {Shown(at.Action)}?");
+                }
+                if (at.Domain == "knowledge")
+                {
+                    if (at.Action is "status" or "search" or "index" or "add_folder")
+                        return new Verdict.Allow();
+                    if (at.Action is "remove_folder" or "clear")
+                        return new Verdict.Confirm($"Run knowledge {Shown(at.Action)}?");
+                }
+                if (at.Domain == "workflow")
+                {
+                    if (at.Action is "list" or "record" or "stop" or "run")
+                        return new Verdict.Allow();
+                    if (at.Action is "delete")
+                        return new Verdict.Confirm($"Delete saved workflow: “{Shown(Core.Text.Prefix(at.Args, 50))}”?");
+                }
+                if (at.Domain == "clipboard")
+                {
+                    if (at.Action is "list" or "search" or "get" or "paste" or "save_image")
+                        return new Verdict.Allow();
+                    if (at.Action is "clear")
+                        return new Verdict.Confirm("Clear JARVIS clipboard history?");
                 }
                 if (at.Action is "camera_raw" or "freq_sep" or "dodge_burn" or "grade" or "adjust" or "layer" or "xmp" or "retouch" or "auto_retouch"
                     or "trim" or "cut_silence" or "reframe" or "proxy" or "normalize" or "extract_audio" or "thumbnail" or "gif" or "concat" or "srt" or "edl" or "resolve_markers"

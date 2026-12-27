@@ -1,20 +1,43 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using JARVIS.Core;
 
 namespace JARVIS.App;
 
 /// <summary>
 /// Safe scoped bridge reusing the user's already-authenticated Antigravity MCP servers and plugins.
-/// Runs a short-lived <c>agy -p</c> worker with API-key env vars dropped (100% cloud login).
+/// First attempts direct native JSON-RPC 2.0 calls via <see cref="DirectMcpClient"/> (~50-300 ms);
+/// falls back to a warm <c>agy.exe --input-format stream-json</c> worker (with automatic one-shot
+/// <c>agy -p</c> fallback) for free-form natural-language tasks and OAuth plugin CLIs.
 /// </summary>
 internal static class ConnectorBridge
 {
     private static readonly string WorkDir = Path.Combine(Settings.LocalFolder, "mcp-work");
+    private static readonly SemaphoreSlim WarmGate = new(1, 1);
+    private static Process? warmProc;
+    private static StreamWriter? warmIn;
+    private static StreamReader? warmOut;
+    private static string? warmModel;
+    private static DateTimeOffset warmLastUsedUtc;
+    private static readonly TimeSpan WarmIdleTimeout = TimeSpan.FromMinutes(5);
 
     public static async Task<string> RunAsync(string connector, string task, string? modelId, CancellationToken ct)
     {
+        // Fast path: direct native MCP JSON-RPC 2.0 call for tool discovery or structured tool=<name> {json}.
+        try
+        {
+            if (await DirectMcpClient.TryDirectRunAsync(connector, task, ct).ConfigureAwait(false) is { } direct)
+                return FormatConnectorOutput(connector, direct, ConnectorGuidance.IsLongRunningConnector(connector));
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception e)
+        {
+            AppLog.Info("mcp-direct", $"fallback connector={connector}: {e.Message}");
+        }
+
         var agy = AntigravitySession.Executable();
         if (agy is null)
             throw new Miss("Antigravity CLI (agy.exe) is not installed, so MCP connectors are unavailable.");
@@ -28,14 +51,126 @@ internal static class ConnectorBridge
             (hint is not null ? hint + " " : "") +
             $"Do not modify unrelated files or open desktop apps. Return ONLY a concise factual answer (max {maxLines} short lines, include any saved file paths/job IDs/URLs, no markdown fences).";
 
-        var psi = new ProcessStartInfo(agy)
+        var timeoutSec = isLong ? 300 : 45;
+        string? output = null;
+
+        // Warm persistent stream-json worker avoids 12-19s cold agy.exe boot on repeated connector calls.
+        if (!isLong)
         {
-            WorkingDirectory = WorkDir,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
+            try
+            {
+                output = await TryRunWarmAsync(agy, scopedPrompt, modelId, timeoutSec, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception e)
+            {
+                AppLog.Info("mcp-warm", $"fallback to one-shot: {e.Message}");
+                StopWarmWorker();
+            }
+        }
+
+        output ??= await RunOneShotAsync(agy, connector, scopedPrompt, modelId, timeoutSec, ct).ConfigureAwait(false);
+        return FormatConnectorOutput(connector, output, isLong);
+    }
+
+    private static async Task<string?> TryRunWarmAsync(string agy, string prompt, string? modelId, int timeoutSec, CancellationToken ct)
+    {
+        await WarmGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var normalizedModel = (modelId ?? "").Trim();
+            if (warmProc is null || warmProc.HasExited || warmIn is null || warmOut is null
+                || !string.Equals(warmModel, normalizedModel, StringComparison.Ordinal)
+                || DateTimeOffset.UtcNow - warmLastUsedUtc > WarmIdleTimeout)
+            {
+                StopWarmLocked();
+                var psi = BuildAgyPsi(agy, normalizedModel);
+                psi.RedirectStandardInput = true;
+                psi.StandardInputEncoding = new UTF8Encoding(false);
+                psi.StandardOutputEncoding = new UTF8Encoding(false);
+                psi.StandardErrorEncoding = new UTF8Encoding(false);
+                psi.ArgumentList.Add("--input-format");
+                psi.ArgumentList.Add("stream-json");
+                psi.ArgumentList.Add("--output-format");
+                psi.ArgumentList.Add("stream-json");
+                psi.ArgumentList.Add("--mode");
+                psi.ArgumentList.Add("auto");
+                psi.ArgumentList.Add("--dangerously-skip-permissions");
+
+                warmProc = Process.Start(psi);
+                if (warmProc is null) return null;
+                warmProc.ErrorDataReceived += (_, _) => { };
+                warmProc.BeginErrorReadLine();
+                warmIn = warmProc.StandardInput;
+                warmOut = warmProc.StandardOutput;
+                warmModel = normalizedModel;
+                AppLog.Info("mcp-warm", $"started warm worker pid={warmProc.Id}");
+            }
+
+            warmLastUsedUtc = DateTimeOffset.UtcNow;
+            var msg = new JsonObject
+            {
+                ["type"] = "user",
+                ["message"] = new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonArray
+                    {
+                        new JsonObject { ["type"] = "text", ["text"] = prompt },
+                    },
+                },
+            }.ToJsonString();
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
+
+            await warmIn.WriteLineAsync(msg.AsMemory(), timeout.Token).ConfigureAwait(false);
+            await warmIn.FlushAsync(timeout.Token).ConfigureAwait(false);
+
+            var sb = new StringBuilder();
+            while (true)
+            {
+                var line = await warmOut.ReadLineAsync(timeout.Token).ConfigureAwait(false);
+                if (line is null) throw new Miss("Warm worker closed stream.");
+                var trimmed = line.Trim();
+                if (trimmed.Length == 0 || !trimmed.StartsWith('{')) continue;
+
+                using var doc = JsonDocument.Parse(trimmed);
+                var root = doc.RootElement;
+                var type = root.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : "";
+                if (type == "result")
+                {
+                    var extracted = ExtractResponseText(trimmed);
+                    if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+                    return sb.Length > 0 ? sb.ToString().Trim() : null;
+                }
+                if (type == "error")
+                {
+                    var errText = ExtractResponseText(trimmed);
+                    throw new Miss(errText.Length > 0 ? errText : "Warm worker reported error.");
+                }
+                if (root.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.Object
+                    && msgEl.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var c in contentEl.EnumerateArray())
+                    {
+                        if (c.ValueKind == JsonValueKind.Object
+                            && c.TryGetProperty("type", out var ctEl) && ctEl.GetString() == "text"
+                            && c.TryGetProperty("text", out var txEl) && txEl.GetString() is { Length: > 0 } tx)
+                            sb.Append(tx);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            WarmGate.Release();
+        }
+    }
+
+    private static async Task<string> RunOneShotAsync(string agy, string connector, string scopedPrompt, string? modelId, int timeoutSec, CancellationToken ct)
+    {
+        var psi = BuildAgyPsi(agy, modelId);
         psi.ArgumentList.Add("-p");
         psi.ArgumentList.Add(scopedPrompt);
         psi.ArgumentList.Add("--output-format");
@@ -43,22 +178,7 @@ internal static class ConnectorBridge
         psi.ArgumentList.Add("--mode");
         psi.ArgumentList.Add("auto");
         psi.ArgumentList.Add("--dangerously-skip-permissions");
-        if (!string.IsNullOrWhiteSpace(modelId))
-        {
-            psi.ArgumentList.Add("--model");
-            psi.ArgumentList.Add(modelId.Trim());
-        }
 
-        // Only drop GEMINI_API_KEY so agy's own LLM stays on the Antigravity cloud login,
-        // while preserving GOOGLE_API_KEY / GOOGLE_APPLICATION_CREDENTIALS / OPENAI_API_KEY / ANTHROPIC_API_KEY
-        // so user-configured stdio MCP servers (like youtube) inherit their credentials cleanly.
-        foreach (var key in psi.Environment.Keys.ToList())
-        {
-            if (key.Equals("GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase))
-                psi.Environment.Remove(key);
-        }
-
-        var timeoutSec = isLong ? 300 : 45;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
@@ -88,7 +208,37 @@ internal static class ConnectorBridge
 
         var parsed = ExtractResponseText(stdout);
         AppLog.Info("mcp", $"done connector={connector} chars={parsed.Length}");
-        var output = parsed.Length > 0 ? parsed : (stderr.Length > 0 ? stderr : "Connector returned no data.");
+        return parsed.Length > 0 ? parsed : (stderr.Length > 0 ? stderr : "Connector returned no data.");
+    }
+
+    private static ProcessStartInfo BuildAgyPsi(string agy, string? modelId)
+    {
+        var psi = new ProcessStartInfo(agy)
+        {
+            WorkingDirectory = WorkDir,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        if (!string.IsNullOrWhiteSpace(modelId))
+        {
+            psi.ArgumentList.Add("--model");
+            psi.ArgumentList.Add(modelId.Trim());
+        }
+        // Only drop GEMINI_API_KEY so agy's own LLM stays on the Antigravity cloud login,
+        // while preserving GOOGLE_API_KEY / GOOGLE_APPLICATION_CREDENTIALS / OPENAI_API_KEY / ANTHROPIC_API_KEY
+        // so user-configured stdio MCP servers (like youtube) inherit their credentials cleanly.
+        foreach (var key in psi.Environment.Keys.ToList())
+        {
+            if (key.Equals("GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase))
+                psi.Environment.Remove(key);
+        }
+        return psi;
+    }
+
+    private static string FormatConnectorOutput(string connector, string output, bool isLong)
+    {
         if (output.Contains("needs authentication", StringComparison.OrdinalIgnoreCase)
             || output.Contains("not signed in", StringComparison.OrdinalIgnoreCase))
         {
@@ -102,6 +252,34 @@ internal static class ConnectorBridge
             output += $"\n[Hint: '{connector}' MCP server reported an invalid API key. Check its configured env/key in Antigravity MCP config (`agy mcp list`).]";
         }
         return Native.Prefix(output, isLong ? 2400 : 1200);
+    }
+
+    public static void Shutdown()
+    {
+        DirectMcpClient.ShutdownAll();
+        StopWarmWorker();
+    }
+
+    private static void StopWarmWorker()
+    {
+        if (!WarmGate.Wait(200)) { StopWarmLocked(); return; }
+        try { StopWarmLocked(); }
+        finally { WarmGate.Release(); }
+    }
+
+    private static void StopWarmLocked()
+    {
+        try { warmIn?.Dispose(); } catch { }
+        try { warmOut?.Dispose(); } catch { }
+        if (warmProc is not null)
+        {
+            try { if (!warmProc.HasExited) warmProc.Kill(entireProcessTree: true); } catch { }
+            try { warmProc.Dispose(); } catch { }
+            warmProc = null;
+        }
+        warmIn = null;
+        warmOut = null;
+        warmModel = null;
     }
 
     public static void LaunchPluginAuth(string connectorId, Action? onClosed = null)

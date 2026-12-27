@@ -1330,6 +1330,12 @@ internal sealed class SettingsWindow : Window
     private readonly TextBlock memoryPreview = new() { Foreground = Look.Ink, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly TextBlock playbookInfo = new() { Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
     private readonly TextBlock playbookPreview = new() { Foreground = Look.Ink, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly TextBlock knowledgeInfo = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly TextBlock knowledgeFoldersPreview = new() { Foreground = Look.Ink, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly TextBlock workflowInfo = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly TextBlock workflowPreview = new() { Foreground = Look.Ink, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly Button recordWorkflowBtn = new() { Margin = new Thickness(0, 0, 8, 0), BorderBrush = Look.Accent };
+    private readonly TextBlock clipboardRingInfo = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly TextBlock piperStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly Button piperInstallBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0), BorderBrush = Look.Accent };
     private readonly TextBlock wakePackStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
@@ -2505,6 +2511,104 @@ internal sealed class SettingsWindow : Window
             "Окремі файли для кожної програми: підставляються лише коли ця програма активна.")));
         pageMem.Children.Add(playbookCard.Parent as UIElement);
 
+        var knowledgeCard = Card(L.T("LOCAL KNOWLEDGE INDEX // PRIVATE PC RAG", "ЛОКАЛЬНА БАЗА ЗНАНЬ // ПРИВАТНИЙ RAG"));
+        knowledgeCard.Children.Add(knowledgeInfo);
+        knowledgeCard.Children.Add(new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x66, 0x05, 0x0B, 0x15)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 8, 0, 0),
+            Child = knowledgeFoldersPreview,
+        });
+        var kbBtns = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
+        var addDocsBtn = new Button { Content = L.T("+ Documents", "+ Документи"), Margin = new Thickness(0, 0, 8, 6) };
+        addDocsBtn.Click += (_, _) => main.AddKnowledgeFolder(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
+        var addDeskBtn = new Button { Content = L.T("+ Desktop", "+ Робочий стіл"), Margin = new Thickness(0, 0, 8, 6) };
+        addDeskBtn.Click += (_, _) => main.AddKnowledgeFolder(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+        var addBrowseBtn = new Button { Content = L.T("+ Browse...", "+ Обрати..."), Margin = new Thickness(0, 0, 8, 6), BorderBrush = Look.Accent };
+        addBrowseBtn.Click += (_, _) =>
+        {
+            var dlg = new Microsoft.Win32.OpenFolderDialog { Title = L.T("Choose folder to index locally", "Оберіть папку для індексації") };
+            if (dlg.ShowDialog(this) == true) main.AddKnowledgeFolder(dlg.FolderName);
+        };
+        var reindexBtn = new Button { Content = L.T("Re-index now", "Оновити індекс"), Margin = new Thickness(0, 0, 8, 6) };
+        reindexBtn.Click += (_, _) => main.ReindexKnowledge();
+        var clearKbBtn = new Button { Content = L.T("Clear index", "Очистити індекс"), Margin = new Thickness(0, 0, 0, 6), BorderBrush = Look.Line };
+        clearKbBtn.Click += (_, _) => main.ClearKnowledgeIndex();
+        kbBtns.Children.Add(addDocsBtn);
+        kbBtns.Children.Add(addDeskBtn);
+        kbBtns.Children.Add(addBrowseBtn);
+        kbBtns.Children.Add(reindexBtn);
+        kbBtns.Children.Add(clearKbBtn);
+        knowledgeCard.Children.Add(kbBtns);
+        knowledgeCard.Children.Add(Note(L.T(
+            "100% local SQLite FTS5 search over .txt, .md, code, .docx, .xlsx, .pptx, .pdf & KiCad files. Nothing leaves your PC.",
+            "100% локальний пошук SQLite FTS5 по файлах .txt, .md, коду, Office, .pdf та KiCad. Дані не залишають ваш ПК.")));
+        pageMem.Children.Add(knowledgeCard.Parent as UIElement);
+
+        var wfCard = Card(L.T("WATCH ME ONCE // SAVED WORKFLOWS", "ЗАПИС РУТИН // ЗБЕРЕЖЕНІ СЦЕНАРІЇ"));
+        wfCard.Children.Add(workflowInfo);
+        var wfNameBox = GlassTextBox(L.T("Routine name (e.g. Export Reel)", "Назва сценарію"), multiLine: false);
+        wfNameBox.Margin = new Thickness(0, 8, 0, 8);
+        wfCard.Children.Add(wfNameBox);
+        var wfBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        recordWorkflowBtn.Content = L.T("Record routine", "Записати сценарій");
+        recordWorkflowBtn.Click += (_, _) =>
+        {
+            var rec = main.Engine.Recorder;
+            if (rec is null) return;
+            if (rec.IsRecording)
+            {
+                var saved = rec.StopAndSave(wfNameBox.Text.Trim());
+                if (saved is not null) wfNameBox.Text = "";
+                main.Engine.Finish(saved is null
+                    ? L.T("Recording stopped (no steps captured).", "Запис зупинено (дій не зафіксовано).")
+                    : L.T($"Saved workflow '{saved.Name}' ({saved.Actions.Count} steps).", $"Збережено сценарій «{saved.Name}»."));
+            }
+            else
+            {
+                rec.Start(wfNameBox.Text.Trim());
+            }
+            Refresh();
+        };
+        var clearWfBtn = new Button { Content = L.T("Clear workflows", "Очистити сценарії"), BorderBrush = Look.Line };
+        clearWfBtn.Click += (_, _) => { main.Engine.Workflows.Clear(); Refresh(); };
+        wfBtns.Children.Add(recordWorkflowBtn);
+        wfBtns.Children.Add(clearWfBtn);
+        wfCard.Children.Add(wfBtns);
+        wfCard.Children.Add(new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x66, 0x05, 0x0B, 0x15)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8, 10, 8),
+            Child = workflowPreview,
+        });
+        wfCard.Children.Add(Note(L.T(
+            "Demonstrate clicks & shortcuts once (password fields are always ignored), then ask JARVIS to replay them by name.",
+            "Покажіть кліки та клавіші один раз (поля паролів завжди ігноруються), і JARVIS повторюватиме їх за назвою.")));
+        pageMem.Children.Add(wfCard.Parent as UIElement);
+
+        var clipCard = Card(L.T("CLIPBOARD HISTORY RING", "ІСТОРІЯ БУФЕРА ОБМІНУ"));
+        clipCard.Children.Add(Chips("clip-ring", new[]
+        {
+            L.T("Enabled (last 30, skips password apps)", "Увімк. (30 елементів, без паролів)"),
+            L.T("Off", "Вимкнено"),
+        }, settings.ClipboardHistoryEnabled ? 0 : 1, i =>
+        {
+            settings.ClipboardHistoryEnabled = i == 0;
+            main.Save();
+        }));
+        clipCard.Children.Add(clipboardRingInfo);
+        var clearClipBtn = new Button { Content = L.T("Clear clipboard history", "Очистити історію буфера"), Margin = new Thickness(0, 8, 0, 0), BorderBrush = Look.Line, HorizontalAlignment = HorizontalAlignment.Left };
+        clearClipBtn.Click += (_, _) => main.ClearClipboardHistory();
+        clipCard.Children.Add(clearClipBtn);
+        pageMem.Children.Add(clipCard.Parent as UIElement);
+
         // ---- Page 5: Timers & Task Scheduler ----
         var pageSched = new StackPanel();
         var newSchedCard = Card(L.T("NEW TIMER, REMINDER OR SCHEDULED TASK", "НОВИЙ ТАЙМЕР, НАГАДУВАННЯ АБО ЗАДАЧА"));
@@ -3272,6 +3376,30 @@ internal sealed class SettingsWindow : Window
         playbookPreview.Text = pbLatest.Count > 0
             ? string.Join("\n", pbLatest)
             : L.T("(no app rules yet — say \"learn that in CapCut Ctrl+B splits a clip\")", "(правил ще немає — скажіть «запам'ятай для CapCut: Ctrl+B ріже кліп»)");
+
+        var kbStats = e.Knowledge.Stats(main.Settings.KnowledgeFolders);
+        knowledgeInfo.Text = e.Knowledge.Indexing
+            ? L.T("Indexing folders locally...", "Локальна індексація...")
+            : L.T($"Indexed: {kbStats.FileCount} files · {kbStats.ChunkCount} chunks", $"Проіндексовано: {kbStats.FileCount} файлів · {kbStats.ChunkCount} фрагментів");
+        knowledgeFoldersPreview.Text = kbStats.Folders.Count > 0
+            ? string.Join("\n", kbStats.Folders.Select(f => "• " + f))
+            : L.T("(no folders added yet — click + Documents or + Browse...)", "(папки ще не додано — натисніть + Документи або + Обрати...)");
+
+        var isRec = e.Recorder?.IsRecording == true;
+        var savedWfs = e.Workflows.Snapshot();
+        workflowInfo.Text = isRec
+            ? L.T($"RECORDING — {e.Recorder!.RecordedCount} actions captured...", $"ЗАПИС — зафіксовано {e.Recorder!.RecordedCount} дій...")
+            : L.T($"Saved routines: {savedWfs.Count}", $"Збережених сценаріїв: {savedWfs.Count}");
+        workflowInfo.Foreground = isRec ? Look.Warn : Look.Soft;
+        recordWorkflowBtn.Content = isRec ? L.T("Stop & save", "Зупинити й зберегти") : L.T("Record routine", "Записати сценарій");
+        recordWorkflowBtn.BorderBrush = isRec ? Look.Warn : Look.Accent;
+        workflowPreview.Text = savedWfs.Count > 0
+            ? string.Join("\n", savedWfs.Take(8).Select(w => $"• {w.Name} ({w.App}, {w.Actions.Count} steps)"))
+            : L.T("(no saved routines yet)", "(збережених сценаріїв ще немає)");
+
+        clipboardRingInfo.Text = main.Settings.ClipboardHistoryEnabled
+            ? L.T($"Cached items: {main.ClipboardHistoryCount} / 30", $"У буфері: {main.ClipboardHistoryCount} / 30")
+            : L.T("Paused.", "На паузі.");
 
         if (lastHistoryVer != e.HistoryVersion)
         {

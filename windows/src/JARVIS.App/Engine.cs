@@ -33,6 +33,8 @@ internal sealed class Engine
         public double? Brain, First;
     }
 
+    private sealed record SpeculativeRead(Front Front, Task<Shot?> ScanTask, Task<string?> NativeCtxTask, long AtMs);
+
     private sealed class Job(int id, string text)
     {
         public int Id { get; } = id;
@@ -45,6 +47,9 @@ internal sealed class Engine
         public Front? Home;
         public string? Start;
         public string? LastSaid;
+        public nint OriginHwnd;
+        public PointD OriginCursor;
+        public bool ReturnFocus;
         public List<string> Trail = new();
         public List<Front> ListedWindows = new();
         public Glimpse? Picture, PendingPicture;
@@ -166,6 +171,11 @@ internal sealed class Engine
     private readonly TodoStore todos;
     /// <summary>Persistent plain-text custom instructions.</summary>
     private readonly InstructionsStore instructions;
+    /// <summary>Local private SQLite FTS5 PC Knowledge Index.</summary>
+    private readonly KnowledgeStore knowledge = new();
+    /// <summary>Saved "Watch Me Once" semantic routines.</summary>
+    private readonly WorkflowStore workflows;
+    private WorkflowRecorder? workflowRecorder;
     private readonly System.Threading.Timer scheduleTimer;
     private readonly NotificationWatcher notifWatcher = new();
     private readonly List<(string Key, string Value)> pinnedWidgets = new();
@@ -179,14 +189,27 @@ internal sealed class Engine
     private int count;
     private TaskCompletionSource<bool>? answer;
     private CancellationTokenSource? hide;
-    private long grace, earlyAtMs;
-    private Task<Shot?>? early;
+    private long grace;
+    private SpeculativeRead? early;
     private Glimpse? pendingAttachment;
     private string? pendingAttachmentPath;
     /// <summary>The last app in front that was not JARVIS.</summary>
     public nint LastApp { get; set; }
     /// <summary>Callback allowing JARVIS to inspect/modify its own settings and actions via <c>apptool jarvis</c>.</summary>
     public Func<string, string, CancellationToken, Task<string>>? JarvisAppHandler { get; set; }
+    /// <summary>Callback allowing <c>apptool clipboard</c> to access the local clipboard history ring.</summary>
+    public Func<string, string, CancellationToken, Task<string>>? ClipboardHandler { get; set; }
+
+    public KnowledgeStore Knowledge => knowledge;
+    public WorkflowStore Workflows => workflows;
+    public WorkflowRecorder? Recorder => workflowRecorder;
+
+    public void AttachHooks(Hooks hooks)
+    {
+        if (workflowRecorder is not null) return;
+        workflowRecorder = new WorkflowRecorder(hooks, screen, workflows);
+        workflowRecorder.Changed += () => PostToUi(() => Changed?.Invoke());
+    }
 
     private static readonly string BrainFolder = Path.Combine(Settings.LocalFolder, "brain");
     private static readonly HashSet<string> Browsers = new(StringComparer.OrdinalIgnoreCase)
@@ -516,6 +539,7 @@ internal sealed class Engine
         scheduler = SchedulerStore.Load(Path.Combine(Settings.Folder, "schedules.json"));
         todos = TodoStore.Load(Path.Combine(Settings.Folder, "todos.json"));
         instructions = InstructionsStore.Load(Path.Combine(Settings.Folder, "instructions.txt"));
+        workflows = WorkflowStore.Load(Path.Combine(Settings.Folder, "workflows.json"));
         count = Math.Max(memory.LastId, historyStore.Snapshot(1).FirstOrDefault()?.Id ?? 0);
         scheduleTimer = new System.Threading.Timer(_ => CheckSchedules(), null, 1000, 1000);
         notifWatcher.Changed += () => PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
@@ -719,6 +743,8 @@ internal sealed class Engine
     {
         try { scheduleTimer.Dispose(); } catch { }
         try { notifWatcher.Dispose(); } catch { }
+        try { workflowRecorder?.Dispose(); } catch { }
+        try { ConnectorBridge.Shutdown(); } catch { }
         CancelPendingCheck();
         watcher.Dispose();
         Stop();
@@ -891,15 +917,18 @@ internal sealed class Engine
 
     // ---- talking -----------------------------------------------------------------------------------------------
 
-    /// <summary>Starts a non-blocking speculative UI scan while the user begins speaking.</summary>
+    /// <summary>Starts parallel non-blocking speculative UI scan + native context read while the user begins speaking.</summary>
     public void SpeculativeScan()
     {
         if (job is not null || Question is not null) return;
-        if (early is not null && !early.IsCompleted && clock.ElapsedMilliseconds - earlyAtMs < 5000) return;
+        if (early is not null && !early.ScanTask.IsCompleted && clock.ElapsedMilliseconds - early.AtMs < 5000) return;
         if (Front.Current() is { } front)
         {
-            earlyAtMs = clock.ElapsedMilliseconds;
-            early = Task.Run(() => screen.Scan(front));
+            early = new SpeculativeRead(
+                front,
+                Task.Run(() => screen.Scan(front)),
+                Task.Run(() => NativeBridge.ReadContext(front)),
+                clock.ElapsedMilliseconds);
         }
     }
 
@@ -1168,6 +1197,10 @@ internal sealed class Engine
     private void Begin(string text)
     {
         var j = new Job(++count, text);
+        var fg = Native.GetForegroundWindow();
+        j.OriginHwnd = fg != 0 && Native.Pid(fg) != Environment.ProcessId && !Front.IsShell(fg) ? fg : LastApp;
+        j.OriginCursor = Input.Pointer;
+        j.ReturnFocus = MonitorLayout.WantsFocusReturn(text);
         if (pendingAttachment is { } att)
         {
             j.Picture = j.PendingPicture = att;
@@ -1185,7 +1218,7 @@ internal sealed class Engine
         _ = Run(j, scan);
     }
 
-    private async Task Run(Job j, Task<Shot?>? scan)
+    private async Task Run(Job j, SpeculativeRead? scan)
     {
         try
         {
@@ -1343,7 +1376,7 @@ internal sealed class Engine
         return false;
     }
 
-    private async Task Work(Job j, Task<Shot?>? scan)
+    private async Task Work(Job j, SpeculativeRead? scan)
     {
         var token = j.Token;
         var first = Here(j);
@@ -1390,11 +1423,11 @@ internal sealed class Engine
                     if (await Perform(j, new Step.Click(i + 1), shot) is { } did) j.Trail.Add(did);
                     return;
                 }
-                await Plan(j, shot);
+                await Plan(j, shot, specRead: scan);
                 return;
             }
         }
-        await Plan(j, await Look(j, scan));
+        await Plan(j, await Look(j, scan), specRead: scan);
     }
 
     /// <summary>The app and window this request works in. JARVIS's own window never counts.</summary>
@@ -1406,7 +1439,7 @@ internal sealed class Engine
 
     private void Follow(Job j) { if (Front.Current() is { } f) j.Home = f; }
 
-    private async Task<Shot> Look(Job j, Task<Shot?>? head = null)
+    private async Task<Shot> Look(Job j, SpeculativeRead? head = null)
     {
         var token = j.Token;
         for (int n = 0; n < 25 && Front.Current() is null; n++) await Task.Delay(20, token);
@@ -1414,7 +1447,7 @@ internal sealed class Engine
         if (front is null)
             return new Shot(DesktopFront, RectD.Zero, Array.Empty<Item>(), true, 0);
         if (Blocked(front)) return new Shot(front, RectD.Zero, Array.Empty<Item>(), true, 0) { Blocked = true };
-        if (head is not null && clock.ElapsedMilliseconds - earlyAtMs < 8000 && await head is { } ready && ready.Front.Same(front) && (ready.HasPage || awakeWindows.Contains(front.Hwnd))) { j.Mark.Scan = ready.Ms; return ready; }
+        if (head is not null && clock.ElapsedMilliseconds - head.AtMs < 8000 && await head.ScanTask is { } ready && ready.Front.Same(front) && (ready.HasPage || awakeWindows.Contains(front.Hwnd))) { j.Mark.Scan = ready.Ms; return ready; }
         var found = await Task.Run(() => screen.Scan(front), token);
         // A window that is still loading, or a browser that only now turns on UI Automation, lists almost nothing.
         // Per window: a new browser window or Electron window wakes on its own, even when the program is awake.
@@ -1491,7 +1524,7 @@ internal sealed class Engine
             highRes: visual);
     }
 
-    private async Task Plan(Job j, Shot first, string pointing = "")
+    private async Task Plan(Job j, Shot first, string pointing = "", SpeculativeRead? specRead = null)
     {
         var token = j.Token;
         j.Mark.Lane = "antigravity";
@@ -1539,18 +1572,38 @@ internal sealed class Engine
             j.Mark.Lane = "antigravity-strong";
             Show(j, "Engaging deep reasoning");
         }
-        // Smart vision gating: skip Round-1 screenshot on pure chat/knowledge Q&A; keep it for GUI/visual/canvas tasks.
-        if (settings.Pictures == "auto" && !shot.Blocked && !ScreenLook.Secret(shot.Front.Exe) && SmartRouting.NeedsInitialScreenshot(request, shot.Front.Exe))
+        // Smart vision gating + parallel NativeBridge context read on Round 1.
+        string? prefetchedNativeCtx = null;
+        var wantsInitPic = settings.Pictures == "auto" && !shot.Blocked && !ScreenLook.Secret(shot.Front.Exe) && SmartRouting.NeedsInitialScreenshot(request, shot.Front.Exe);
+        Task<string?>? initCtxTask = null;
+        if (!shot.Blocked && shot.Front.Hwnd != 0)
         {
-            try
+            if (specRead is not null && specRead.Front.Same(shot.Front) && clock.ElapsedMilliseconds - specRead.AtMs < 8000)
+                initCtxTask = specRead.NativeCtxTask;
+            else
+                initCtxTask = Task.Run(() => NativeBridge.ReadContext(shot.Front), token);
+        }
+        Task<Glimpse?>? initPicTask = wantsInitPic
+            ? Task.Run<Glimpse?>(() =>
             {
-                var initial = await Task.Run(() => CaptureShot(shot, whole: false), token);
-                j.Picture = j.PendingPicture = initial;
-                j.Looks++;
-            }
-            catch (Miss) { }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception e) { Native.Log("look auto", e); }
+                try { return CaptureShot(shot, whole: false); }
+                catch (Miss) { return null; }
+                catch (Exception e) { Native.Log("look auto", e); return null; }
+            }, token)
+            : null;
+        if (initCtxTask is not null && initPicTask is not null)
+        {
+            await Task.WhenAll(initCtxTask, initPicTask);
+            try { prefetchedNativeCtx = await initCtxTask; } catch { }
+            if (await initPicTask is { } initial) { j.Picture = j.PendingPicture = initial; j.Looks++; }
+        }
+        else if (initPicTask is not null)
+        {
+            if (await initPicTask is { } initial) { j.Picture = j.PendingPicture = initial; j.Looks++; }
+        }
+        else if (initCtxTask is not null)
+        {
+            try { prefetchedNativeCtx = await initCtxTask; } catch { }
         }
         for (int round = 0; round < 250; round++)
         {
@@ -1619,8 +1672,9 @@ internal sealed class Engine
             var sendInstructions = !sentStaticContext ? instructions.Get() : null;
             var sendTodos = !sentStaticContext ? todos.OpenItemsForPrompt(12) : null;
             IReadOnlyList<string> sendTalk = !sentStaticContext ? Recent() : Array.Empty<string>();
-            string? nativeCtx = null;
-            if (!shot.Blocked && shot.Front.Hwnd != 0)
+            string? nativeCtx = prefetchedNativeCtx;
+            prefetchedNativeCtx = null;
+            if (nativeCtx is null && !shot.Blocked && shot.Front.Hwnd != 0)
             {
                 try { nativeCtx = await Task.Run(() => NativeBridge.ReadContext(shot.Front), token); }
                 catch (OperationCanceledException) { throw; }
@@ -1657,7 +1711,9 @@ internal sealed class Engine
                 instructions: sendInstructions,
                 todos: sendTodos,
                 clipboard: clipboardForTurn,
-                connectors: settings.McpEnabled && !sentStaticContext ? ConnectorCatalog.PromptSummary(connectors) : null);
+                connectors: settings.McpEnabled && !sentStaticContext ? ConnectorCatalog.PromptSummary(connectors) : null,
+                monitors: !sentStaticContext ? Front.MultiMonitorSummary(shot.Front.Hwnd) : null,
+                workflows: !sentStaticContext ? workflows.PromptSummary() : null);
             clipboardForTurn = null;
             sentStaticContext = true;
             pointing = "";
@@ -1746,9 +1802,14 @@ internal sealed class Engine
                         case Step.Windows:
                             var wins = Front.OpenWindows(20);
                             j.ListedWindows = wins;
+                            var mons = Front.Monitors();
                             history.Add(wins.Count == 0
                                 ? "open windows: (none)"
-                                : "open windows: " + string.Join("; ", wins.Select((w, idx) => $"{idx + 1} {w.Name} — {Prompt.Quote(w.Title, 60)}")));
+                                : "open windows: " + string.Join("; ", wins.Select((w, idx) =>
+                                {
+                                    var monTag = mons.Count > 1 ? $" [M{Front.MonitorIndexOf(w.Hwnd, mons)}]" : "";
+                                    return $"{idx + 1}{monTag} {w.Name} — {Prompt.Quote(w.Title, 60)}";
+                                })));
                             again = true;
                             break;
                         case Step.Take t: history.Add("failed: " + NotYet($"take {t.Id}")); again = true; break;
@@ -1898,6 +1959,9 @@ internal sealed class Engine
                                     "dev" => await DevFilesBridge.RunDevAsync(at.Action, at.Args, shot.Front, token),
                                     "files" => await DevFilesBridge.RunFilesAsync(at.Action, at.Args, shot.Front, token),
                                     "jarvis" => JarvisAppHandler is not null ? await JarvisAppHandler(at.Action, at.Args, token) : throw new Miss("JARVIS self-control is unavailable."),
+                                    "knowledge" => await knowledge.RunToolAsync(at.Action, at.Args, settings, () => settings.Save(), token),
+                                    "clipboard" => ClipboardHandler is not null ? await ClipboardHandler(at.Action, at.Args, token) : throw new Miss("Clipboard history is unavailable."),
+                                    "workflow" => await HandleWorkflowToolAsync(j, at.Action, at.Args, token),
                                     _ => throw new Miss($"Unknown apptool domain '{at.Domain}'."),
                                 };
                                 text.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
@@ -1911,7 +1975,8 @@ internal sealed class Engine
                             {
                                 history.Add($"failed apptool {at.Domain} {at.Action}: {miss.Text}");
                             }
-                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis"
+                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis" or "knowledge" or "clipboard"
+                                || (at.Domain == "workflow" && at.Action != "run")
                                 || (at.Domain == "game" && at.Action is "presets" or "game_info" or "sample_pixel" or "list_macros" or "save_macro" or "delete_macro")
                                 || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export" or "paint_live"))
                                 || (at.Domain == "office" && at.Action is not ("word_insert" or "word_replace" or "excel_write" or "ppt_add_slide"))
@@ -1920,6 +1985,12 @@ internal sealed class Engine
                             again = true;
                             break;
                         }
+                        case Step.ReturnFocus:
+                            j.ReturnFocus = true;
+                            RestoreFocusOrigin(j);
+                            history.Add("returned focus to starting window");
+                            j.Acted();
+                            break;
                         case Step.Widget wd:
                         {
                             switch (wd.Action)
@@ -2004,7 +2075,7 @@ internal sealed class Engine
                         case Step.Say s: j.LastSaid = s.Text; Show(j, s.Text); j.Mark.Said = true; Spoken?.Invoke(s.Text); break;
                         default:
                             // Opening/system/annotation steps do not require the control list or an active foreground window.
-                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.AppTool or Step.Widget;
+                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.AppTool or Step.Widget or Step.ReturnFocus;
                             if (step is Step.Drag or Step.Stroke or Step.ModDrag)
                             {
                                 usedVisualAction = true;
@@ -2122,18 +2193,23 @@ internal sealed class Engine
             {
                 shot = await Settled(j);
             }
-            // Automatically capture a fresh screenshot after visual actions OR when a UIA scan came back incomplete (e.g. Win32 menu loop).
+            // Automatically capture a fresh screenshot + native context in parallel after visual actions or incomplete UIA scans.
             if ((usedVisualAction || !shot.Complete) && picturesOn && j.PendingPicture is null && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
             {
-                try
+                var picTask = Task.Run<Glimpse?>(() =>
                 {
-                    var autoNext = await Task.Run(() => CaptureShot(shot, whole: false), token);
-                    j.Picture = j.PendingPicture = autoNext;
-                    j.Looks++;
-                }
-                catch (Miss) { }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception e) { Native.Log("look auto-next", e); }
+                    try { return CaptureShot(shot, whole: false); }
+                    catch (Miss) { return null; }
+                    catch (Exception e) { Native.Log("look auto-next", e); return null; }
+                }, token);
+                var ctxTask = Task.Run<string?>(() =>
+                {
+                    try { return NativeBridge.ReadContext(shot.Front); }
+                    catch { return null; }
+                }, token);
+                await Task.WhenAll(picTask, ctxTask);
+                if (await picTask is { } autoNext) { j.Picture = j.PendingPicture = autoNext; j.Looks++; }
+                prefetchedNativeCtx = await ctxTask;
             }
             if (reading)
                 foreach (var line in shot.Blocked ? new List<string>() : await Task.Run(() => screen.Words(shot.Front), token))
@@ -2150,6 +2226,8 @@ internal sealed class Engine
         finally
         {
             Input.ReleaseAllHeld();
+            if (j.ReturnFocus && !token.IsCancellationRequested)
+                RestoreFocusOrigin(j);
             if (agy is not null)
             {
                 agy.UseModel(fastId);
@@ -2208,6 +2286,111 @@ internal sealed class Engine
         }
     }
 
+    public void RestoreLastFocusOrigin()
+    {
+        var hwnd = job?.OriginHwnd ?? LastApp;
+        if (hwnd != 0 && Native.IsWindow(hwnd)) Native.Raise(hwnd);
+    }
+
+    private static void RestoreFocusOrigin(Job j)
+    {
+        try
+        {
+            if (j.OriginHwnd != 0 && Native.IsWindow(j.OriginHwnd))
+            {
+                Native.Raise(j.OriginHwnd);
+                Input.MoveCursor(j.OriginCursor);
+            }
+        }
+        catch { }
+    }
+
+    private async Task<string> HandleWorkflowToolAsync(Job j, string action, string args, CancellationToken ct)
+    {
+        var act = (action ?? "").Trim().ToLowerInvariant();
+        var map = JarvisControlBridge.ParseArgs(args);
+        var name = map.TryGetValue("name", out var n) ? n.Trim() : args.Trim().Trim('"');
+        var desc = map.TryGetValue("description", out var d) ? d.Trim() : "";
+
+        switch (act)
+        {
+            case "list":
+            {
+                var list = workflows.Snapshot();
+                if (list.Count == 0) return "No saved workflows yet. Record one via Settings -> 04 Brain & Memory or say \"watch how I do this\".";
+                return string.Join("\n", list.Select(w => $"- {w.Name} ({w.App}, {w.Actions.Count} steps){(w.Description.Length > 0 ? ": " + w.Description : "")}"));
+            }
+            case "record":
+            {
+                if (workflowRecorder is null) throw new Miss("Workflow recorder is unavailable.");
+                workflowRecorder.Start(name);
+                Changed?.Invoke();
+                return $"Recording workflow{(name.Length > 0 ? $" '{name}'" : "")}. Perform your routine once, then say \"stop recording routine\".";
+            }
+            case "stop":
+            {
+                if (workflowRecorder is null) throw new Miss("Workflow recorder is unavailable.");
+                var saved = workflowRecorder.StopAndSave(name, desc);
+                Changed?.Invoke();
+                return saved is null
+                    ? "Stopped recording (no actions captured)."
+                    : $"Saved workflow '{saved.Name}' ({saved.Actions.Count} steps for {saved.App}).";
+            }
+            case "delete":
+            {
+                var ok = workflows.Delete(name);
+                Changed?.Invoke();
+                return ok ? $"Deleted workflow '{name}'." : $"No workflow named '{name}'.";
+            }
+            case "run":
+            {
+                var wf = workflows.Find(name) ?? throw new Miss($"No saved workflow matching '{name}'.");
+                int ran = 0;
+                foreach (var a in wf.Actions)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (a.DelayMs > 0) await Task.Delay(Math.Min(a.DelayMs, 1200), ct);
+                    var front = Front.Current();
+                    if (a.Kind == "focus" && !string.IsNullOrWhiteSpace(a.App))
+                    {
+                        var found = apps?.Find(a.App);
+                        if (found is { } m)
+                        {
+                            await Settle(j, Safety.CheckOpen(m.Entry.Name, m.Entry.Kind == "folder" ? null : m.Entry.Exe ?? "", m.Exact ? a.App : null, j.Text));
+                            await apps!.Open(m.Entry, ct);
+                            ran++;
+                        }
+                        continue;
+                    }
+                    if (front is null) continue;
+                    if (a.Kind == "click" && !string.IsNullOrWhiteSpace(a.TargetLabel))
+                    {
+                        var s = await Task.Run(() => screen.Scan(front), ct);
+                        var idx = s is null ? null : Router.Find(a.TargetLabel, s.Targets);
+                        if (s is not null && idx is { } i)
+                        {
+                            await Perform(j, new Step.Click(i + 1), s);
+                            ran++;
+                        }
+                    }
+                    else if (a.Kind == "key" && Keys.Parse(a.Keys) is { } k)
+                    {
+                        await Perform(j, new Step.Key(k), null);
+                        ran++;
+                    }
+                    else if (a.Kind == "type" && !string.IsNullOrEmpty(a.Text))
+                    {
+                        await Perform(j, new Step.Type(null, a.Text), null);
+                        ran++;
+                    }
+                }
+                return $"Replayed workflow '{wf.Name}': {ran}/{wf.Actions.Count} steps executed.";
+            }
+            default:
+                throw new Miss($"Unknown workflow action '{act}'. Use list, record, stop, run, or delete.");
+        }
+    }
+
     private static string Describe(Step step) => step switch
     {
         Step.Type => L.T("Typing", "Введення тексту"),
@@ -2238,7 +2421,7 @@ internal sealed class Engine
         j.Token.ThrowIfCancellationRequested();
         switch (step)
         {
-            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
+            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget or Step.ReturnFocus or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
             // Later: slow scrolling and windows by place.
             case Step.Glide: throw new Miss(NotYet("slow scrolling") + ": use scroll down 25");
             case Step.Window w:

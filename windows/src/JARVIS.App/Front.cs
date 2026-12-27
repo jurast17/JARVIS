@@ -182,6 +182,58 @@ internal sealed record Front(nint Hwnd, int Pid, int AppPid, string Exe, string 
         return found;
     }
 
+    /// <summary>Enumerates all connected display monitors with relative positions (Primary, Left, Right, Above, Below).</summary>
+    public static IReadOnlyList<DisplayMonitor> Monitors()
+    {
+        var raw = new List<DisplayMonitor>();
+        try
+        {
+            Native.EnumDisplayMonitors(0, 0, (nint hMon, nint _, ref Native.RECT _, nint _) =>
+            {
+                var info = new Native.MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Native.MONITORINFO>() };
+                if (Native.GetMonitorInfoW(hMon, ref info))
+                {
+                    var b = info.rcMonitor;
+                    var w = info.rcWork;
+                    var primary = (info.dwFlags & Native.MONITORINFOF_PRIMARY) != 0;
+                    raw.Add(new DisplayMonitor(
+                        raw.Count + 1,
+                        primary,
+                        new RectD(b.Left, b.Top, b.Right - b.Left, b.Bottom - b.Top),
+                        new RectD(w.Left, w.Top, w.Right - w.Left, w.Bottom - w.Top),
+                        primary ? "Primary" : "Display"));
+                }
+                return true;
+            }, 0);
+        }
+        catch (Exception e) { Native.Log("monitors", e); }
+        return MonitorLayout.AssignPositions(raw);
+    }
+
+    public static int MonitorIndexOf(nint hwnd, IReadOnlyList<DisplayMonitor> monitors)
+    {
+        if (monitors.Count == 0 || hwnd == 0) return 1;
+        var hMon = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        var info = new Native.MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Native.MONITORINFO>() };
+        if (!Native.GetMonitorInfoW(hMon, ref info)) return 1;
+        var cx = (info.rcMonitor.Left + info.rcMonitor.Right) * 0.5;
+        var cy = (info.rcMonitor.Top + info.rcMonitor.Bottom) * 0.5;
+        foreach (var m in monitors)
+            if (cx >= m.Bounds.MinX && cx < m.Bounds.MaxX && cy >= m.Bounds.MinY && cy < m.Bounds.MaxY)
+                return m.Index;
+        return 1;
+    }
+
+    public static string? MultiMonitorSummary(nint activeHwnd)
+    {
+        var monitors = Monitors();
+        if (monitors.Count <= 1) return null;
+        var wins = OpenWindows(16)
+            .Select(w => new MonitorWindow(MonitorIndexOf(w.Hwnd, monitors), w.Name, w.Title, w.Hwnd == activeHwnd))
+            .ToList();
+        return MonitorLayout.BuildSummary(monitors, wins);
+    }
+
     /// <summary>True when the owner chain of <paramref name="h"/> reaches <paramref name="top"/>.</summary>
     private static bool OwnedBy(nint h, nint top)
     {

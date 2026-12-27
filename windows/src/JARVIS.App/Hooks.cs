@@ -8,9 +8,8 @@ namespace JARVIS.App;
 
 /// <summary>
 /// Low-level keyboard and mouse hooks on their own high-priority thread with its own message loop, so a busy UI thread
-/// never delays the owner's typing (Windows drops hooks that answer slowly). Events go to the UI thread through the dispatcher.
-/// Hold the talk key to speak. Any other key or click by the owner means they took over.
-/// A 100 ms timer on the same thread ends a talk whose key-up was lost, and puts the hooks back if Windows dropped them.
+/// never delays the owner's typing (Windows drops hooks that answer slowly). OnKey and OnMouse stay 100% lock-free and
+/// perform ZERO cross-process Win32 IPC (using cached foreground PID and window rectangles refreshed off-callback).
 /// </summary>
 internal sealed class Hooks : IDisposable
 {
@@ -24,13 +23,19 @@ internal sealed class Hooks : IDisposable
     private WinEventProc? frontProc;
     private volatile Desktop.TalkKey talk = Desktop.Talk(null);
 
+    // Lock-free snapshots read inside OnKey / OnMouse (updated exclusively off-callback in Tick / OnFront).
+    private volatile int cachedFgPid;
+    private volatile RectD[] selfRects = Array.Empty<RectD>();
+    private volatile RectD[] shellRects = Array.Empty<RectD>();
+    private volatile bool modCtrl, modAlt, modShift;
+
     // Hook-thread state. Only the hook thread reads or writes these.
     private bool holding, alone;
     private long downAt, lastDown;
     private uint lastSeen = (uint)Environment.TickCount;
     private uint lastInputTick;
     private int missedTicks;
-    private long lastReinstall, lastWatch;
+    private long lastReinstall, lastWatch, lastRectRefresh, lastShellRefresh;
     private readonly ConcurrentDictionary<nint, (bool IsShell, long AtMs)> shellCache = new();
 
     private bool IsShellCached(nint hwnd)
@@ -44,6 +49,19 @@ internal sealed class Hooks : IDisposable
         return isShell;
     }
 
+    private static bool PointInAny(POINT pt, RectD[] rects)
+    {
+        for (int i = 0; i < rects.Length; i++)
+        {
+            var r = rects[i];
+            if (pt.X >= r.X && pt.X < r.X + r.Width && pt.Y >= r.Y && pt.Y < r.Y + r.Height)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>When true, raw click positions and non-modifier key presses outside JARVIS are posted for workflow recording.</summary>
+    public volatile bool RecordingWorkflow;
     /// <summary>The talk key went down (true) or up (false). False with alone=false means another key joined it.</summary>
     public event Action<bool, bool>? Talk;
     /// <summary>Another key went down while the talk key was held: a shortcut such as right Ctrl+C, not talk.</summary>
@@ -54,6 +72,10 @@ internal sealed class Hooks : IDisposable
     public event Action<nint>? Front;
     /// <summary>The hooks failed to start, or came back. Null means they work.</summary>
     public event Action<string?>? Health;
+    /// <summary>Raw left-click point posted only while <see cref="RecordingWorkflow"/> is true.</summary>
+    public event Action<PointD>? RawClick;
+    /// <summary>Raw non-modifier key press (vk, ctrl, alt, shift) posted only while <see cref="RecordingWorkflow"/> is true.</summary>
+    public event Action<uint, bool, bool, bool>? RawKey;
 
     /// <summary>Null when both hooks work, else what to tell the owner.</summary>
     public string? Problem { get; private set; }
@@ -79,7 +101,6 @@ internal sealed class Hooks : IDisposable
     {
         talk = Desktop.Talk(hotkey);
         var id = threadId;
-        // The hook thread owns 'holding'. Ask it to reset; before it runs, nothing is held anyway.
         if (id != 0) PostThreadMessageW(id, WM_RESET, 0, 0);
     }
 
@@ -87,10 +108,10 @@ internal sealed class Hooks : IDisposable
 
     private void Loop()
     {
-        // Makes sure this thread has a message queue before anyone posts to it.
         PeekMessageW(out _, 0, 0, 0, PM_NOREMOVE);
         threadId = GetCurrentThreadId();
         keyProc = OnKey; mouseProc = OnMouse; frontProc = OnFront;
+        RefreshCachedState(refreshShell: true);
         Install();
         foreground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, frontProc, 0, 0, WINEVENT_OUTOFCONTEXT);
         timer = SetTimer(0, 0, 100, 0);
@@ -111,6 +132,40 @@ internal sealed class Hooks : IDisposable
         if (timer != 0) KillTimer(0, timer);
         Uninstall();
         if (foreground != 0) UnhookWinEvent(foreground);
+    }
+
+    private void RefreshCachedState(bool refreshShell)
+    {
+        var fg = GetForegroundWindow();
+        if (fg != 0) cachedFgPid = Pid(fg);
+
+        var selfPid = Environment.ProcessId;
+        var mine = new List<RectD>(4);
+        var shells = refreshShell ? new List<RectD>(4) : null;
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h) || Cloaked(h)) return true;
+            var pid = Pid(h);
+            if (pid == selfPid)
+            {
+                var r = Rect(h);
+                if (r.Right > r.Left && r.Bottom > r.Top)
+                    mine.Add(new RectD(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top));
+            }
+            else if (shells is not null)
+            {
+                var cls = ClassName(h);
+                if (cls is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+                {
+                    var r = Rect(h);
+                    if (r.Right > r.Left && r.Bottom > r.Top)
+                        shells.Add(new RectD(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top));
+                }
+            }
+            return true;
+        }, 0);
+        selfRects = mine.ToArray();
+        if (shells is not null) shellRects = shells.ToArray();
     }
 
     private void Install()
@@ -148,8 +203,14 @@ internal sealed class Hooks : IDisposable
     private void Tick()
     {
         var now = Environment.TickCount64;
+        if (now - lastRectRefresh >= 200)
+        {
+            lastRectRefresh = now;
+            var doShell = now - lastShellRefresh >= 1000;
+            if (doShell) lastShellRefresh = now;
+            RefreshCachedState(doShell);
+        }
         var key = talk;
-        // A lost key-up would leave the microphone on. Keys that the hook keeps from Windows never show as down, so only the others are checked.
         if (holding && !key.Swallow && now - downAt > 150 && !Down(key.Vk))
         {
             holding = false;
@@ -159,7 +220,6 @@ internal sealed class Hooks : IDisposable
         }
         if (now - lastWatch < 1000) return;
         lastWatch = now;
-        // Windows silently removes a low-level hook that answered too slowly. Input that the hooks never saw gives that away.
         var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
         if (!GetLastInputInfo(ref info)) return;
         if (info.dwTime == lastInputTick) { missedTicks = 0; return; }
@@ -168,7 +228,6 @@ internal sealed class Hooks : IDisposable
         if (keyboard != 0 && mouse != 0 && missed <= 5000) { missedTicks = 0; return; }
         if (now - lastReinstall > 30_000)
         {
-            // UIPI hides input inside elevated/admin windows from non-elevated hooks; don't spam reinstalls for that.
             var fg = GetForegroundWindow();
             if (fg != 0 && Native.Blocked(Pid(fg)) && keyboard != 0 && mouse != 0)
             {
@@ -194,8 +253,13 @@ internal sealed class Hooks : IDisposable
         var msg = (int)wParam;
         var down = msg is WM_KEYDOWN or WM_SYSKEYDOWN;
         var up = msg is WM_KEYUP or WM_SYSKEYUP;
-        // JARVIS's own typing is not the owner. Keys other programs inject (PowerToys, AutoHotkey remaps) are.
         if (k.dwExtraInfo == Input.Tag) return CallNextHookEx(keyboard, code, wParam, lParam);
+
+        // Lock-free modifier state tracking for workflow recording.
+        if (k.vkCode is 0x11 or 0xA2 or 0xA3) modCtrl = down || (!up && modCtrl);
+        else if (k.vkCode is 0x12 or 0xA4 or 0xA5) modAlt = down || (!up && modAlt);
+        else if (k.vkCode is 0x10 or 0xA0 or 0xA1) modShift = down || (!up && modShift);
+
         var key = talk;
         if (k.vkCode == key.Vk)
         {
@@ -204,10 +268,8 @@ internal sealed class Hooks : IDisposable
                 var now = Environment.TickCount64;
                 if (!holding || Desktop.FreshPress(holding, lastDown, now))
                 {
-                    // A down long after the last one while "held" means the key-up was lost: end that talk first.
                     if (holding) Post(() => Talk?.Invoke(false, false));
                     holding = true; alone = true; downAt = now;
-                    // The Copilot key holds Win and Shift. A blank key now keeps their release from opening Start.
                     if (key.Id == "copilot") Later(Input.Blank);
                     Post(() => Talk?.Invoke(true, true));
                 }
@@ -218,11 +280,8 @@ internal sealed class Hooks : IDisposable
                 holding = false;
                 var only = alone;
                 Post(() => Talk?.Invoke(false, only));
-                // Releasing right Alt alone opens the menu bar in many apps. Keep this release from apps and send it again
-                // after a blank key, from the hook thread's loop, never inside this callback.
                 if (key.Vk == RightAlt) { Later(Input.ReleaseRightAlt); return 1; }
             }
-            // Caps Lock, F13 to F24 and the Copilot key never reach apps.
             if (key.Swallow) return 1;
             return CallNextHookEx(keyboard, code, wParam, lParam);
         }
@@ -230,13 +289,17 @@ internal sealed class Hooks : IDisposable
         {
             if (holding)
             {
-                // Ctrl+C while holding right Ctrl is a shortcut, not talk.
                 if (alone) { alone = false; Post(() => TalkJoined?.Invoke()); }
                 Input.OwnerTouched();
             }
-            // Typing in JARVIS's own box or settings is not a takeover.
-            else if (!IsModifier(k.vkCode) && Pid(GetForegroundWindow()) != Environment.ProcessId)
+            else if (!IsModifier(k.vkCode) && cachedFgPid != Environment.ProcessId)
             {
+                if (RecordingWorkflow)
+                {
+                    var vk = k.vkCode;
+                    bool c = modCtrl, a = modAlt, s = modShift;
+                    Post(() => RawKey?.Invoke(vk, c, a, s));
+                }
                 Input.OwnerTouched();
                 var escape = k.vkCode == 0x1B;
                 Post(() => Touched?.Invoke(escape));
@@ -254,13 +317,20 @@ internal sealed class Hooks : IDisposable
             var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
             if (m.dwExtraInfo != Input.Tag)
             {
-                // A click on JARVIS's own windows (the settings, the typed box, the Yes button) is not a takeover,
-                // and neither is one on the taskbar or the tray.
-                var hit = GetAncestor(WindowFromPoint(m.pt), GA_ROOT);
-                if (hit != 0 && Pid(hit) != Environment.ProcessId && !IsShellCached(hit))
+                // Pure in-memory rectangle check: zero WindowFromPoint / Pid / IsShell calls inside the hook callback.
+                if (!PointInAny(m.pt, selfRects) && !PointInAny(m.pt, shellRects))
                 {
+                    var pt = m.pt;
+                    if (RecordingWorkflow && (int)wParam == WM_LBUTTONDOWN)
+                        Post(() => RawClick?.Invoke(new PointD(pt.X, pt.Y)));
+
                     Input.OwnerTouched();
-                    Post(() => Touched?.Invoke(false));
+                    Post(() =>
+                    {
+                        var hit = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                        if (hit != 0 && Pid(hit) != Environment.ProcessId && !IsShellCached(hit))
+                            Touched?.Invoke(false);
+                    });
                 }
             }
         }
@@ -269,7 +339,10 @@ internal sealed class Hooks : IDisposable
 
     private void OnFront(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
-        if (hwnd == 0 || Pid(hwnd) == Environment.ProcessId) return;
+        if (hwnd == 0) return;
+        var pid = Pid(hwnd);
+        cachedFgPid = pid;
+        if (pid == Environment.ProcessId) return;
         var isShell = App.Front.IsShell(hwnd);
         shellCache[hwnd] = (isShell, Environment.TickCount64);
         if (isShell) return;

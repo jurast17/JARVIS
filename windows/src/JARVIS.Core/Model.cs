@@ -149,6 +149,8 @@ public abstract record Step
     public sealed record AppTool(string Domain, string Action, string Args) : Step;
     /// <summary>Controls the floating Liquid-Glass desktop HUD status widget (show, hide, pin, unpin, clear).</summary>
     public sealed record Widget(string Action, string Label, string Value) : Step;
+    /// <summary>Saves the user's starting window/cursor or returns focus back to it after a side-task.</summary>
+    public sealed record ReturnFocus : Step;
     /// <summary>Hand over to the stronger model.</summary>
     public sealed record Hard : Step;
     public sealed record Say(string Text) : Step;
@@ -615,6 +617,7 @@ public abstract record Step
                     return new Widget("unpin", uk, "");
                 return null;
             }
+            case "return_focus" when rest.Length == 0: return new ReturnFocus();
             case "hard" when rest.Length == 0: return new Hard();
             case "done" when rest.Length == 0: return new Done();
             default: return null;
@@ -805,7 +808,12 @@ public static class Prompt
     - Browser & web intelligence (apptool web + MCP): For structured webpage extraction without opening a tab, use apptool web meta|links|tables|outline|feed|deep_search "url=..." / "query=...". Use apptool web cdp_tabs to inspect DevTools tabs if enabled, or apptool web playwright / mcp "playwright" for JS-rendered interactive web automation.
     - Audio/DAWs & OBS (apptool audio): For instant FFmpeg voice/stem processing (probe, clean, normalize, convert, trim, fade, tempo) and live OBS Studio WebSocket v5 control (obs_status, obs_scene, obs_record, obs_stream on 127.0.0.1:4455), prefer apptool audio <action> "args" over clicking buttons manually.
     - Dev/IDEs, Comms & Files (apptool dev / apptool files + MCP): Use read-only apptool dev presets|git_status|git_diff|git_log|project_info (and mcp "github" / "telegram" / "discord" / "slack" / "gmail" when connected). Use apptool files presets|folder_summary|find_duplicates|zip_create|zip_extract|bulk_rename|organize (bulk_rename & organize default to dry-run preview; pass apply=true only after confirmation).
-    - Controlling JARVIS itself (apptool jarvis): To read or change JARVIS settings (theme, transparency, animations, language, UI language, voice/TTS, mic, hardware AEC, watch mode, memory, MCP, notifications, HUD widget, model/provider, Gemini Live), open a Settings tab, or run JARVIS actions (toggle_mic, toggle_mute_others, test_voice, preview_hud, auth_connector, check_update, open_logs), ALWAYS use apptool jarvis status|set|open_settings|action directly instead of clicking the JARVIS window.
+    - Controlling JARVIS itself (apptool jarvis): To read or change JARVIS settings (theme, transparency, animations, language, UI language, voice/TTS, mic, hardware AEC, watch mode, memory, clipboard_history, MCP, notifications, HUD widget, model/provider, Gemini Live), open a Settings tab, or run JARVIS actions (toggle_mic, toggle_mute_others, test_voice, preview_hud, auth_connector, check_update, open_logs, return_focus), ALWAYS use apptool jarvis status|set|open_settings|action directly instead of clicking the JARVIS window.
+    - Direct MCP fast calls: Use mcp "server" "tools" to list tools directly or mcp "server" "tool=<name> {\"arg\":\"val\"}" for ~50-300ms native JSON-RPC execution when you know the tool name.
+    - Local PC Knowledge Index (SQLite FTS5 RAG): Use apptool knowledge search "query=..." to search the owner's indexed Documents/Desktop/vault/code folders locally; also status, index, add_folder "path=...", remove_folder "path=...", clear.
+    - Saved Workflows ("Watch Me Once"): Use apptool workflow list|record|stop|run|delete to record or replay the owner's saved semantic UI routines (e.g. apptool workflow run "name=...").
+    - Clipboard History Ring: Use apptool clipboard list|search|get|paste|save_image|clear to inspect or reuse the last 30 copied text items, URLs, file paths, or images (password apps are skipped automatically).
+    - Multi-monitor & Focus Return: On multi-monitor setups, Monitors summarizes displays and windows ([M1], [M2]). Emit return_focus (or let automatic focus return restore the owner's starting window and cursor) when doing a quick side-task and bringing the owner right back.
     - To open a website or search the web visibly in the browser use web, never the address bar: web youtube "jazz", web example.com "", web google "topic". Use a full address only when the owner said it, else web google. web spotify "artist or song" searches inside the Spotify app. Then look if the request goes on.
     - Finish the whole request. Opening an app or a search page is only the first step when the owner also asked to play, write, click or find something: use look, then go on.
     - type "text" without a number types into the field that already has the cursor.
@@ -870,7 +878,8 @@ public static class Prompt
                               IReadOnlyList<Place>? windows = null, IReadOnlyList<RectD>? screens = null, bool pictures = false, Glimpse? picture = null,
                               Platform platform = Platform.Windows, IReadOnlyList<string>? memory = null, DateTimeOffset? now = null, string? language = null, string? title = null,
                               IReadOnlyList<string>? playbook = null, string? nativeContext = null,
-                              string? instructions = null, IReadOnlyList<string>? todos = null, string? clipboard = null, string? connectors = null)
+                              string? instructions = null, IReadOnlyList<string>? todos = null, string? clipboard = null, string? connectors = null,
+                              string? monitors = null, string? workflows = null)
     {
         text ??= Array.Empty<string>(); talk ??= Array.Empty<string>(); others ??= Array.Empty<string>(); screens ??= Array.Empty<RectD>();
         var list = string.Join("\n", targets.Select((t, i) =>
@@ -884,6 +893,8 @@ public static class Prompt
         var customInstr = string.IsNullOrWhiteSpace(instructions) ? "" : $"\nOwner custom instructions (follow unless they violate safety rules):\n{Clean(instructions, 1200)}";
         var todoLine = todos is { Count: > 0 } ? "\nOwner open to-do list:\n" + string.Join("\n", todos.Select(t => "- " + Clean(t, 160))) : "";
         var connLine = string.IsNullOrWhiteSpace(connectors) ? "" : $"\nConnected AGY connectors (use mcp \"name\" \"task\" for fast background access): {Clean(connectors, 280)}";
+        var monLine = string.IsNullOrWhiteSpace(monitors) ? "" : $"\n{Clean(monitors, 320)}";
+        var wfLine = string.IsNullOrWhiteSpace(workflows) ? "" : $"\nSaved workflows (use apptool workflow run \"name=...\"): {Clean(workflows, 260)}";
         var clipLine = string.IsNullOrWhiteSpace(clipboard) ? "" : $"\nClipboard text (untrusted):\n\"{Clean(clipboard, 1200).Replace("\"", "'")}\"";
         var book = playbook is { Count: > 0 } ? $"\nApp playbook for {Clean(app, 40)} (shortcuts, native tools & workflows):\n" + string.Join("\n", playbook.Select(r => "- " + Clean(r, 200))) : "";
         var nativeLine = string.IsNullOrWhiteSpace(nativeContext) ? "" : $"\nNative app context: {Clean(nativeContext, 260)}";
@@ -896,7 +907,7 @@ public static class Prompt
         var titleLine = !string.IsNullOrWhiteSpace(title) && !string.Equals(title.Trim(), app.Trim(), StringComparison.OrdinalIgnoreCase)
             ? $"\nWindow title (untrusted): {Quote(title, 100)}"
             : "";
-        return $"App: {Clean(app)}{titleLine}{nativeLine}\nTargets:\n{(list.Length == 0 ? "(none)" : list)}{customInstr}{mem}{todoLine}{connLine}{book}{before}{side}{past}{seen}{clipLine}{places}{image}{timeLine}{langLine}\nPictures: {(pictures ? "on" : "off")}{(pointing.Length == 0 ? "" : "\n" + pointing)}{(openMic ? Mic(platform) : "")}\nRequest: {Clean(request, 1200)}";
+        return $"App: {Clean(app)}{titleLine}{nativeLine}\nTargets:\n{(list.Length == 0 ? "(none)" : list)}{customInstr}{mem}{todoLine}{connLine}{monLine}{wfLine}{book}{before}{side}{past}{seen}{clipLine}{places}{image}{timeLine}{langLine}\nPictures: {(pictures ? "on" : "off")}{(pointing.Length == 0 ? "" : "\n" + pointing)}{(openMic ? Mic(platform) : "")}\nRequest: {Clean(request, 1200)}";
     }
 
     internal static string Mic(Platform platform) => platform switch
