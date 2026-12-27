@@ -513,7 +513,8 @@ internal static class SpeechSetup
     private static bool IsProtectedAuxFolder(string name) =>
         string.Equals(name, "vad", StringComparison.OrdinalIgnoreCase)
         || string.Equals(name, "kws", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(name, "tts", StringComparison.OrdinalIgnoreCase);
+        || string.Equals(name, "tts", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "speaker", StringComparison.OrdinalIgnoreCase);
 
     private static long DirBytes(string path)
     {
@@ -531,7 +532,37 @@ internal static class SpeechSetup
     public static string RuntimeMessage =>
         string.Format(RuntimeText, RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64");
 
-    // ---- Optional lightweight auxiliary packs (TenVad + KWS Wake Pack, Piper offline neural TTS) ----------------
+    // ---- Optional lightweight auxiliary packs (TenVad + KWS, Piper TTS, Kokoro-82M INT8, Speaker Embeddings) --
+
+    /// <summary>
+    /// Kokoro-82M INT8 English TTS (~103 MB, official sherpa-onnx tts-models release).
+    /// Includes iconic British voices (bm_george, bm_lewis, bf_emma, bf_isabella) with zero API keys.
+    /// </summary>
+    public static readonly AuxiliaryModel KokoroEnModel = new(
+        "kokoro-int8-en-v0_19",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-en-v0_19.tar.bz2",
+        103_248_205,
+        "c9f0dd393615805b0bab050c340834d5e684e732aec91c0e860cd30e982c08bd",
+        Archive: true,
+        ArchiveRoot: "kokoro-int8-en-v0_19",
+        TargetSubfolder: Path.Combine("tts", "kokoro-en"),
+        Files: new[] { "model.int8.onnx", "voices.bin", "tokens.txt" },
+        AllowSubfolder: "espeak-ng-data");
+
+    /// <summary>
+    /// 3D-Speaker ERes2Net VoxCeleb 16 kHz speaker embedding model (~26 MB, official sherpa-onnx speaker-recongition-models release).
+    /// Powers Owner Voiceprint Biometrics ("Voice Lock") and Multi-Speaker Meeting Diarization locally.
+    /// </summary>
+    public static readonly AuxiliaryModel SpeakerEmbeddingModel = new(
+        "3dspeaker-eres2net-en-voxceleb",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx",
+        26_485_264,
+        "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee",
+        Archive: false,
+        ArchiveRoot: "",
+        TargetSubfolder: "speaker",
+        Files: new[] { "3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx" },
+        AllowSubfolder: null);
 
     private static readonly object auxGate = new();
     private static bool auxBusy;
@@ -553,6 +584,8 @@ internal static class SpeechSetup
 
     public static bool WakePackInstalled => TenVadInstalled && KwsInstalled;
     public static bool PiperPackInstalled => PiperTts.EnInstalled && PiperTts.UkInstalled;
+    public static bool KokoroInstalled => PiperTts.KokoroInstalled;
+    public static bool SpeakerModelInstalled => VoiceBiometrics.ModelInstalled;
 
     public static async Task InstallWakePackAsync(IProgress<string>? status, CancellationToken token)
     {
@@ -614,45 +647,142 @@ internal static class SpeechSetup
         }
     }
 
+    public static async Task InstallKokoroPackAsync(IProgress<string>? status, CancellationToken token)
+    {
+        lock (auxGate)
+        {
+            if (auxBusy) throw new DiveError("Another pack download is already running.");
+            auxBusy = true;
+        }
+        try
+        {
+            if (!PiperTts.KokoroInstalled)
+            {
+                status?.Report($"Downloading Kokoro-82M INT8 British Butler ({KokoroEnModel.SizeText})...");
+                await DownloadAuxiliaryAsync(KokoroEnModel, status, token).ConfigureAwait(false);
+            }
+            status?.Report("Kokoro-82M neural voice ready!");
+            Raise();
+        }
+        finally
+        {
+            lock (auxGate) auxBusy = false;
+            Raise();
+        }
+    }
+
+    public static async Task InstallSpeakerModelAsync(IProgress<string>? status, CancellationToken token)
+    {
+        lock (auxGate)
+        {
+            if (auxBusy) throw new DiveError("Another pack download is already running.");
+            auxBusy = true;
+        }
+        try
+        {
+            if (!VoiceBiometrics.ModelInstalled)
+            {
+                status?.Report($"Downloading Speaker Voiceprint ONNX ({SpeakerEmbeddingModel.SizeText})...");
+                await DownloadAuxiliaryAsync(SpeakerEmbeddingModel, status, token).ConfigureAwait(false);
+            }
+            status?.Report("Voiceprint & diarization model ready!");
+            Raise();
+        }
+        finally
+        {
+            lock (auxGate) auxBusy = false;
+            Raise();
+        }
+    }
+
     private static async Task DownloadAuxiliaryAsync(AuxiliaryModel m, IProgress<string>? status, CancellationToken token)
     {
         m = await ResolveLiveAuxiliaryAsync(m, token).ConfigureAwait(false);
         Directory.CreateDirectory(ModelsFolder);
         var targetDir = Path.Combine(ModelsFolder, m.TargetSubfolder);
         var tempFile = Path.Combine(ModelsFolder, m.Id + (m.Archive ? ".tar.bz2" : ".bin") + ".part");
+        var deleteTemp = false;
         try
         {
-            using (var req = new HttpRequestMessage(HttpMethod.Get, m.Url))
-            using (var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
+            var have = SpeechModels.ResumeFrom(File.Exists(tempFile) ? new FileInfo(tempFile).Length : 0, m.Size);
+            if (have < m.Size)
             {
-                resp.EnsureSuccessStatusCode();
-                await using var input = await resp.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-                await using var output = new FileStream(tempFile, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 18, true);
-                var buf = new byte[1 << 16];
-                long got = 0; int lastPct = -1; int read;
-                while ((read = await input.ReadAsync(buf, token).ConfigureAwait(false)) > 0)
+                using var req = new HttpRequestMessage(HttpMethod.Get, m.Url);
+                if (have > 0) req.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(have, null);
+                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                var next = have == 0
+                    ? resp.StatusCode == HttpStatusCode.OK ? SpeechModels.Next.Restart : SpeechModels.Next.Fail
+                    : SpeechModels.AfterRange((int)resp.StatusCode, have, resp.Content.Headers.ContentRange?.From, have, m.Size);
+                switch (next)
                 {
-                    await output.WriteAsync(buf.AsMemory(0, read), token).ConfigureAwait(false);
-                    got += read;
-                    var pct = (int)(100 * got / Math.Max(1, m.Size));
-                    if (pct != lastPct && (pct % 5 == 0 || pct == 100))
+                    case SpeechModels.Next.Complete:
+                        have = m.Size;
+                        break;
+                    case SpeechModels.Next.Fail:
+                        throw new HttpRequestException($"Auxiliary model download answered {(int)resp.StatusCode}.");
+                    case SpeechModels.Next.Restart:
+                        have = 0;
+                        break;
+                }
+
+                if (have < m.Size)
+                {
+                    await using var input = await resp.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                    await using var output = new FileStream(
+                        tempFile,
+                        have == 0 ? FileMode.Create : FileMode.Append,
+                        FileAccess.Write,
+                        FileShare.None,
+                        1 << 18,
+                        true);
+                    var buf = new byte[1 << 16];
+                    long got = have;
+                    int lastPct = -1;
+                    while (true)
                     {
-                        lastPct = pct;
-                        status?.Report($"{m.Id}: {pct}%");
+                        using var stall = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        stall.CancelAfter(TimeSpan.FromSeconds(60));
+                        int read;
+                        try { read = await input.ReadAsync(buf, stall.Token).ConfigureAwait(false); }
+                        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                        {
+                            throw new HttpRequestException($"Download stalled for {m.Id}; retry to resume.");
+                        }
+                        if (read == 0) break;
+                        await output.WriteAsync(buf.AsMemory(0, read), token).ConfigureAwait(false);
+                        got += read;
+                        if (got > m.Size)
+                        {
+                            deleteTemp = true;
+                            throw new DiveError($"Download exceeded expected size for {m.Id}.");
+                        }
+                        var pct = (int)(100 * got / Math.Max(1, m.Size));
+                        if (pct != lastPct && (pct % 5 == 0 || pct == 100))
+                        {
+                            lastPct = pct;
+                            status?.Report($"{m.Id}: {pct}%");
+                        }
                     }
                 }
             }
 
             var info = new FileInfo(tempFile);
             if (info.Length != m.Size)
+            {
+                deleteTemp = true;
                 throw new DiveError($"Download size mismatch for {m.Id} ({info.Length} vs {m.Size}).");
+            }
 
             if (!string.IsNullOrEmpty(m.Sha256))
             {
+                status?.Report($"Verifying {m.Id}...");
                 await using var fs = File.OpenRead(tempFile);
                 var hex = Convert.ToHexString(await SHA256.HashDataAsync(fs, token).ConfigureAwait(false));
                 if (!string.Equals(hex, m.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    deleteTemp = true;
                     throw new DiveError($"SHA-256 mismatch for {m.Id}.");
+                }
             }
 
             if (!m.Archive)
@@ -692,15 +822,22 @@ internal static class SpeechSetup
 
             foreach (var required in m.Files)
                 if (!File.Exists(Path.Combine(unpackDir, required)))
+                {
+                    deleteTemp = true;
                     throw new DiveError($"Archive for {m.Id} is missing {required}.");
+                }
 
             Directory.CreateDirectory(Path.GetDirectoryName(targetDir)!);
             if (Directory.Exists(targetDir)) Directory.Delete(targetDir, true);
             Directory.Move(unpackDir, targetDir);
+            deleteTemp = true;
         }
         finally
         {
-            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            if (deleteTemp)
+            {
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            }
         }
     }
 

@@ -18,12 +18,12 @@ import Foundation
     }
     /// Show the offer: Apple silicon, nothing installed yet.
     var needed: Bool { Self.supported && !Parakeet.installed }
-    static let intel = "This Mac has an Intel chip, so OsmoDive uses Apple's speech recognition. The better speech model needs Apple silicon."
+    static let intel = "This Mac has an Intel chip, so JARVIS uses Apple's speech recognition. The better speech model needs Apple silicon."
 
     /// `done` runs on the main actor after a good install.
     func start(script: String? = Bundle.main.path(forResource: "setup-speech", ofType: nil), done: @escaping () -> Void) {
         guard Self.supported, process == nil else { return }
-        guard let script else { Usage.setup("speech", "failed", kind: "installer_missing"); return state = .failed("The installer is missing from this copy of OsmoDive. Reinstall the app.") }
+        guard let script else { Usage.setup("speech", "failed", kind: "installer_missing"); return state = .failed("The installer is missing from this copy of JARVIS. Reinstall the app.") }
         let p = Process(), out = Pipe()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = [script]

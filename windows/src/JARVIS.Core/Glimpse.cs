@@ -45,7 +45,8 @@ public sealed class Glimpse
         return new PointD(Area.MinX + (x + 0.5) * Area.Width / Width, Area.MinY + (y + 0.5) * Area.Height / Height);
     }
 
-    public string Base64 => Convert.ToBase64String(Jpeg);
+    private string? cachedBase64;
+    public string Base64 => cachedBase64 ??= Convert.ToBase64String(Jpeg);
     public string Link => "data:image/jpeg;base64," + Base64;
 }
 

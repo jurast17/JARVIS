@@ -74,8 +74,12 @@ public static class BackgroundTaskClassifier
         @"(?i)\b(click|tap|double[- ]?click|right[- ]?click|draw|paint|sketch|highlight|circle|underline|annotate|drag|scroll|zoom|watch\s+this|watch\s+my|record\s+workflow|record\s+routine|play\s+game|move\s+cursor|press\s+key|hold\s+key|type\s+into|open\s+on\s+screen)\b|намалюй|клікн|натисн|підсвіт|обвед|підкресл|прокрут|запиши\s+сценарій",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+    private static readonly Regex NeverBgRx = new(
+        @"(?i)\b(undo\s+(?:last|previous|that|file|rename|organize|jarvis)|revert\s+(?:last|previous|file|rename|organize|change)|rollback)\b|скасуй\s+(?:останн|переймен|організ|дію)|відкоти",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
     private static readonly Regex BgIntentRx = new(
-        @"(?i)\b(weather|forecast|temperature|rain|lookup|search\s+the\s+web|google\s+for|fetch\s+https?://|knowledge|rag|search\s+my\s+(documents|notes|files|vault)|clipboard\s+(history|list|search)|git\s+(status|diff|log)|folder\s+summary|find\s+duplicates|duplicate\s+files|organize\s+(my\s+)?(downloads|desktop|folder)|bulk\s+rename|zip\s+(up|folder|create)|compress\s+video|convert\s+video|reframe\s+video|cut\s+silence|ffmpeg|docx|xlsx|pptx|spreadsheet|gmail|email|inbox|calendar|meeting|telegram|notion|youtube\s+transcript|google\s+drive|github|undo\s+(last|revert)|background\s+browser|headless\s+browser)\b|погода|прогноз\s+погоди|пошукай\s+у\s+файлах|знайди\s+дублікат|організуй\s+завантаження|статус\s+git|історі[яю]\s+буфера|пошт|календар|телеграм|скасуй\s+останню\s+зміну",
+        @"(?i)\b(weather|forecast|temperature|rain|lookup|search\s+the\s+web|google\s+for|fetch\s+https?://|knowledge|rag|search\s+my\s+(documents|notes|files|vault)|clipboard\s+(history|list|search)|git\s+(status|diff|log)|folder\s+summary|find\s+duplicates|duplicate\s+files|organize\s+(my\s+)?(downloads|desktop|folder)|bulk\s+rename|zip\s+(up|folder|create)|compress\s+video|convert\s+video|reframe\s+video|cut\s+silence|ffmpeg|docx|xlsx|pptx|spreadsheet|gmail|email|inbox|calendar|meeting|telegram|notion|youtube\s+transcript|google\s+drive|github|background\s+browser|headless\s+browser)\b|погода|прогноз\s+погоди|пошукай\s+у\s+файлах|знайди\s+дублікат|організуй\s+завантаження|статус\s+git|історі[яю]\s+буфера|пошт|календар|телеграм",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public static bool IsExplicitBackground(string? request) =>
@@ -84,6 +88,7 @@ public static class BackgroundTaskClassifier
     public static bool CanRunInBackground(string? request)
     {
         if (string.IsNullOrWhiteSpace(request)) return false;
+        if (NeverBgRx.IsMatch(request)) return false;
         var hasGui = ForegroundGuiRx.IsMatch(request);
         if (hasGui) return false;
         if (IsExplicitBackground(request)) return true;
@@ -198,6 +203,91 @@ public sealed class MissionTracker
             }
         }
     }
+
+    /// <summary>
+    /// Advances the checklist when an action step executes (covering both <see cref="Step.AppTool"/>
+    /// and mutating GUI/connector steps) while skipping passive observation/meta steps.
+    /// </summary>
+    public bool AdvanceByStep(int id, Step? step)
+    {
+        if (step is null || !IsChecklistAdvancingStep(step)) return false;
+        lock (gate)
+        {
+            if (!active.TryGetValue(id, out var m) || m.Checklist.Count == 0) return false;
+            var activeIdx = m.Checklist.FindIndex(s => s.State == MissionStepState.Active);
+            if (activeIdx >= 0)
+            {
+                m.Checklist[activeIdx] = m.Checklist[activeIdx] with { State = MissionStepState.Done };
+                if (activeIdx + 1 < m.Checklist.Count)
+                    m.Checklist[activeIdx + 1] = m.Checklist[activeIdx + 1] with { State = MissionStepState.Active };
+                version++;
+                return true;
+            }
+            var pendingIdx = m.Checklist.FindIndex(s => s.State == MissionStepState.Pending);
+            if (pendingIdx >= 0)
+            {
+                m.Checklist[pendingIdx] = m.Checklist[pendingIdx] with { State = MissionStepState.Active };
+                version++;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Returns a compact single-line summary of the active checklist for <paramref name="missionId"/>
+    /// (or the active foreground mission when omitted) suitable for feeding back into <see cref="Prompt.Turn"/>.
+    /// </summary>
+    public string? ToPromptSummary(int? missionId = null)
+    {
+        lock (gate)
+        {
+            MissionEntry? m = null;
+            if (missionId is { } id)
+            {
+                active.TryGetValue(id, out m);
+            }
+            else
+            {
+                m = active.Values
+                    .Where(x => x.Lane == MissionLane.Foreground && x.Checklist.Count > 0)
+                    .OrderByDescending(x => x.StartedUtc)
+                    .FirstOrDefault()
+                    ?? active.Values
+                        .Where(x => x.Checklist.Count > 0)
+                        .OrderBy(x => x.Lane)
+                        .ThenByDescending(x => x.StartedUtc)
+                        .FirstOrDefault();
+            }
+
+            if (m is null || m.Checklist.Count == 0) return null;
+
+            int done = m.Checklist.Count(s => s.State == MissionStepState.Done);
+            var items = m.Checklist.Select(s =>
+            {
+                var tag = s.State switch
+                {
+                    MissionStepState.Done => "done",
+                    MissionStepState.Active => "ACTIVE",
+                    MissionStepState.Failed => "failed",
+                    _ => "pending",
+                };
+                return $"[{tag}] {Core.Text.Prefix(s.Label, 48)}";
+            });
+            return $"Mission checklist ({done}/{m.Checklist.Count}): {string.Join("; ", items)}";
+        }
+    }
+
+    private static bool IsChecklistAdvancingStep(Step step) => step switch
+    {
+        Step.AppTool or Step.Mcp or Step.Click or Step.Type or Step.Key or Step.Point or Step.RightPoint
+            or Step.DoublePoint or Step.Drag or Step.Stroke or Step.ModDrag or Step.SetSlider
+            or Step.Open or Step.OpenBackground or Step.Web or Step.Window or Step.SystemControl
+            or Step.Weather or Step.Lookup or Step.Fetch or Step.Timer or Step.Schedule or Step.Unschedule
+            or Step.Todo or Step.Widget or Step.Sketch or Step.Annotate or Step.HighlightBox
+            or Step.HighlightTarget or Step.ScreenText or Step.HoldKey or Step.HoldMouse => true,
+        _ => false,
+    };
 
     public void SetState(int id, MissionState state, string? statusLine = null)
     {

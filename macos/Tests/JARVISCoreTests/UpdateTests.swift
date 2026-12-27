@@ -52,7 +52,7 @@ private let sample = """
 }
 
 @Test func quotesPathsForTheShell() {
-    #expect(Updates.quoted("/Users/a b/osmodive") == "'/Users/a b/osmodive'")
+    #expect(Updates.quoted("/Users/a b/jarvis") == "'/Users/a b/jarvis'")
     #expect(Updates.quoted("/tmp/it's") == "'/tmp/it'\\''s'")
 }
 

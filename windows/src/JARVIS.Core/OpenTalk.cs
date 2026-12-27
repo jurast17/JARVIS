@@ -5,6 +5,8 @@ namespace JARVIS.Core;
 
 public enum OpenTalkKind { Ignore, Stop, Off, Request }
 
+public enum ConfirmationAnswer { None, Approve, Deny, NeedExplicit }
+
 /// <summary>What to do with words from the always-on microphone, before any model sees them.</summary>
 public static class OpenTalk
 {
@@ -16,6 +18,25 @@ public static class OpenTalk
         "стоп", "зупинись", "зупини", "зачекай", "тихо", "скасуй", "відміна", "відміни", "досить" };
     private static readonly HashSet<string> Offs = new() { "stop listening", "go to sleep", "hands free off", "turn off hands free", "turn hands free off", "dive stop listening", "osmo dive stop listening", "jarvis stop listening", "stop hands free",
         "вимкни прослуховування", "не слухай", "перестань слухати", "джарвіс не слухай", "джарвіс стоп прослуховування" };
+    private static readonly HashSet<string> ConfirmExplicitApproves = new()
+    {
+        "confirm", "confirmed", "confirm it", "confirm that", "yes confirm",
+        "approve", "approved", "approve it", "approve that", "yes approve",
+        "підтверджую", "так підтверджую", "підтвердити",
+    };
+    private static readonly HashSet<string> ConfirmApproves = new()
+    {
+        "yes", "yeah", "yep", "sure", "ok", "okay", "go ahead", "do it",
+        "yes please", "yes do it", "yes go ahead", "ok do it", "okay do it", "sure do it",
+        "так", "да", "добре", "давай", "виконуй", "ок", "окей",
+        "так давай", "так виконуй", "так добре", "да давай",
+    };
+    private static readonly HashSet<string> ConfirmDenies = new()
+    {
+        "no", "nope", "no thanks", "cancel", "cancel that", "stop", "stop it", "stop that",
+        "abort", "don t", "do not", "don t do it", "do not do it", "never mind", "nevermind",
+        "ні", "скасуй", "не треба", "стоп", "відміна", "відміни", "не роби", "ні не треба",
+    };
     /// <summary>Ending on one of these means the owner is only drawing breath.</summary>
     private static readonly HashSet<string> Unfinished = new() { "and", "then", "the", "a", "an", "to", "for", "of", "in", "on", "with", "my", "or", "um", "uh", "so", "also", "called", "from", "at", "into", "because", "but", "that",
         "і", "та", "або", "але", "щоб", "бо", "на", "в", "у", "до", "про", "для", "з", "із", "чи", "коли", "якщо" };
@@ -78,4 +99,39 @@ public static class OpenTalk
     /// <summary>An open microphone hears other people and videos, so it can refuse a risky step but never approve one.</summary>
     public static bool Refuses(string text) =>
         new[] { "no", "nope", "no thanks", "don t", "cancel", "ні", "скасуй", "не треба" }.Contains(Key(text)) || Kind(text) == OpenTalkKind.Stop;
+
+    /// <summary>
+    /// Classifies a spoken response while a confirmation prompt is awaiting approval/denial (EN + UA).
+    /// Denials are ALWAYS accepted immediately. When <paramref name="ambientAudioActive"/> is true and
+    /// <paramref name="ownerVerified"/> is false, bare affirmations ("yes"/"так"/"ok") return
+    /// <see cref="ConfirmationAnswer.NeedExplicit"/> and require either a wake-word prefix ("Jarvis yes" / "Джарвіс так")
+    /// or an explicit confirmation word ("confirm" / "approve" / "підтверджую").
+    /// </summary>
+    public static ConfirmationAnswer MatchConfirmation(string text, bool ambientAudioActive, bool ownerVerified)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return ConfirmationAnswer.None;
+
+        var direct = Direct(text);
+        var hasWakePrefix = direct is not null;
+        var check = direct ?? text;
+        var key = Key(check);
+        if (key.Length == 0) return ConfirmationAnswer.None;
+
+        // Denials are ALWAYS accepted immediately regardless of ambient audio or voiceprint verification.
+        if (ConfirmDenies.Contains(key) || Kind(check) == OpenTalkKind.Stop)
+            return ConfirmationAnswer.Deny;
+
+        // Explicit confirmation words ("confirm", "approve", "підтверджую") pass even under ambient audio.
+        if (ConfirmExplicitApproves.Contains(key))
+            return ConfirmationAnswer.Approve;
+
+        if (ConfirmApproves.Contains(key))
+        {
+            if (ambientAudioActive && !ownerVerified && !hasWakePrefix)
+                return ConfirmationAnswer.NeedExplicit;
+            return ConfirmationAnswer.Approve;
+        }
+
+        return ConfirmationAnswer.None;
+    }
 }

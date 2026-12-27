@@ -491,4 +491,36 @@ public class AntigravityTests
         Assert.DoesNotContain("gemini-4-hydrogen-low", fastChain);
         Assert.Contains("gemini-helium-low", fastChain);
     }
+
+    [Fact]
+    public void RotateIfHeavyNeverThrashesZeroPictureTextSessionsAndHeadlessLiteUsesSeparateAgentFile()
+    {
+        // P0 #9: maxPictures <= 0 must NEVER force-rotate a 0-picture text session.
+        Assert.False(AntigravitySession.ShouldRotate(stale: false, pictureCount: 0, maxPictures: 0, turns: 5));
+        Assert.False(AntigravitySession.ShouldRotate(stale: false, pictureCount: 0, maxPictures: -1, turns: 5));
+        Assert.False(AntigravitySession.ShouldRotate(stale: false, pictureCount: 0, maxPictures: 4, turns: 5));
+        Assert.False(AntigravitySession.ShouldRotate(stale: false, pictureCount: 3, maxPictures: 4, turns: 5));
+        // Rotates when pictures exist and exceed cap (or maxPictures <= 0 with pictureCount > 0), or stale, or turns >= MaxTurns.
+        Assert.True(AntigravitySession.ShouldRotate(stale: false, pictureCount: 1, maxPictures: 0, turns: 5));
+        Assert.True(AntigravitySession.ShouldRotate(stale: false, pictureCount: 4, maxPictures: 4, turns: 5));
+        Assert.True(AntigravitySession.ShouldRotate(stale: true, pictureCount: 0, maxPictures: 4, turns: 1));
+        Assert.True(AntigravitySession.ShouldRotate(stale: false, pictureCount: 0, maxPictures: 4, turns: AntigravitySession.MaxTurns));
+
+        // HeadlessLite writes jarvis-lite.md without overwriting jarvis-brain.md.
+        var dir = Path.Combine(Path.GetTempPath(), "jarvis-lite-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var (mainAgent, _) = AntigravitySession.WriteRuntimeFiles(dir, "Main desktop agent");
+            var (liteAgent, _) = AntigravitySession.WriteRuntimeFiles(dir, Prompt.HeadlessLiteSystem, AntigravitySession.HeadlessAgentName);
+            Assert.NotEqual(mainAgent, liteAgent);
+            Assert.Contains("name: jarvis-brain", File.ReadAllText(mainAgent));
+            Assert.Contains("Main desktop agent", File.ReadAllText(mainAgent));
+            Assert.Contains("name: jarvis-lite", File.ReadAllText(liteAgent));
+            Assert.Contains("Headless Text Engine", File.ReadAllText(liteAgent));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
 }

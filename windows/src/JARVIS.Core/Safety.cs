@@ -62,6 +62,22 @@ public static class Safety
     private static readonly Regex UnsafeJsx = new(
         @"(?i)(app\.system\s*\(|\bexternalobject\b|\bbridgetalk\b|\bsocket\s*\(|\.execute\s*\(|\bfile\s*\([^)]*\)\s*\.\s*remove\b|\bpowershell\b|\bcmd\.exe\b|\bwscript\b|\bcscript\b)", O);
 
+    private static readonly Regex ConnectorIdRx = new(@"\A[a-zA-Z0-9_-]{1,40}\z", O | RegexOptions.Compiled);
+
+    /// <summary>Strict allowlist for connector/plugin IDs passed to CLI tools (prevents OS command injection).</summary>
+    public static bool ValidateConnectorId(string? id) =>
+        !string.IsNullOrEmpty(id) && ConnectorIdRx.IsMatch(id);
+
+    private static string ExtractArg(string args, string key)
+    {
+        if (string.IsNullOrWhiteSpace(args)) return "";
+        var m = Regex.Match(args, $@"(?i)(?:^|\s){Regex.Escape(key)}\s*=\s*(?:""([^""]*)""|'([^']*)'|(\S+))", O);
+        if (!m.Success) return "";
+        if (m.Groups[1].Success) return m.Groups[1].Value;
+        if (m.Groups[2].Success) return m.Groups[2].Value;
+        return m.Groups[3].Value;
+    }
+
     /// <summary>Apps that hold passwords. A picture of one is never taken.</summary>
     public static bool IsPasswordApp(string nameOrExe) => PasswordApps.IsMatch(nameOrExe);
 
@@ -271,9 +287,37 @@ public static class Safety
                     return new Verdict.Confirm($"Run {Shown(at.Domain)} {Shown(at.Action)}: “{Shown(Core.Text.Prefix(at.Args, 60))}”?");
                 if (at.Domain == "jarvis")
                 {
-                    if (at.Action == "set" && Regex.IsMatch(at.Args, @"(?i)\basks\s*=\s*(false|0|off|no)\b", O))
-                        return new Verdict.Confirm("Turn off JARVIS safety confirmations?");
-                    if (at.Action is "status" or "set" or "open_settings" or "action")
+                    if (at.Action == "set")
+                    {
+                        if (Regex.IsMatch(at.Args, @"(?i)(?:^|\s)asks\s*=\s*['""]?(false|0|off|no)['""]?(?=\s|$)", O))
+                            return new Verdict.Confirm("Turn off JARVIS safety confirmations?");
+                        if (Regex.IsMatch(at.Args, @"(?i)(?:^|\s)remote_web\s*=\s*['""]?(true|1|on|yes)['""]?(?=\s|$)", O))
+                            return new Verdict.Confirm("Enable JARVIS Remote Phone Web server?");
+                        if (Regex.IsMatch(at.Args, @"(?i)(?:^|\s)timeline\s*=\s*['""]?(true|1|on|yes)['""]?(?=\s|$)", O))
+                            return new Verdict.Confirm("Enable JARVIS local visual activity timeline?");
+                        return new Verdict.Allow();
+                    }
+                    if (at.Action == "action")
+                    {
+                        var actionName = ExtractArg(at.Args, "name").Trim().ToLowerInvariant();
+                        if (actionName == "undo_last")
+                            return new Verdict.Confirm("Undo the last JARVIS file operation?");
+                        if (actionName == "auth_connector")
+                        {
+                            var connectorId = ExtractArg(at.Args, "connector");
+                            if (!ValidateConnectorId(connectorId))
+                                return new Verdict.Deny($"Invalid connector ID '{Shown(Core.Text.Prefix(connectorId, 40))}'. Allowed characters: letters, digits, '_' and '-' (1-40 chars).");
+                            return new Verdict.Confirm($"Open OAuth sign-in for connector '{Shown(connectorId)}'?");
+                        }
+                        if (Regex.IsMatch(at.Args, @"(?i)(?:^|\s)connector\s*=", O))
+                        {
+                            var connectorId = ExtractArg(at.Args, "connector");
+                            if (!ValidateConnectorId(connectorId))
+                                return new Verdict.Deny($"Invalid connector ID '{Shown(Core.Text.Prefix(connectorId, 40))}'.");
+                        }
+                        return new Verdict.Allow();
+                    }
+                    if (at.Action is "status" or "open_settings")
                         return new Verdict.Allow();
                     return new Verdict.Confirm($"Run JARVIS action {Shown(at.Action)}?");
                 }

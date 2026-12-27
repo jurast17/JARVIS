@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using System.Text.Json;
 using JARVIS.Core;
 
 namespace JARVIS.App;
@@ -45,10 +46,89 @@ internal sealed class Apps
         ["файндер"] = "finder", ["фіндер"] = "finder",
     };
 
-    /// <summary>Re-scans WacOS Dock, Taskbar, WacOS apps, Start menu, Desktop, AppsFolder, and App Paths on a fresh STA thread.</summary>
-    public void Refresh()
+    private static readonly string CachePath = Path.Combine(Settings.LocalFolder, "apps-cache.json");
+    private static readonly JsonSerializerOptions CacheJson = new() { WriteIndented = false };
+    private const int CacheVersion = 1;
+
+    private sealed record AppsCacheDto(
+        int Version,
+        DateTimeOffset SavedUtc,
+        Dictionary<string, AppEntry> Index,
+        List<string> Names,
+        List<string> PinnedKeys);
+
+    /// <summary>Loads the warm disk cache (&lt;2 ms) so Engine can boot <c>agy acp</c> immediately while refreshing apps in background.</summary>
+    public static Apps? TryLoadCached()
     {
-        var fresh = LoadAsync().GetAwaiter().GetResult();
+        try
+        {
+            if (!File.Exists(CachePath)) return null;
+            var raw = File.ReadAllText(CachePath);
+            var dto = JsonSerializer.Deserialize<AppsCacheDto>(raw, CacheJson);
+            if (dto is null || dto.Version != CacheVersion || dto.Index is null || dto.Index.Count == 0)
+                return null;
+            if (DateTimeOffset.UtcNow - dto.SavedUtc > TimeSpan.FromDays(7))
+                return null;
+
+            var apps = new Apps();
+            foreach (var (k, v) in dto.Index)
+            {
+                if (string.IsNullOrWhiteSpace(k) || v is null) continue;
+                apps.index[k] = v;
+                var flat = k.Replace(" ", "");
+                if (flat.Length > 0 && !apps.collapsed.ContainsKey(flat))
+                    apps.collapsed[flat] = v;
+            }
+            if (dto.PinnedKeys is not null)
+            {
+                foreach (var pk in dto.PinnedKeys)
+                    if (!string.IsNullOrWhiteSpace(pk)) apps.pinnedKeys.Add(pk);
+            }
+            if (dto.Names is not null)
+            {
+                foreach (var n in dto.Names)
+                    if (!string.IsNullOrWhiteSpace(n)) apps.Names.Add(n);
+            }
+            apps.StartDockWatcher();
+            return apps;
+        }
+        catch (Exception e)
+        {
+            Native.Log("apps cache load", e);
+            return null;
+        }
+    }
+
+    private void SaveCache()
+    {
+        try
+        {
+            AppsCacheDto dto;
+            lock (index)
+            {
+                dto = new AppsCacheDto(
+                    CacheVersion,
+                    DateTimeOffset.UtcNow,
+                    new Dictionary<string, AppEntry>(index),
+                    Names.ToList(),
+                    pinnedKeys.ToList());
+            }
+            var dir = Path.GetDirectoryName(CachePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var tmp = CachePath + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(dto, CacheJson), new UTF8Encoding(false));
+            File.Move(tmp, CachePath, true);
+        }
+        catch (Exception e) { Native.Log("apps cache save", e); }
+    }
+
+    /// <summary>Re-scans WacOS Dock, Taskbar, WacOS apps, Start menu, Desktop, AppsFolder, and App Paths on a fresh STA thread.</summary>
+    public void Refresh() => RefreshAsync().GetAwaiter().GetResult();
+
+    /// <summary>Async non-blocking full re-scan updating this index and refreshing <c>apps-cache.json</c>.</summary>
+    public async Task RefreshAsync()
+    {
+        var fresh = await LoadAsync().ConfigureAwait(false);
         lock (index)
         {
             index.Clear();
@@ -60,6 +140,7 @@ internal sealed class Apps
             foreach (var k in fresh.pinnedKeys) pinnedKeys.Add(k);
             Names.AddRange(fresh.Names);
         }
+        SaveCache();
     }
 
     /// <summary>Builds the index. Shell calls are made on one STA thread, the way the shell expects.</summary>
@@ -161,6 +242,7 @@ internal sealed class Apps
             var flat = k.Replace(" ", "");
             if (flat.Length > 0 && !collapsed.ContainsKey(flat)) collapsed[flat] = v;
         }
+        SaveCache();
         StartDockWatcher();
     }
 

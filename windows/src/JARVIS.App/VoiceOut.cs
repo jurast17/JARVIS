@@ -8,23 +8,26 @@ namespace JARVIS.App;
 
 /// <summary>
 /// Toggleable spoken replies for J.A.R.V.I.S. (zero API keys, zero downloads).
-/// Streams Edge neural MP3 chunks into a live WASAPI playback buffer for low-latency TTFA,
-/// queues back-to-back sentences sequentially without cutting off in-flight audio,
-/// supports instant barge-in via <see cref="Stop"/>, supports English and Ukrainian neural voices,
-/// and falls back cleanly to buffered Edge-TTS or Windows OneCore offline automatically.
+/// Streams Kokoro-82M / Piper local neural float32 PCM chunks AND Edge neural MP3 chunks into a live
+/// low-latency WASAPI playback buffer (25 ms device / 60 ms prebuffer), queues back-to-back sentences and
+/// streamed LLM clauses sequentially without cutting off in-flight audio, supports instant lock-free barge-in
+/// via <see cref="Stop"/> (without disposing loaded ONNX models), routes Cyrillic Ukrainian speech cleanly,
+/// and falls back to buffered Edge-TTS / Piper / Windows OneCore offline automatically.
 /// Raises <see cref="SpeechStarted"/> so <see cref="Core.SelfEcho"/> tracks spoken text for echo filtering.
 /// </summary>
 internal sealed class VoiceOut : IDisposable
 {
-    private const int WasapiLatencyMs = 35;
-    private const int StreamPrebufferMs = 120;
+    private const int WasapiLatencyMs = 25;
+    private const int StreamPrebufferMs = 60;
     private const int PostSpeechTailMs = 60;
+    private const long ClauseDedupeWindowMs = 5_000;
 
     public event Action<bool>? SpeakingChanged;
     public event Action<string>? SpeechStarted;
 
     private readonly object gate = new();
     private readonly Queue<string> queue = new();
+    private readonly Queue<(string Norm, long Tick)> recentClauses = new();
     private readonly SemaphoreSlim queueSignal = new(0);
     private readonly CancellationTokenSource disposeCts = new();
     private readonly PiperTts piper = new();
@@ -40,6 +43,8 @@ internal sealed class VoiceOut : IDisposable
     public string Voice { get; set; } = EdgeTts.DefaultVoice;
     public string UkrainianVoice { get; set; } = EdgeTts.DefaultUkrainianVoice;
     public string LanguageMode { get; set; } = "auto";
+    public bool KokoroEnabled { get; set; }
+    public string KokoroVoice { get; set; } = PiperTts.DefaultKokoroVoice;
 
     public bool IsSpeaking { get { lock (gate) return speaking; } }
 
@@ -57,6 +62,46 @@ internal sealed class VoiceOut : IDisposable
         queueSignal.Release();
     }
 
+    /// <summary>
+    /// Enqueues a streaming LLM clause onto the sequential playback queue while deduplicating repeated
+    /// or already-queued clauses within the active turn. Shares instant <see cref="Stop"/> barge-in and
+    /// <see cref="SpeechStarted"/> echo tracking cleanly.
+    /// </summary>
+    public void EnqueueClause(string clause)
+    {
+        var clean = (clause ?? "").Trim();
+        if (clean.Length < 2 || Mode == "off") return;
+        var norm = NormalizeClause(clean);
+        if (norm.Length == 0) return;
+
+        var now = Environment.TickCount64;
+        lock (gate)
+        {
+            if (disposed) return;
+            while (recentClauses.Count > 0 && now - recentClauses.Peek().Tick > ClauseDedupeWindowMs)
+                recentClauses.Dequeue();
+
+            foreach (var item in recentClauses)
+            {
+                if (string.Equals(item.Norm, norm, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+
+            recentClauses.Enqueue((norm, now));
+            if (recentClauses.Count > 24) recentClauses.Dequeue();
+
+            queue.Enqueue(clean);
+            workerTask ??= Task.Run(WorkerLoopAsync);
+        }
+        queueSignal.Release();
+    }
+
+    /// <summary>Clears the recent clause deduplication ring at turn boundaries.</summary>
+    public void ResetClauseDedupe()
+    {
+        lock (gate) recentClauses.Clear();
+    }
+
     public void Stop()
     {
         bool wasSpeaking;
@@ -69,6 +114,7 @@ internal sealed class VoiceOut : IDisposable
         {
             wasSpeaking = speaking;
             queue.Clear();
+            recentClauses.Clear();
             toCancel = activeCts;
             activeCts = null;
             activePlayer = player;
@@ -76,11 +122,61 @@ internal sealed class VoiceOut : IDisposable
             speaking = false;
         }
 
+        // Abort native Kokoro/Piper callback immediately without disposing or reloading the ONNX model.
+        piper.CancelActive();
         try { toCancel?.Cancel(); } catch { }
         try { activePlayer?.Stop(); } catch { }
-        try { piper.Dispose(); } catch { }
         AudioMeter.ResetVoice();
         if (wasSpeaking) SpeakingChanged?.Invoke(false);
+    }
+
+    /// <summary>
+    /// Synthesizes full MP3 or WAV audio bytes for remote playback channels (e.g., Wave 2 StarkIntercom).
+    /// Respects current <see cref="Mode"/>, <see cref="KokoroEnabled"/>, <see cref="KokoroVoice"/>,
+    /// and automatic Cyrillic Ukrainian routing.
+    /// </summary>
+    public async Task<byte[]?> SynthesizeAudioBytesAsync(string text, CancellationToken ct = default)
+    {
+        var clean = (text ?? "").Trim();
+        if (clean.Length == 0 || Mode == "off") return null;
+
+        var wantsUk = EdgeTts.HasCyrillic(clean) || LanguageMode == "uk";
+        var pickedVoice = wantsUk
+            ? (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? Voice : UkrainianVoice)
+            : (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? EdgeTts.DefaultVoice : Voice);
+
+        var useKokoroFirst = !wantsUk && PiperTts.KokoroInstalled && (Mode == "kokoro" || KokoroEnabled);
+        if (useKokoroFirst)
+        {
+            var wav = await Task.Run(() => piper.SynthesizeWav(clean, ukrainian: false, preferKokoro: true, kokoroVoice: KokoroVoice, token: ct), ct).ConfigureAwait(false);
+            if (wav is { Length: > 0 }) return wav;
+        }
+
+        if (Mode == "piper")
+        {
+            var wav = await Task.Run(() => piper.SynthesizeWav(clean, wantsUk, preferKokoro: KokoroEnabled, kokoroVoice: KokoroVoice, token: ct), ct).ConfigureAwait(false);
+            if (wav is { Length: > 0 }) return wav;
+        }
+
+        if (Mode is "cloud" or "kokoro")
+        {
+            try
+            {
+                var mp3 = await EdgeTts.SynthesizeAsync(clean, pickedVoice, ct).ConfigureAwait(false);
+                if (mp3.Length > 0) return mp3;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception e) { Native.Log("voice bytes edge", e); }
+        }
+
+        if (PiperTts.AnyInstalled)
+        {
+            var wav = await Task.Run(() => piper.SynthesizeWav(clean, wantsUk, preferKokoro: KokoroEnabled, kokoroVoice: KokoroVoice, token: ct), ct).ConfigureAwait(false);
+            if (wav is { Length: > 0 }) return wav;
+        }
+
+        var winWav = await SynthesizeWindowsAsync(clean, ct).ConfigureAwait(false);
+        return winWav.Length > 0 ? winWav : null;
     }
 
     private async Task WorkerLoopAsync()
@@ -156,23 +252,35 @@ internal sealed class VoiceOut : IDisposable
                 ? (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? Voice : UkrainianVoice)
                 : (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? EdgeTts.DefaultVoice : Voice);
 
-            if (Mode == "piper")
+            // Fast local streaming Kokoro-82M INT8 path for English when enabled (Cyrillic routes to UK Edge/Piper).
+            var wantsKokoroStream = !wantsUk && PiperTts.KokoroInstalled
+                                    && (Mode == "kokoro" || (KokoroEnabled && Mode is "cloud" or "piper"));
+            if (wantsKokoroStream)
             {
-                var piperWav = await Task.Run(() => piper.SynthesizeWav(clean, wantsUk), token).ConfigureAwait(false);
-                if (piperWav is { Length: > 0 })
+                var streamedKokoro = await TrySpeakStreamingLocalAsync(
+                    clean, ukrainian: false, preferKokoro: true, () => started = true, token).ConfigureAwait(false);
+                if (streamedKokoro)
                 {
-                    started = true;
-                    AppLog.Info("voice", $"started mode=piper wav=true bytes={piperWav.Length} uk={wantsUk}");
-                    SpeechStarted?.Invoke(clean);
-                    SetSpeaking(true);
-                    await PlayAsync(piperWav, isMp3: false, token).ConfigureAwait(false);
                     AppLog.Info("voice", "finished");
                     await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
                     return;
                 }
             }
 
-            if (Mode == "cloud")
+            // Local streaming Piper VITS path (EN or Ukrainian).
+            if (Mode == "piper" || (Mode == "kokoro" && wantsUk && PiperTts.UkInstalled))
+            {
+                var streamedLocal = await TrySpeakStreamingLocalAsync(
+                    clean, wantsUk, preferKokoro: KokoroEnabled, () => started = true, token).ConfigureAwait(false);
+                if (streamedLocal)
+                {
+                    AppLog.Info("voice", "finished");
+                    await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            if (Mode is "cloud" or "kokoro")
             {
                 var streamed = await TrySpeakStreamingCloudAsync(clean, pickedVoice, () => started = true, token).ConfigureAwait(false);
                 if (streamed)
@@ -186,7 +294,7 @@ internal sealed class VoiceOut : IDisposable
             byte[]? audio = null;
             bool isMp3 = false;
 
-            if (Mode == "cloud")
+            if (Mode is "cloud" or "kokoro")
             {
                 try
                 {
@@ -200,11 +308,17 @@ internal sealed class VoiceOut : IDisposable
                 }
             }
 
-            // Offline neural Piper VITS fallback before Windows OneCore when cloud TTS is unavailable.
+            // Offline neural Kokoro / Piper streaming fallback before Windows OneCore when cloud TTS is unavailable.
             if ((audio is null || audio.Length == 0) && Mode == "cloud" && PiperTts.AnyInstalled)
             {
-                audio = await Task.Run(() => piper.SynthesizeWav(clean, wantsUk), token).ConfigureAwait(false);
-                isMp3 = false;
+                var streamedOffline = await TrySpeakStreamingLocalAsync(
+                    clean, wantsUk, preferKokoro: KokoroEnabled || PiperTts.KokoroInstalled, () => started = true, token).ConfigureAwait(false);
+                if (streamedOffline)
+                {
+                    AppLog.Info("voice", "finished");
+                    await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
             }
 
             if (audio is null || audio.Length == 0)
@@ -235,6 +349,165 @@ internal sealed class VoiceOut : IDisposable
         catch (Exception e)
         {
             Native.Log("voice out", e);
+        }
+    }
+
+    private async Task<bool> TrySpeakStreamingLocalAsync(
+        string clean,
+        bool ukrainian,
+        bool preferKokoro,
+        Action markStarted,
+        CancellationToken token)
+    {
+        BufferedWaveProvider? buffered = null;
+#pragma warning disable CS0618
+        WasapiOut? outDev = null;
+#pragma warning restore CS0618
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationTokenRegistration cancelReg = default;
+        var playbackStarted = false;
+        var prebufferBytes = 0;
+
+        void StartStreamingPlayback()
+        {
+            if (playbackStarted || buffered is null) return;
+            token.ThrowIfCancellationRequested();
+
+#pragma warning disable CS0618
+            var dev = new WasapiOut(AudioClientShareMode.Shared, WasapiLatencyMs);
+#pragma warning restore CS0618
+            dev.PlaybackStopped += (_, e) =>
+            {
+                if (e.Exception is not null) Native.Log("voice local playback stopped", e.Exception);
+                done.TrySetResult();
+            };
+
+            lock (gate)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    dev.Dispose();
+                    throw new OperationCanceledException(token);
+                }
+                player = dev;
+            }
+            outDev = dev;
+
+            dev.Init(new MeteringWaveProvider(buffered));
+            cancelReg = token.Register(() =>
+            {
+                piper.CancelActive();
+                try { dev.Stop(); } catch { }
+                done.TrySetResult();
+            });
+
+            markStarted();
+            playbackStarted = true;
+            var tag = preferKokoro && !ukrainian && PiperTts.KokoroInstalled ? $"kokoro({KokoroVoice})" : (ukrainian ? "piper-uk" : "piper-en");
+            AppLog.Info("voice", $"started mode={tag} stream=true");
+            SpeechStarted?.Invoke(clean);
+            SetSpeaking(true);
+            dev.Play();
+        }
+
+        try
+        {
+            var synthesized = await Task.Run(() => piper.SynthesizeStream(clean, ukrainian, preferKokoro, KokoroVoice, (samples, sampleRate) =>
+            {
+                if (token.IsCancellationRequested) return false;
+                if (samples.Length == 0 || sampleRate <= 0) return true;
+
+                if (buffered is null)
+                {
+                    var fmt = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, 1);
+                    buffered = new BufferedWaveProvider(fmt, TimeSpan.FromSeconds(30))
+                    {
+                        ReadFully = true,
+                        DiscardOnBufferOverflow = false,
+                    };
+                    prebufferBytes = Math.Max(4, fmt.AverageBytesPerSecond * StreamPrebufferMs / 1000);
+                }
+
+                var rawBytes = MemoryMarshal.AsBytes(samples.AsSpan());
+                int offset = 0;
+                while (offset < rawBytes.Length)
+                {
+                    if (token.IsCancellationRequested) return false;
+
+                    int free = buffered.BufferLength - buffered.BufferedBytes - 4096;
+                    if (free < 4)
+                    {
+                        if (!playbackStarted)
+                            StartStreamingPlayback();
+                        Thread.Sleep(15);
+                        continue;
+                    }
+
+                    int take = Math.Min(rawBytes.Length - offset, free & ~3);
+                    if (take <= 0)
+                    {
+                        Thread.Sleep(10);
+                        continue;
+                    }
+
+                    buffered.AddSamples(rawBytes.Slice(offset, take));
+                    offset += take;
+
+                    if (!playbackStarted && buffered.BufferedBytes >= prebufferBytes)
+                        StartStreamingPlayback();
+                }
+
+                return !token.IsCancellationRequested;
+            }, token), token).ConfigureAwait(false);
+
+            if (token.IsCancellationRequested)
+                throw new OperationCanceledException(token);
+
+            if (!playbackStarted && buffered is { BufferedBytes: > 0 })
+                StartStreamingPlayback();
+
+            if (!playbackStarted || !synthesized)
+                return false;
+
+            buffered!.ReadFully = false;
+            buffered.CompleteAdding();
+            await done.Task.ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            if (!playbackStarted)
+            {
+                Native.Log("local tts stream fallback", e);
+                return false;
+            }
+
+            Native.Log("local tts stream", e);
+            if (buffered is not null)
+            {
+                buffered.ReadFully = false;
+                buffered.CompleteAdding();
+                try { await done.Task.ConfigureAwait(false); } catch { }
+            }
+            return true;
+        }
+        finally
+        {
+            cancelReg.Dispose();
+            if (outDev is not null)
+            {
+                lock (gate)
+                {
+                    if (ReferenceEquals(player, outDev))
+                        player = null;
+                }
+                try { outDev.Stop(); } catch { }
+                try { outDev.Dispose(); } catch { }
+            }
         }
     }
 
@@ -345,7 +618,7 @@ internal sealed class VoiceOut : IDisposable
                 }
             }, token).ConfigureAwait(false);
 
-            // Handle short utterances whose total decoded PCM is below the 120ms prebuffer threshold.
+            // Handle short utterances whose total decoded PCM is below the 60ms prebuffer threshold.
             if (!playbackStarted && buffered is { BufferedBytes: > 0 })
                 StartStreamingPlayback();
 
@@ -392,6 +665,25 @@ internal sealed class VoiceOut : IDisposable
                 try { outDev.Dispose(); } catch { }
             }
         }
+    }
+
+    private static string NormalizeClause(string text)
+    {
+        var sb = new System.Text.StringBuilder(text.Length);
+        bool prevSpace = false;
+        foreach (var ch in text)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace && sb.Length > 0) { sb.Append(' '); prevSpace = true; }
+            }
+            else
+            {
+                sb.Append(char.ToLowerInvariant(ch));
+                prevSpace = false;
+            }
+        }
+        return sb.ToString().Trim();
     }
 
     private void SetSpeaking(bool on)
@@ -475,6 +767,7 @@ internal sealed class VoiceOut : IDisposable
             disposed = true;
             wasSpeaking = speaking;
             queue.Clear();
+            recentClauses.Clear();
             toCancel = activeCts;
             activeCts = null;
             activePlayer = player;
@@ -482,6 +775,7 @@ internal sealed class VoiceOut : IDisposable
             speaking = false;
         }
 
+        piper.CancelActive();
         try { toCancel?.Cancel(); } catch { }
         try { disposeCts.Cancel(); } catch { }
         try { activePlayer?.Stop(); } catch { }

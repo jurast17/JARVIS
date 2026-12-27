@@ -54,11 +54,22 @@ internal sealed class Speech : IDisposable
     public bool PreRoll { get => mic.PreRoll; set => mic.PreRoll = value; }
     public List<MicDevice> Devices() => mic.Devices();
 
+    /// <summary>Clamped Parakeet ONNX thread count (2..4) preventing L3 cache bandwidth thrash on high-core CPUs.</summary>
+    public static int ParakeetNumThreads => AudioMath.ParakeetThreads(Environment.ProcessorCount);
+
     public Speech()
     {
         SpeechSetup.Warmer = WarmUp;
         SpeechSetup.Changed += OnChanged;
-        if (SpeechSetup.Status.Ready) _ = Quiet(WarmUp(CancellationToken.None));
+        // Defer engine load slightly so startup UI paints instantaneously; Parakeet already validates in ctor (no redundant 1s silence decode).
+        if (SpeechSetup.Status.Ready) _ = Quiet(LazyWarmUpAsync());
+    }
+
+    private async Task LazyWarmUpAsync()
+    {
+        await Task.Delay(1200).ConfigureAwait(false);
+        if (disposed || !SpeechSetup.Status.Ready) return;
+        await WarmUp(CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>The preferred engine or the Whisper model changed: load the new active engine ahead of use.</summary>
@@ -142,7 +153,7 @@ internal sealed class Speech : IDisposable
         return await work.WaitAsync(token);
     }
 
-    /// <summary>Loads the active engine and runs one second of silence through it, so the first request does not pay for it.</summary>
+    /// <summary>Loads the active engine lazily on a worker thread without running a redundant 1s silence decode.</summary>
     public async Task WarmUp(CancellationToken token)
     {
         await Task.Run(async () =>
@@ -151,12 +162,14 @@ internal sealed class Speech : IDisposable
             try
             {
                 if (disposed || !SpeechSetup.Status.Ready) return;
-                var r = Loaded();
-                await r.Transcribe(new float[AudioMath.SpeechRate], "", token);
+                _ = Loaded();
             }
             finally { busy.Release(); }
         }, token);
     }
+
+    /// <summary>Triggers asynchronous lazy warmup of the active speech recognizer.</summary>
+    public Task EnsureWarmAsync(CancellationToken token = default) => WarmUp(token);
 
     /// <summary>The active engine, loaded. Holds <see cref="busy"/>. A model that will not load is marked broken, and the other engine is tried.</summary>
     private IRecognizer Loaded()

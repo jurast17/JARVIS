@@ -22,6 +22,7 @@ internal static class ConnectorBridge
     private static StreamReader? warmOut;
     private static string? warmModel;
     private static DateTimeOffset warmLastUsedUtc;
+    private static volatile bool warmDirty;
     private static readonly TimeSpan WarmIdleTimeout = TimeSpan.FromMinutes(5);
 
     public static async Task<string> RunAsync(string connector, string task, string? modelId, CancellationToken ct)
@@ -65,7 +66,6 @@ internal static class ConnectorBridge
             catch (Exception e)
             {
                 AppLog.Info("mcp-warm", $"fallback to one-shot: {e.Message}");
-                StopWarmWorker();
             }
         }
 
@@ -79,11 +79,12 @@ internal static class ConnectorBridge
         try
         {
             var normalizedModel = (modelId ?? "").Trim();
-            if (warmProc is null || warmProc.HasExited || warmIn is null || warmOut is null
+            if (warmDirty || warmProc is null || warmProc.HasExited || warmIn is null || warmOut is null
                 || !string.Equals(warmModel, normalizedModel, StringComparison.Ordinal)
                 || DateTimeOffset.UtcNow - warmLastUsedUtc > WarmIdleTimeout)
             {
                 StopWarmLocked();
+                warmDirty = false;
                 var psi = BuildAgyPsi(agy, normalizedModel);
                 psi.RedirectStandardInput = true;
                 psi.StandardInputEncoding = new UTF8Encoding(false);
@@ -135,35 +136,58 @@ internal static class ConnectorBridge
                 var trimmed = line.Trim();
                 if (trimmed.Length == 0 || !trimmed.StartsWith('{')) continue;
 
-                using var doc = JsonDocument.Parse(trimmed);
-                var root = doc.RootElement;
-                var type = root.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : "";
-                if (type == "result")
+                JsonDocument doc;
+                try
                 {
-                    var extracted = ExtractResponseText(trimmed);
-                    if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
-                    return sb.Length > 0 ? sb.ToString().Trim() : null;
+                    doc = JsonDocument.Parse(trimmed);
                 }
-                if (type == "error")
+                catch (JsonException)
                 {
-                    var errText = ExtractResponseText(trimmed);
-                    throw new Miss(errText.Length > 0 ? errText : "Warm worker reported error.");
+                    continue;
                 }
-                if (root.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.Object
-                    && msgEl.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.Array)
+
+                using (doc)
                 {
-                    foreach (var c in contentEl.EnumerateArray())
+                    var root = doc.RootElement;
+                    var type = root.TryGetProperty("type", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : "";
+                    if (type == "result")
                     {
-                        if (c.ValueKind == JsonValueKind.Object
-                            && c.TryGetProperty("type", out var ctEl) && ctEl.GetString() == "text"
-                            && c.TryGetProperty("text", out var txEl) && txEl.GetString() is { Length: > 0 } tx)
-                            sb.Append(tx);
+                        var extracted = ExtractResponseText(trimmed);
+                        if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+                        return sb.Length > 0 ? sb.ToString().Trim() : null;
+                    }
+                    if (type == "error")
+                    {
+                        var errText = ExtractResponseText(trimmed);
+                        throw new Miss(errText.Length > 0 ? errText : "Warm worker reported error.");
+                    }
+                    if (root.TryGetProperty("message", out var msgEl) && msgEl.ValueKind == JsonValueKind.Object
+                        && msgEl.TryGetProperty("content", out var contentEl) && contentEl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var c in contentEl.EnumerateArray())
+                        {
+                            if (c.ValueKind == JsonValueKind.Object
+                                && c.TryGetProperty("type", out var ctEl) && ctEl.GetString() == "text"
+                                && c.TryGetProperty("text", out var txEl) && txEl.GetString() is { Length: > 0 } tx)
+                                sb.Append(tx);
+                        }
                     }
                 }
             }
         }
+        catch
+        {
+            StopWarmLocked();
+            warmDirty = false;
+            throw;
+        }
         finally
         {
+            if (warmDirty)
+            {
+                StopWarmLocked();
+                warmDirty = false;
+            }
             WarmGate.Release();
         }
     }
@@ -262,9 +286,20 @@ internal static class ConnectorBridge
 
     private static void StopWarmWorker()
     {
-        if (!WarmGate.Wait(200)) { StopWarmLocked(); return; }
-        try { StopWarmLocked(); }
-        finally { WarmGate.Release(); }
+        warmDirty = true;
+        if (WarmGate.Wait(1500))
+        {
+            try
+            {
+                StopWarmLocked();
+                warmDirty = false;
+            }
+            finally { WarmGate.Release(); }
+            return;
+        }
+        // Timed out while another thread owns WarmGate: NEVER mutate shared fields unlocked.
+        // warmDirty=true guarantees the owner recycles the worker under WarmGate on exit.
+        AppLog.Info("mcp-warm", "StopWarmWorker timed out waiting for gate; deferred cleanup under lock");
     }
 
     private static void StopWarmLocked()
@@ -291,14 +326,24 @@ internal static class ConnectorBridge
             return;
         }
         var cleanId = (connectorId ?? "").Trim();
-        if (cleanId.Length == 0) return;
+        if (!Safety.ValidateConnectorId(cleanId))
+        {
+            AppLog.Info("mcp-auth", $"rejected invalid connector id '{Native.Prefix(cleanId, 40)}'");
+            return;
+        }
         try
         {
+            Directory.CreateDirectory(WorkDir);
             var prompt = $"Run the {cleanId} plugin CLI to trigger sign-in and guide me through completing OAuth authentication.";
-            var psi = new ProcessStartInfo("cmd.exe", $"/c \"\"{agy}\" -i \"{prompt}\" & echo. & echo Finished. You can close this window. & pause\"")
+            var psi = new ProcessStartInfo(agy)
             {
-                UseShellExecute = true,
+                WorkingDirectory = WorkDir,
+                UseShellExecute = false,
+                CreateNoWindow = false,
             };
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(prompt);
+
             var proc = Process.Start(psi);
             if (proc is not null && onClosed is not null)
             {
@@ -320,13 +365,24 @@ internal static class ConnectorBridge
             Apps.Shell("https://antigravity.google/");
             return;
         }
-        if (string.IsNullOrWhiteSpace(installCommand)) return;
+        var trimmed = (installCommand ?? "").Trim();
+        if (trimmed.Length == 0 || trimmed.IndexOfAny(new[] { '&', '|', ';', '<', '>', '`', '\r', '\n' }) >= 0)
+        {
+            AppLog.Info("mcp-install", "rejected invalid install command");
+            return;
+        }
         try
         {
-            var psi = new ProcessStartInfo("cmd.exe", $"/c \"\"{agy}\" {installCommand} & echo. & echo Finished. You can close this window. & pause\"")
+            Directory.CreateDirectory(WorkDir);
+            var psi = new ProcessStartInfo(agy)
             {
-                UseShellExecute = true,
+                WorkingDirectory = WorkDir,
+                UseShellExecute = false,
+                CreateNoWindow = false,
             };
+            foreach (var arg in trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                psi.ArgumentList.Add(arg);
+
             var proc = Process.Start(psi);
             if (proc is not null && onClosed is not null)
             {

@@ -1,5 +1,8 @@
 #pragma warning disable CS0618
+using System.Buffers;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using JARVIS.Core;
@@ -8,17 +11,24 @@ using SherpaOnnx;
 namespace JARVIS.App;
 
 /// <summary>
-/// Continuous WASAPI microphone listener powered by <see cref="RoomEar"/>.
-/// Stays open after the user toggles voice mode on, emits complete 16 kHz mono utterances after natural pauses,
-/// and ignores brief clicks/taps. Audio stays strictly in memory.
+/// Continuous WASAPI microphone listener powered by <see cref="RoomEar"/> + optional local ONNX VAD/KWS.
+/// Keeps the real-time WASAPI audio callback completely lock-free (decodes into pooled frames and dispatches
+/// to a dedicated background DSP consumer so ONNX KWS/VAD never stalls audio capture).
+/// Supports SIMD polyphase resampling via <see cref="AudioMath"/>, adaptive 0.30 s neural-VAD endpointing
+/// on short commands, parallel owner voiceprint verification via <see cref="VoiceBiometrics"/>, and a shared
+/// loopback audio tap for <see cref="AudioCaptureHub"/>. Audio stays strictly in memory.
 /// </summary>
 internal sealed class OpenMic : IDisposable
 {
     public const int PreRollMs = 500;
     public const double ShortNoiseSec = 0.15;
     public const double NoiseQuietSec = 0.30;
+    public const double FastVadEndPauseSec = 0.30;
+    public const double ShortCommandSec = 2.2;
     public const double EndPauseSec = 0.48;
     public const double MaxUtteranceSec = 30.0;
+
+    private readonly record struct CaptureFrame(float[] Buffer, int Count, int SampleRate, float Peak, int SessionId);
 
     /// <summary>Raised when speech starts (true) or the utterance ends/discards (false).</summary>
     public event Action<bool>? VoiceChanged;
@@ -30,28 +40,48 @@ internal sealed class OpenMic : IDisposable
     public event Action<string>? Failed;
     /// <summary>Raised when audio capture devices are plugged in, removed, or change default.</summary>
     public event Action? DevicesChanged;
+    /// <summary>Shared desktop loopback tap emitting (mono float32 samples, sampleRate) for Meeting/Subtitles reuse.</summary>
+    public event Action<float[], int>? LoopbackAudioReceived;
 
     private readonly object gate = new();
+    private readonly object dspGate = new();
+    private readonly CancellationTokenSource lifetimeCts = new();
+    private readonly Channel<CaptureFrame> audioChannel;
+    private readonly Task consumerTask;
+
     private MMDeviceEnumerator? enumerator;
     private MMDeviceNotificationClient? notices;
     private volatile string? openId;
     private int reopenScheduled;
+    private int sessionId;
+
     private WasapiRecorder? recorder;
     private WasapiCapture? legacyCapture;
     private WasapiLoopbackCapture? loopback;
     private MMDevice? device, aecRenderDevice;
-    private SampleKind kind, loopKind;
-    private int channels, rate, loopChannels;
+
+    // Lock-free snapshot fields read by real-time WASAPI capture callback (never takes gate/dspGate).
+    private volatile object? activeCaptureRef;
+    private volatile int captureRate;
+    private volatile int captureChannels;
+    private volatile SampleKind captureKind;
+    private volatile bool activeFlag;
+    private volatile bool mutedFlag;
+    private volatile bool standbyFlag;
+
+    private SampleKind loopKind;
+    private int loopChannels, loopRate;
+    private readonly List<float> loopScratch = new();
+    private volatile float speakerRms;
+
+    // DSP consumer state protected by dspGate (never touched by real-time WASAPI callback).
     private RoomEar ear = new();
     private readonly Queue<float> preRoll = new();
     private readonly List<float> utterance = new();
-    private readonly List<float> scratch = new();
-    private readonly List<float> loopScratch = new();
     private readonly List<float> rmsBuf = new();
-    private bool active, open, muted, playbackActive, standbyMode;
+    private bool open, playbackActive;
     private bool hardwareAecEnabled = true;
     private bool aecActive;
-    private volatile float speakerRms;
     private double clockSec, onsetSec, lastVoiceSec;
     private float loudest;
     private string? deviceId;
@@ -62,12 +92,24 @@ internal sealed class OpenMic : IDisposable
     private KeywordSpotter? kws;
     private OnlineStream? kwsStream;
 
+    /// <summary>Optional owner voiceprint verifier run in parallel with STT on every utterance.</summary>
+    public VoiceBiometrics? Biometrics { get; set; }
+    /// <summary>True when the most recently completed utterance passed owner voiceprint verification (or Voice Lock was bypassed/disabled).</summary>
+    public bool LastUtteranceOwnerVerified { get; private set; } = true;
+    /// <summary>Cosine similarity score of the most recently verified utterance.</summary>
+    public float LastUtteranceOwnerScore { get; private set; } = 1f;
+    /// <summary>True when the most recent utterance bypassed voiceprint gating because it was a short urgent command (&lt; 1.0 s).</summary>
+    public bool LastUtteranceBypassedShort { get; private set; }
+    /// <summary>In-flight biometric verification task launched in parallel with STT for the latest utterance.</summary>
+    public Task<(bool IsOwner, float Score, bool BypassedShortCommand)> LastVerificationTask { get; private set; } =
+        Task.FromResult((true, 1f, true));
+
     /// <summary>True when an optional local ONNX VAD model (ten-vad / silero_vad) is loaded alongside <see cref="RoomEar"/>.</summary>
-    public bool LocalVadActive { get { lock (gate) return vad is not null; } }
+    public bool LocalVadActive { get { lock (dspGate) return vad is not null; } }
     /// <summary>True when local sherpa-onnx KeywordSpotter is loaded for ultra-low-CPU Standby wake-word detection.</summary>
-    public bool LocalKwsActive { get { lock (gate) return kws is not null; } }
+    public bool LocalKwsActive { get { lock (dspGate) return kws is not null; } }
     /// <summary>True when KWS is actively handling Standby so full Parakeet transcription can stay asleep.</summary>
-    public bool KwsHandlingStandby { get { lock (gate) return kws is not null && standbyMode && !UseUkrainianFallback; } }
+    public bool KwsHandlingStandby { get { lock (dspGate) return kws is not null && standbyFlag && !UseUkrainianFallback; } }
     /// <summary>When true (Ukrainian-only mode), Standby still routes utterances to Parakeet so "Привіт Джарвіс" works.</summary>
     public bool UseUkrainianFallback { get; set; }
     /// <summary>True to attempt Windows 11 22H2+ WASAPI Hardware Acoustic Echo Cancellation when supported.</summary>
@@ -75,11 +117,24 @@ internal sealed class OpenMic : IDisposable
     /// <summary>True when Hardware Acoustic Echo Cancellation is currently active on the open capture stream.</summary>
     public bool HardwareAecActive { get { lock (gate) return aecActive; } }
 
+    public OpenMic()
+    {
+        audioChannel = Channel.CreateBounded<CaptureFrame>(
+            new BoundedChannelOptions(32)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false,
+            },
+            static dropped => ArrayPool<float>.Shared.Return(dropped.Buffer));
+        consumerTask = Task.Run(() => ConsumerLoopAsync(lifetimeCts.Token));
+    }
+
     public void SetStandbyMode(bool value)
     {
-        lock (gate)
+        standbyFlag = value;
+        lock (dspGate)
         {
-            standbyMode = value;
             if (value && kws is not null && kwsStream is not null)
             {
                 try { kws.Reset(kwsStream); } catch { }
@@ -96,7 +151,7 @@ internal sealed class OpenMic : IDisposable
     /// </summary>
     public void SetPlaybackActive(bool value)
     {
-        lock (gate)
+        lock (dspGate)
         {
             if (value && !playbackActive && !open)
                 preRoll.Clear();
@@ -107,11 +162,11 @@ internal sealed class OpenMic : IDisposable
     /// <summary>Temporarily mutes incoming audio while J.A.R.V.I.S. is speaking to prevent feedback loops.</summary>
     public void SetMuted(bool value)
     {
+        mutedFlag = value;
         bool wasOpen = false;
-        lock (gate)
+        if (value)
         {
-            muted = value;
-            if (value)
+            lock (dspGate)
             {
                 wasOpen = open;
                 open = false;
@@ -125,7 +180,9 @@ internal sealed class OpenMic : IDisposable
         if (wasOpen) VoiceChanged?.Invoke(false);
     }
 
-    public bool Active { get { lock (gate) return active; } }
+    public bool Active => activeFlag;
+    /// <summary>True when OpenMic currently holds an active desktop loopback stream that can feed <see cref="AudioCaptureHub"/>.</summary>
+    public bool HasActiveLoopback { get { lock (gate) return activeFlag && loopback is not null; } }
 
     public string? DeviceId
     {
@@ -134,54 +191,59 @@ internal sealed class OpenMic : IDisposable
         {
             if (value == deviceId) return;
             deviceId = value;
-            if (Active) { Stop(); Start(); }
+            if (Active) _ = Task.Run(async () => { Stop(); await StartAsync().ConfigureAwait(false); });
         }
     }
 
-    public bool Start()
+    /// <summary>Asynchronous non-blocking startup so opening WASAPI/VAD/KWS never stalls the WPF UI thread.</summary>
+    public Task<bool> StartAsync()
     {
         return Task.Run(() =>
         {
             lock (gate)
             {
-                if (active) return true;
-                if (!OpenLocked()) return false;
-                active = true;
-                open = false;
-                ear = new RoomEar();
-                preRoll.Clear();
-                utterance.Clear();
-                rmsBuf.Clear();
-                clockSec = 0;
-                onsetSec = 0;
-                lastVoiceSec = 0;
-                loudest = 0;
-                ResetVadLocked();
+                if (activeFlag) return true;
+                var newSession = Interlocked.Increment(ref sessionId);
+                lock (dspGate)
+                {
+                    open = false;
+                    ear = new RoomEar();
+                    preRoll.Clear();
+                    utterance.Clear();
+                    rmsBuf.Clear();
+                    clockSec = 0;
+                    onsetSec = 0;
+                    lastVoiceSec = 0;
+                    loudest = 0;
+                }
+                if (!OpenLocked(newSession)) return false;
                 return true;
             }
-        }).GetAwaiter().GetResult();
+        });
     }
+
+    public bool Start() => StartAsync().GetAwaiter().GetResult();
 
     public void Stop()
     {
-        WasapiRecorder? rec; WasapiCapture? leg; WasapiLoopbackCapture? lb; MMDevice? d, rd; VoiceActivityDetector? localVad; KeywordSpotter? localKws; OnlineStream? localKwsStream; bool wasOpen;
+        Interlocked.Increment(ref sessionId);
+        activeFlag = false;
+        activeCaptureRef = null;
+
+        WasapiRecorder? rec;
+        WasapiCapture? leg;
+        WasapiLoopbackCapture? lb;
+        MMDevice? d, rd;
+
         lock (gate)
         {
-            active = false;
-            playbackActive = false;
             speakerRms = 0;
             aecActive = false;
-            wasOpen = open;
-            open = false;
-            rec = recorder; leg = legacyCapture; lb = loopback; d = device; rd = aecRenderDevice; localVad = vad; localKws = kws; localKwsStream = kwsStream;
+            rec = recorder; leg = legacyCapture; lb = loopback; d = device; rd = aecRenderDevice;
             recorder = null; legacyCapture = null; loopback = null; device = null; aecRenderDevice = null; openId = null;
-            vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
-            kws = null; kwsStream = null;
-            preRoll.Clear();
-            utterance.Clear();
-            rmsBuf.Clear();
         }
-        if (wasOpen) VoiceChanged?.Invoke(false);
+
+        // Stop and dispose WASAPI devices strictly outside locks so capture threads exit without deadlocking.
         if (lb is not null)
         {
             try { lb.DataAvailable -= OnLoopbackData; lb.StopRecording(); } catch { }
@@ -197,6 +259,28 @@ internal sealed class OpenMic : IDisposable
             try { leg.DataAvailable -= OnData; leg.StopRecording(); } catch (Exception e) { Native.Log("openmic stop", e); }
             try { leg.Dispose(); } catch (Exception e) { Native.Log("openmic dispose", e); }
         }
+        try { d?.Dispose(); } catch (Exception e) { Native.Log("openmic dispose", e); }
+        try { rd?.Dispose(); } catch (Exception e) { Native.Log("openmic aec dispose", e); }
+
+        VoiceActivityDetector? localVad;
+        KeywordSpotter? localKws;
+        OnlineStream? localKwsStream;
+        bool wasOpen;
+
+        lock (dspGate)
+        {
+            playbackActive = false;
+            wasOpen = open;
+            open = false;
+            localVad = vad; localKws = kws; localKwsStream = kwsStream;
+            vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
+            kws = null; kwsStream = null;
+            preRoll.Clear();
+            utterance.Clear();
+            rmsBuf.Clear();
+        }
+
+        if (wasOpen) VoiceChanged?.Invoke(false);
         if (localVad is not null)
         {
             try { localVad.Dispose(); } catch (Exception e) { Native.Log("openmic vad dispose", e); }
@@ -209,8 +293,6 @@ internal sealed class OpenMic : IDisposable
         {
             try { localKws.Dispose(); } catch { }
         }
-        try { d?.Dispose(); } catch (Exception e) { Native.Log("openmic dispose", e); }
-        try { rd?.Dispose(); } catch (Exception e) { Native.Log("openmic aec dispose", e); }
     }
 
     private MMDeviceEnumerator EnsureEnumeratorLocked()
@@ -244,18 +326,16 @@ internal sealed class OpenMic : IDisposable
             try
             {
                 await Task.Delay(350).ConfigureAwait(false);
-                bool wasActive;
-                lock (gate) wasActive = active;
-                if (!wasActive) return;
+                if (!activeFlag) return;
                 Stop();
-                if (!Start()) return;
+                await StartAsync().ConfigureAwait(false);
             }
             catch (Exception e) { Native.Log("openmic reopen", e); }
             finally { Interlocked.Exchange(ref reopenScheduled, 0); }
         });
     }
 
-    private bool OpenLocked()
+    private bool OpenLocked(int currentSession)
     {
         try
         {
@@ -282,11 +362,15 @@ internal sealed class OpenMic : IDisposable
             try
             {
                 var targetFmt = WaveFormat.CreateIeeeFloatWaveFormat(16000, 1);
-                var vadName = TryLoadLocalVadLocked();
-                var kwsLoaded = TryLoadLocalKwsLocked();
+                string? vadName;
+                bool kwsLoaded;
+                lock (dspGate)
+                {
+                    vadName = TryLoadLocalVadLocked();
+                    kwsLoaded = TryLoadLocalKwsLocked();
+                }
 
                 // Tier 1: Win11 22H2+ native WASAPI Acoustic Echo Cancellation + OS 16 kHz mono auto-convert.
-                // Build AND StartRecording() run inside this try/catch because Win10 only throws NotSupportedException on StartRecording().
                 if (tryAec)
                 {
                     try
@@ -304,8 +388,10 @@ internal sealed class OpenMic : IDisposable
                                 .Build();
                             var f1 = rec.WaveFormat;
                             if (Kind(f1) is not { } k1) throw new NotSupportedException("Recording format " + f1);
-                            kind = k1; channels = f1.Channels; rate = f1.SampleRate;
+                            captureKind = k1; captureChannels = f1.Channels; captureRate = f1.SampleRate;
                             recorder = rec; aecRenderDevice = rd; device = d; openId = d.ID;
+                            activeCaptureRef = rec;
+                            activeFlag = true;
                             rec.DataAvailable += OnRecorderData;
                             rec.StartRecording();
                             var startedRec = rec;
@@ -314,7 +400,13 @@ internal sealed class OpenMic : IDisposable
                                 if (e.Exception is not null)
                                 {
                                     Native.Log("openmic stopped", e.Exception);
-                                    lock (gate) { if (!ReferenceEquals(recorder, startedRec)) return; active = false; open = false; aecActive = false; recorder = null; device = null; aecRenderDevice = null; openId = null; }
+                                    lock (gate)
+                                    {
+                                        if (!ReferenceEquals(recorder, startedRec)) return;
+                                        activeFlag = false; activeCaptureRef = null; aecActive = false;
+                                        recorder = null; device = null; aecRenderDevice = null; openId = null;
+                                    }
+                                    lock (dspGate) open = false;
                                     Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
                                 }
                             };
@@ -324,6 +416,8 @@ internal sealed class OpenMic : IDisposable
                     catch (Exception ex)
                     {
                         Native.Log("openmic aec fallback", ex);
+                        activeFlag = false;
+                        activeCaptureRef = null;
                         if (rec is not null)
                         {
                             try { rec.DataAvailable -= OnRecorderData; } catch { }
@@ -353,8 +447,10 @@ internal sealed class OpenMic : IDisposable
                             .Build();
                         var f2 = rec.WaveFormat;
                         if (Kind(f2) is not { } k2) throw new NotSupportedException("Recording format " + f2);
-                        kind = k2; channels = f2.Channels; rate = f2.SampleRate;
+                        captureKind = k2; captureChannels = f2.Channels; captureRate = f2.SampleRate;
                         recorder = rec; device = d; openId = d.ID;
+                        activeCaptureRef = rec;
+                        activeFlag = true;
                         rec.DataAvailable += OnRecorderData;
                         rec.StartRecording();
                         var startedRec = rec;
@@ -363,7 +459,13 @@ internal sealed class OpenMic : IDisposable
                             if (e.Exception is not null)
                             {
                                 Native.Log("openmic stopped", e.Exception);
-                                lock (gate) { if (!ReferenceEquals(recorder, startedRec)) return; active = false; open = false; aecActive = false; recorder = null; device = null; aecRenderDevice = null; openId = null; }
+                                lock (gate)
+                                {
+                                    if (!ReferenceEquals(recorder, startedRec)) return;
+                                    activeFlag = false; activeCaptureRef = null; aecActive = false;
+                                    recorder = null; device = null; aecRenderDevice = null; openId = null;
+                                }
+                                lock (dspGate) open = false;
                                 Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
                             }
                         };
@@ -371,6 +473,8 @@ internal sealed class OpenMic : IDisposable
                     catch (Exception ex)
                     {
                         Native.Log("openmic comm fallback", ex);
+                        activeFlag = false;
+                        activeCaptureRef = null;
                         if (rec is not null)
                         {
                             try { rec.DataAvailable -= OnRecorderData; } catch { }
@@ -387,8 +491,10 @@ internal sealed class OpenMic : IDisposable
                     leg = new WasapiCapture(d, true, 20);
                     var f3 = leg.WaveFormat;
                     if (Kind(f3) is not { } k3) throw new NotSupportedException("Recording format " + f3);
-                    kind = k3; channels = f3.Channels; rate = f3.SampleRate;
+                    captureKind = k3; captureChannels = f3.Channels; captureRate = f3.SampleRate;
                     legacyCapture = leg; device = d; openId = d.ID;
+                    activeCaptureRef = leg;
+                    activeFlag = true;
                     leg.DataAvailable += OnData;
                     leg.StartRecording();
                     var startedLeg = leg;
@@ -397,22 +503,36 @@ internal sealed class OpenMic : IDisposable
                         if (e.Exception is not null)
                         {
                             Native.Log("openmic stopped", e.Exception);
-                            lock (gate) { if (!ReferenceEquals(legacyCapture, startedLeg)) return; active = false; open = false; aecActive = false; legacyCapture = null; device = null; openId = null; }
+                            lock (gate)
+                            {
+                                if (!ReferenceEquals(legacyCapture, startedLeg)) return;
+                                activeFlag = false; activeCaptureRef = null; aecActive = false;
+                                legacyCapture = null; device = null; openId = null;
+                            }
+                            lock (dspGate) open = false;
                             Failed?.Invoke(AudioQuirks.ClassifyMicError(e.Exception.HResult, e.Exception.Message));
                         }
                     };
                 }
 
                 aecActive = aecOn;
-                AppLog.Info("openmic", $"opened dev=\"{d.FriendlyName}\" headset={isHeadset} aec={aecOn} aecPref={hardwareAecEnabled} build={winBuild} rate={rate} ch={channels} vad={vadName ?? "off"} kws={(kwsLoaded ? "on" : "off")}");
+                AppLog.Info("openmic", $"opened dev=\"{d.FriendlyName}\" headset={isHeadset} aec={aecOn} aecPref={hardwareAecEnabled} build={winBuild} rate={captureRate} ch={captureChannels} vad={vadName ?? "off"} kws={(kwsLoaded ? "on" : "off")} sid={currentSession}");
                 if (!isHeadset) TryStartLoopbackLocked();
                 return true;
             }
             catch
             {
+                activeFlag = false;
+                activeCaptureRef = null;
                 recorder = null; legacyCapture = null; device = null; aecRenderDevice = null; openId = null; aecActive = false;
-                try { vad?.Dispose(); } catch { }
-                vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
+                lock (dspGate)
+                {
+                    try { vad?.Dispose(); } catch { }
+                    try { kwsStream?.Dispose(); } catch { }
+                    try { kws?.Dispose(); } catch { }
+                    vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
+                    kws = null; kwsStream = null;
+                }
                 try { rec?.Dispose(); } catch { }
                 try { leg?.Dispose(); } catch { }
                 try { rd?.Dispose(); } catch { }
@@ -428,10 +548,6 @@ internal sealed class OpenMic : IDisposable
         }
     }
 
-    /// <summary>
-    /// Optionally loads a local ONNX VAD model (<c>ten-vad.onnx</c> or <c>silero_vad.onnx</c>) if present in
-    /// <c>%LOCALAPPDATA%\JARVIS\models\vad</c>. Zero downloads; seamlessly falls back to <see cref="RoomEar"/> when absent.
-    /// </summary>
     private string? TryLoadLocalVadLocked()
     {
         try { vad?.Dispose(); } catch { }
@@ -552,24 +668,28 @@ internal sealed class OpenMic : IDisposable
         }
     }
 
-    private void FeedVadSampleLocked(float sample)
+    private void FeedVadSpanLocked(ReadOnlySpan<float> samples16k)
     {
         if (vad is null || vadFrame is null) return;
-        vadFrame[vadFrameFill++] = sample;
-        if (vadFrameFill < vadFrame.Length) return;
-        vadFrameFill = 0;
-        try
+        for (int i = 0; i < samples16k.Length; i++)
         {
-            vad.AcceptWaveform(vadFrame);
-            vadSpeech = vad.IsSpeechDetected();
-            if (vadSpeech && open) vadHeardSpeech = true;
-            while (!vad.IsEmpty()) vad.Pop();
-        }
-        catch (Exception ex)
-        {
-            Native.Log("openmic vad runtime fallback", ex);
-            try { vad.Dispose(); } catch { }
-            vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
+            vadFrame[vadFrameFill++] = samples16k[i];
+            if (vadFrameFill < vadFrame.Length) continue;
+            vadFrameFill = 0;
+            try
+            {
+                vad.AcceptWaveform(vadFrame);
+                vadSpeech = vad.IsSpeechDetected();
+                if (vadSpeech && open) vadHeardSpeech = true;
+                while (!vad.IsEmpty()) vad.Pop();
+            }
+            catch (Exception ex)
+            {
+                Native.Log("openmic vad runtime fallback", ex);
+                try { vad.Dispose(); } catch { }
+                vad = null; vadFrame = null; vadFrameFill = 0; vadSpeech = false; vadHeardSpeech = false;
+                return;
+            }
         }
     }
 
@@ -590,6 +710,7 @@ internal sealed class OpenMic : IDisposable
             {
                 loopKind = k;
                 loopChannels = lb.WaveFormat.Channels;
+                loopRate = Math.Max(8000, lb.WaveFormat.SampleRate);
                 loopback = lb;
                 lb.DataAvailable += OnLoopbackData;
                 lb.StartRecording();
@@ -598,7 +719,6 @@ internal sealed class OpenMic : IDisposable
         }
         catch (Exception e)
         {
-            // Speaker loopback is strictly best-effort so audio driver quirks never break mic capture.
             Native.Log("loopback", e);
         }
     }
@@ -614,11 +734,16 @@ internal sealed class OpenMic : IDisposable
             }
             loopScratch.Clear();
             var peak = AudioMath.AppendMono(e.Buffer.AsSpan(0, e.BytesRecorded), loopKind, loopChannels, loopScratch);
-            double sum = 0;
-            for (int i = 0; i < loopScratch.Count; i++) { var s = loopScratch[i]; sum += s * s; }
-            var rms = loopScratch.Count > 0 ? (float)Math.Sqrt(sum / loopScratch.Count) : 0f;
+            var span = CollectionsMarshal.AsSpan(loopScratch);
+            var rms = AudioMath.ComputeRms(span);
             var smooth = speakerRms * 0.72f + Math.Max(rms, peak * 0.35f) * 0.28f;
             speakerRms = smooth;
+
+            if (LoopbackAudioReceived is { } tap && span.Length > 0)
+            {
+                try { tap(span.ToArray(), loopRate); }
+                catch (Exception ex) { Native.Log("openmic loopback tap", ex); }
+            }
         }
         catch { }
     }
@@ -626,36 +751,97 @@ internal sealed class OpenMic : IDisposable
     private void OnRecorderData(ReadOnlySpan<byte> buffer, AudioClientBufferFlags flags, long devicePosition, long qpcPosition)
     {
         if (buffer.IsEmpty || (flags & AudioClientBufferFlags.Silent) != 0) return;
-        ProcessSamples(recorder, buffer);
+        EnqueueRealTimeSamples(recorder, buffer);
     }
 
     private void OnData(object? sender, WaveInEventArgs e)
     {
         if (e.BytesRecorded <= 0) return;
-        ProcessSamples(sender, e.Buffer.AsSpan(0, e.BytesRecorded));
+        EnqueueRealTimeSamples(sender, e.Buffer.AsSpan(0, e.BytesRecorded));
     }
 
-    private void ProcessSamples(object? sender, ReadOnlySpan<byte> bytes)
+    /// <summary>
+    /// Lock-free real-time WASAPI producer: decodes bytes into a pooled float buffer and pushes onto the
+    /// bounded ring channel in microseconds so ONNX VAD/KWS never stalls the OS audio thread.
+    /// </summary>
+    private void EnqueueRealTimeSamples(object? sender, ReadOnlySpan<byte> bytes)
     {
+        if (!activeFlag || mutedFlag || sender is null || !ReferenceEquals(sender, activeCaptureRef)) return;
+        var rate = captureRate;
+        var ch = captureChannels;
+        var kind = captureKind;
+        if (rate <= 0 || ch <= 0) return;
+
+        var frameBytes = AudioMath.BytesPerSample(kind) * ch;
+        var maxFrames = bytes.Length / frameBytes;
+        if (maxFrames <= 0) return;
+
+        var rented = ArrayPool<float>.Shared.Rent(maxFrames);
+        var count = AudioMath.DecodeMono(bytes, kind, ch, rented.AsSpan(0, maxFrames), out var peak);
+        if (count <= 0)
+        {
+            ArrayPool<float>.Shared.Return(rented);
+            return;
+        }
+
+        if (!standbyFlag)
+            AudioMeter.PushMic(new ArraySegment<float>(rented, 0, count));
+
+        var frame = new CaptureFrame(rented, count, rate, peak, Volatile.Read(ref sessionId));
+        if (!audioChannel.Writer.TryWrite(frame))
+            ArrayPool<float>.Shared.Return(rented);
+    }
+
+    private async Task ConsumerLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var frame in audioChannel.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                try
+                {
+                    ProcessFrameOnConsumer(frame);
+                }
+                catch (Exception ex)
+                {
+                    Native.Log("openmic consumer", ex);
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(frame.Buffer);
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private void ProcessFrameOnConsumer(CaptureFrame frame)
+    {
+        if (!activeFlag || mutedFlag || frame.SessionId != Volatile.Read(ref sessionId))
+            return;
+
         float[]? readyAudio = null;
         int readyRate = 0;
         bool? voiceEvent = null;
         string? wakeHit = null;
 
-        lock (gate)
+        var samples = frame.Buffer.AsSpan(0, frame.Count);
+        var rate = frame.SampleRate;
+        var chunkPeak = frame.Peak;
+
+        lock (dspGate)
         {
-            if (!active || muted || (!ReferenceEquals(sender, recorder) && !ReferenceEquals(sender, legacyCapture)) || rate <= 0) return;
-            scratch.Clear();
-            var chunkPeak = AudioMath.AppendMono(bytes, kind, channels, scratch);
-            if (scratch.Count == 0) return;
-            if (!standbyMode) AudioMeter.PushMic(scratch);
+            if (!activeFlag || mutedFlag || frame.SessionId != Volatile.Read(ref sessionId) || rate <= 0)
+                return;
 
             // Ultra-low-CPU local KWS Standby path: skip heavy Parakeet transcription while waiting for "Hey Jarvis".
-            if (standbyMode && kws is not null && kwsStream is not null && !playbackActive)
+            if (standbyFlag && kws is not null && kwsStream is not null && !playbackActive)
             {
                 try
                 {
-                    var samples16k = rate == AudioMath.SpeechRate ? scratch.ToArray() : AudioMath.Resample(scratch.ToArray(), rate);
+                    var samples16k = rate == AudioMath.SpeechRate
+                        ? samples.ToArray()
+                        : AudioMath.Resample(samples, rate);
                     if (samples16k.Length > 0)
                     {
                         kwsStream.AcceptWaveform(AudioMath.SpeechRate, samples16k);
@@ -676,144 +862,147 @@ internal sealed class OpenMic : IDisposable
                     try { kws?.Dispose(); } catch { }
                     kwsStream = null; kws = null;
                 }
-                if (wakeHit is not null || (kws is not null && !UseUkrainianFallback))
+
+                if (wakeHit is not null)
                 {
-                    if (wakeHit is not null)
+                    open = false;
+                    preRoll.Clear();
+                    utterance.Clear();
+                    rmsBuf.Clear();
+                }
+                else if (kws is not null && !UseUkrainianFallback)
+                {
+                    return;
+                }
+            }
+
+            if (wakeHit is null)
+            {
+                var winSamples = Math.Max(1, rate / 100); // ~10 ms RMS window
+                var dt = (double)winSamples / rate;
+                var keepPre = rate * PreRollMs / 1000;
+                var maxSamples = (int)(rate * MaxUtteranceSec);
+
+                // Feed optional local ONNX VAD at 16 kHz via zero-alloc pooled SIMD resampler when capture rate != 16 kHz.
+                if (vad is not null && rate != AudioMath.SpeechRate)
+                {
+                    var need = AudioMath.ResampledLength(samples.Length, rate);
+                    var resampledBuf = ArrayPool<float>.Shared.Rent(need);
+                    try
                     {
-                        // Fire outside lock below.
+                        var got = AudioMath.Resample(samples, resampledBuf.AsSpan(0, need), rate);
+                        FeedVadSpanLocked(resampledBuf.AsSpan(0, got));
+                    }
+                    finally
+                    {
+                        ArrayPool<float>.Shared.Return(resampledBuf);
+                    }
+                }
+
+                for (int si = 0; si < samples.Length; si++)
+                {
+                    var sample = samples[si];
+                    if (vad is not null && rate == AudioMath.SpeechRate)
+                        FeedVadSpanLocked(samples.Slice(si, 1));
+
+                    rmsBuf.Add(sample);
+                    if (open)
+                    {
+                        utterance.Add(sample);
+                        var abs = MathF.Abs(sample);
+                        if (abs > loudest) loudest = abs;
                     }
                     else
                     {
-                        return;
+                        preRoll.Enqueue(sample);
+                        while (preRoll.Count > keepPre) preRoll.Dequeue();
                     }
-                }
-            }
-            if (wakeHit is not null)
-            {
-                open = false;
-                preRoll.Clear();
-                utterance.Clear();
-                rmsBuf.Clear();
-            }
-            else
-            {
 
-            var winSamples = Math.Max(1, rate / 100); // ~10 ms RMS window
-            var dt = (double)winSamples / rate;
-            var keepPre = rate * PreRollMs / 1000;
-            var maxSamples = (int)(rate * MaxUtteranceSec);
+                    if (rmsBuf.Count < winSamples) continue;
+                    var rms = AudioMath.ComputeRms(CollectionsMarshal.AsSpan(rmsBuf));
+                    rmsBuf.Clear();
+                    clockSec += dt;
 
-            // Feed optional local ONNX VAD at 16 kHz if capture rate differs from 16 kHz.
-            if (vad is not null && rate != AudioMath.SpeechRate)
-            {
-                var resampledForVad = AudioMath.Resample(scratch.ToArray(), rate);
-                for (int vi = 0; vi < resampledForVad.Length; vi++) FeedVadSampleLocked(resampledForVad[vi]);
-            }
+                    var effectiveRms = rms;
+                    if (playbackActive && !open)
+                        effectiveRms = Math.Max(0f, rms - Math.Max(0.03f, speakerRms * 0.90f));
+                    else if (speakerRms > 0.02f && !open)
+                        effectiveRms = Math.Max(0f, rms - speakerRms * 0.25f);
 
-            foreach (var sample in scratch)
-            {
-                if (vad is not null && rate == AudioMath.SpeechRate)
-                    FeedVadSampleLocked(sample);
+                    if (vad is not null && !open && !vadSpeech)
+                        effectiveRms *= 0.25f;
 
-                rmsBuf.Add(sample);
-                if (open)
-                {
-                    utterance.Add(sample);
-                    var abs = Math.Abs(sample);
-                    if (abs > loudest) loudest = abs;
-                }
-                else
-                {
-                    preRoll.Enqueue(sample);
-                    while (preRoll.Count > keepPre) preRoll.Dequeue();
-                }
-
-                if (rmsBuf.Count < winSamples) continue;
-                double sumSq = 0;
-                for (int i = 0; i < rmsBuf.Count; i++) { var s = rmsBuf[i]; sumSq += s * s; }
-                var rms = (float)Math.Sqrt(sumSq / rmsBuf.Count);
-                rmsBuf.Clear();
-                clockSec += dt;
-
-                var effectiveRms = rms;
-                // Strongly reject speaker bleed while J.A.R.V.I.S. is speaking, while still allowing loud close-mic interrupts.
-                if (playbackActive && !open)
-                    effectiveRms = Math.Max(0f, rms - Math.Max(0.03f, speakerRms * 0.90f));
-                else if (speakerRms > 0.02f && !open)
-                    effectiveRms = Math.Max(0f, rms - speakerRms * 0.25f);
-
-                // When optional local ONNX VAD is active, attenuate non-speech onset energy so key taps/bumps do not open.
-                if (vad is not null && !open && !vadSpeech)
-                    effectiveRms *= 0.25f;
-
-                var edge = ear.Hear(effectiveRms, dt, clockSec);
-                if (edge == RoomEar.Edge.Began)
-                {
-                    if (!open)
+                    var edge = ear.Hear(effectiveRms, dt, clockSec);
+                    if (edge == RoomEar.Edge.Began)
                     {
-                        open = true;
-                        onsetSec = ear.Onset ?? clockSec;
-                        lastVoiceSec = clockSec;
-                        loudest = chunkPeak;
-                        vadHeardSpeech = vadSpeech;
-                        utterance.Clear();
-                        utterance.AddRange(preRoll);
-                        preRoll.Clear();
-                        voiceEvent = true;
+                        if (!open)
+                        {
+                            open = true;
+                            onsetSec = ear.Onset ?? clockSec;
+                            lastVoiceSec = clockSec;
+                            loudest = chunkPeak;
+                            vadHeardSpeech = vadSpeech;
+                            utterance.Clear();
+                            utterance.AddRange(preRoll);
+                            preRoll.Clear();
+                            voiceEvent = true;
+                        }
+                        else
+                        {
+                            lastVoiceSec = clockSec;
+                            if (vadSpeech) vadHeardSpeech = true;
+                        }
                     }
-                    else
+                    else if (ear.Voiced || (vad is not null && vadSpeech))
                     {
                         lastVoiceSec = clockSec;
                         if (vadSpeech) vadHeardSpeech = true;
                     }
-                }
-                else if (ear.Voiced || (vad is not null && vadSpeech))
-                {
-                    lastVoiceSec = clockSec;
-                    if (vadSpeech) vadHeardSpeech = true;
-                }
 
-                if (!open) continue;
+                    if (!open) continue;
 
-                if (utterance.Count >= maxSamples)
-                {
-                    if (loudest >= 0.01f && (vad is null || vadHeardSpeech))
+                    if (utterance.Count >= maxSamples)
                     {
-                        readyAudio = utterance.ToArray();
-                        readyRate = rate;
+                        if (loudest >= 0.01f && (vad is null || vadHeardSpeech))
+                        {
+                            readyAudio = utterance.ToArray();
+                            readyRate = rate;
+                        }
+                        utterance.Clear();
+                        open = false;
+                        vadHeardSpeech = false;
+                        voiceEvent = false;
+                        continue;
                     }
-                    utterance.Clear();
-                    open = false;
-                    vadHeardSpeech = false;
-                    voiceEvent = false;
-                    continue;
-                }
 
-                if (ear.Voiced || (vad is not null && vadSpeech)) continue;
+                    if (ear.Voiced || (vad is not null && vadSpeech)) continue;
 
-                // Ignore brief clicks and key taps.
-                if (ear.Quiet >= NoiseQuietSec && (ear.LastVoice ?? lastVoiceSec) - onsetSec < ShortNoiseSec)
-                {
-                    utterance.Clear();
-                    open = false;
-                    vadHeardSpeech = false;
-                    voiceEvent = false;
-                    continue;
-                }
-
-                if (ear.Quiet >= EndPauseSec)
-                {
-                    if (loudest >= 0.01f && utterance.Count > 0 && (vad is null || vadHeardSpeech))
+                    // Ignore brief clicks and key taps.
+                    var spokenDurSec = Math.Max(0.0, (ear.LastVoice ?? lastVoiceSec) - onsetSec);
+                    if (ear.Quiet >= NoiseQuietSec && spokenDurSec < ShortNoiseSec)
                     {
-                        readyAudio = utterance.ToArray();
-                        readyRate = rate;
+                        utterance.Clear();
+                        open = false;
+                        vadHeardSpeech = false;
+                        voiceEvent = false;
+                        continue;
                     }
-                    utterance.Clear();
-                    open = false;
-                    vadHeardSpeech = false;
-                    voiceEvent = false;
+
+                    // Adaptive endpointing: tighten pause to 0.30s on short commands (< 2.2s) when neural VAD is active.
+                    var endPause = (vad is not null && spokenDurSec < ShortCommandSec) ? FastVadEndPauseSec : EndPauseSec;
+                    if (ear.Quiet >= endPause)
+                    {
+                        if (loudest >= 0.01f && utterance.Count > 0 && (vad is null || vadHeardSpeech))
+                        {
+                            readyAudio = utterance.ToArray();
+                            readyRate = rate;
+                        }
+                        utterance.Clear();
+                        open = false;
+                        vadHeardSpeech = false;
+                        voiceEvent = false;
+                    }
                 }
-            }
             }
         }
 
@@ -828,8 +1017,34 @@ internal sealed class OpenMic : IDisposable
         {
             _ = Task.Run(() =>
             {
-                var resampled = AudioMath.Resample(raw, readyRate);
-                if (resampled.Length > 0) UtteranceReady?.Invoke(resampled);
+                var resampled = readyRate == AudioMath.SpeechRate
+                    ? raw
+                    : AudioMath.Resample(raw.AsSpan(), readyRate);
+                if (resampled.Length == 0) return;
+
+                // Run VoiceBiometrics verification in parallel with Parakeet STT (0 ms added turn latency).
+                var bio = Biometrics;
+                if (bio is not null)
+                {
+                    var verifyTask = Task.Run(() =>
+                    {
+                        var res = bio.Verify(resampled);
+                        LastUtteranceOwnerVerified = res.IsOwner;
+                        LastUtteranceOwnerScore = res.Score;
+                        LastUtteranceBypassedShort = res.BypassedShortCommand;
+                        return res;
+                    });
+                    LastVerificationTask = verifyTask;
+                }
+                else
+                {
+                    LastUtteranceOwnerVerified = true;
+                    LastUtteranceOwnerScore = 1f;
+                    LastUtteranceBypassedShort = false;
+                    LastVerificationTask = Task.FromResult((true, 1f, false));
+                }
+
+                UtteranceReady?.Invoke(resampled);
             });
         }
     }
@@ -855,6 +1070,11 @@ internal sealed class OpenMic : IDisposable
     public void Dispose()
     {
         Stop();
+        audioChannel.Writer.TryComplete();
+        try { lifetimeCts.Cancel(); } catch { }
+        try { consumerTask.Wait(500); } catch { }
+        lifetimeCts.Dispose();
+
         MMDeviceNotificationClient? n;
         MMDeviceEnumerator? en;
         lock (gate) { n = notices; en = enumerator; notices = null; enumerator = null; }

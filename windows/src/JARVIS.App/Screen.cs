@@ -1,5 +1,10 @@
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
@@ -12,6 +17,10 @@ using JARVIS.Core;
 namespace JARVIS.App;
 
 internal sealed record Item(Target Target, AutomationElement? Element);
+
+internal sealed record BrowserScanInfo(string? Url, IReadOnlyList<string> Tabs, long CapturedTickMs);
+
+internal sealed record TargetSnapResult(int X, int Y, Target Target, double Similarity);
 
 internal sealed record Shot(Front Front, RectD Window, IReadOnlyList<Item> Items, bool Complete, double Ms)
 {
@@ -30,10 +39,15 @@ internal sealed record Shot(Front Front, RectD Window, IReadOnlyList<Item> Items
     public bool WebReady { get; init; }
     /// <summary>The app runs as administrator, so Windows hides and blocks it.</summary>
     public bool Blocked { get; init; }
+    /// <summary>Browser address bar URL folded directly out of the UIA scan (zero extra FindAllDescendants walks).</summary>
+    public string? BrowserUrl { get; init; }
+    /// <summary>Formatted browser tab summaries folded directly out of the UIA scan.</summary>
+    public IReadOnlyList<string>? BrowserTabs { get; init; }
 }
 
 /// <summary>
 /// Reads the front window through UI Automation (the Windows twin of Screen.swift).
+/// Includes folded browser URL/tab extraction, 5 ms local Target-Snap, and A4 Self-Healing UiAnchor capture &amp; T1-T4 resolution.
 /// Every call is blocking and must run off the UI thread: UI Automation may call back into JARVIS's own windows.
 /// </summary>
 internal sealed class Screen : IDisposable
@@ -48,6 +62,9 @@ internal sealed class Screen : IDisposable
     /// </summary>
     public const int TransactionMs = 400, ConnectionMs = 500, MostTimeouts = 2;
 
+    private const int AnchorRawPatchPx = 32; // Downsampled 2x -> 16x16 grayscale patch
+    private const int AnchorSearchMarginPx = 48; // +/- 48 px search window around projected center
+
     private readonly UIA3Automation automation = new();
     private readonly CacheRequest cache, fastCache, scrollCache;
     private readonly ConditionBase controls, interactiveCondition;
@@ -56,7 +73,15 @@ internal sealed class Screen : IDisposable
     private readonly PropertyId toggleState, isSelected, isToggleAvail, isSelectAvail;
     private readonly PropertyId isRangeAvail, rangeValue, rangeMin, rangeMax;
     private readonly PropertyId isScrollAvail, vertScrollable;
+    private readonly PropertyId isValueAvail, valueProp;
     private const double ScrollNoScroll = -1.0;
+
+    private static readonly ConcurrentDictionary<nint, BrowserScanInfo> BrowserCache = new();
+
+    private static readonly HashSet<string> BrowserExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe", "arc.exe", "comet.exe", "firefox.exe",
+    };
 
     /// <summary>Time-outs in the read that runs on this thread. Every read runs on one worker thread from start to end.</summary>
     [ThreadStatic] private static int timeouts;
@@ -111,6 +136,9 @@ internal sealed class Screen : IDisposable
         rangeMax = lib.RangeValue.Maximum;
         isScrollAvail = lib.PatternAvailability.IsScrollPatternAvailable;
         vertScrollable = lib.Scroll.VerticallyScrollable;
+        isValueAvail = lib.PatternAvailability.IsValuePatternAvailable;
+        valueProp = lib.Value.Value;
+
         // Element and Children: one cross-process call brings an element and its children's properties, so the walk
         // reads every second level from the cache.
         cache = new CacheRequest { TreeScope = TreeScope.Element | TreeScope.Children, AutomationElementMode = AutomationElementMode.Full, TreeFilter = controls };
@@ -119,18 +147,22 @@ internal sealed class Screen : IDisposable
             e.ControlType, e.Name, e.BoundingRectangle, e.IsEnabled, e.IsOffscreen, e.HelpText, e.IsPassword, e.FrameworkId, e.AriaRole, e.AutomationId, e.ProcessId,
             toggleState, isSelected, isToggleAvail, isSelectAvail,
             isRangeAvail, rangeValue, rangeMin, rangeMax,
+            isValueAvail, valueProp,
             lib.PatternAvailability.IsInvokePatternAvailable,
         })
             cache.Add(p);
+
         fastCache = new CacheRequest { TreeScope = TreeScope.Element, AutomationElementMode = AutomationElementMode.Full, TreeFilter = controls };
         foreach (var p in new[]
         {
             e.ControlType, e.Name, e.BoundingRectangle, e.IsEnabled, e.IsOffscreen, e.HelpText, e.IsPassword, e.FrameworkId, e.AriaRole, e.AutomationId, e.ProcessId,
             toggleState, isSelected, isToggleAvail, isSelectAvail,
             isRangeAvail, rangeValue, rangeMin, rangeMax,
+            isValueAvail, valueProp,
             lib.PatternAvailability.IsInvokePatternAvailable,
         })
             fastCache.Add(p);
+
         scrollCache = new CacheRequest { TreeScope = TreeScope.Element | TreeScope.Children, AutomationElementMode = AutomationElementMode.Full, TreeFilter = controls };
         foreach (var p in new[] { e.FrameworkId, e.BoundingRectangle, e.IsOffscreen, e.ProcessId, isScrollAvail, vertScrollable })
             scrollCache.Add(p);
@@ -138,6 +170,400 @@ internal sealed class Screen : IDisposable
     }
 
     public void Dispose() => automation.Dispose();
+
+    // ---- Folded browser URL/tab cache (eliminates duplicate FindAllDescendants walks in NativeBridge) ----------
+
+    internal static bool IsBrowserExe(string? exe) =>
+        !string.IsNullOrEmpty(exe) && BrowserExes.Contains(Path.GetFileName(exe));
+
+    internal static void CacheBrowserInfo(nint hwnd, string? url, IReadOnlyList<string>? tabs)
+    {
+        if (hwnd == 0) return;
+        if (string.IsNullOrEmpty(url) && (tabs is null || tabs.Count == 0)) return;
+        if (BrowserCache.Count > 64) BrowserCache.Clear();
+        BrowserCache[hwnd] = new BrowserScanInfo(url, tabs?.ToList() ?? new List<string>(), Environment.TickCount64);
+    }
+
+    internal static bool TryGetCachedBrowserInfo(nint hwnd, out BrowserScanInfo info, int maxAgeMs = 15_000)
+    {
+        if (hwnd != 0 && BrowserCache.TryGetValue(hwnd, out var cached)
+            && Environment.TickCount64 - cached.CapturedTickMs <= maxAgeMs)
+        {
+            info = cached;
+            return true;
+        }
+        info = new BrowserScanInfo(null, Array.Empty<string>(), 0);
+        return false;
+    }
+
+    private void CollectBrowserMetadata(AutomationElement el, Info info, ref string? browserUrl, List<string> browserTabs)
+    {
+        if (info.Type == ControlType.Edit && !info.Password && browserUrl is null)
+        {
+            var looksAddress = info.Id == "view_1012"
+                || info.Name.Contains("address", StringComparison.OrdinalIgnoreCase)
+                || info.Name.Contains("адрес", StringComparison.OrdinalIgnoreCase)
+                || info.Name.Contains("url", StringComparison.OrdinalIgnoreCase);
+            var val = CachedValueText(el);
+            if (!string.IsNullOrEmpty(val) && (looksAddress || val.Contains("://", StringComparison.Ordinal) || val.Contains('.', StringComparison.Ordinal)))
+                browserUrl = val.Length > 140 ? val[..140] : val;
+        }
+        else if (info.Type == ControlType.TabItem && browserTabs.Count < 12)
+        {
+            var name = info.Name.Trim();
+            if (name.Length > 0)
+            {
+                int idx = browserTabs.Count + 1;
+                var shortName = name.Length > 34 ? name[..34] + "..." : name;
+                bool active = IsCachedSelected(el);
+                browserTabs.Add(active ? $"[{idx}] {shortName} (active)" : $"[{idx}] {shortName}");
+            }
+        }
+    }
+
+    private string? CachedValueText(AutomationElement el)
+    {
+        try
+        {
+            var f = el.FrameworkAutomationElement;
+            if (f.TryGetPropertyValue<bool>(isValueAvail, out var hasVal) && hasVal
+                && f.TryGetPropertyValue<string>(valueProp, out var val) && !string.IsNullOrWhiteSpace(val))
+                return val.Trim();
+        }
+        catch { }
+        return null;
+    }
+
+    private bool IsCachedSelected(AutomationElement el)
+    {
+        try
+        {
+            var f = el.FrameworkAutomationElement;
+            return f.TryGetPropertyValue<bool>(isSelectAvail, out var hasSel) && hasSel
+                && f.TryGetPropertyValue<bool>(isSelected, out var on) && on;
+        }
+        catch { return false; }
+    }
+
+    // ---- 5 ms Local Target-Snap (S3) ---------------------------------------------------------------------------
+
+    /// <summary>
+    /// Queries UIA/OCR target boxes within <paramref name="radiusPx"/> physical pixels of (<paramref name="physX"/>, <paramref name="physY"/>).
+    /// If a nearby control matches <paramref name="targetName"/> with &gt;= 0.70 EN/UA token similarity, snaps to its exact bounding-box center.
+    /// Returns null if no confident match lies within the radius (caller keeps original coordinates; Engine bypasses on canvas/game apps).
+    /// </summary>
+    public static TargetSnapResult? TrySnapToLocalTarget(
+        int physX,
+        int physY,
+        string targetName,
+        IReadOnlyList<Target> targets,
+        int radiusPx = 24)
+    {
+        if (string.IsNullOrWhiteSpace(targetName) || targets is null || targets.Count == 0 || radiusPx <= 0)
+            return null;
+
+        const double MinSimilarity = 0.70;
+        Target? best = null;
+        double bestSim = 0.0;
+        double bestDist = double.MaxValue;
+        double bestArea = double.MaxValue;
+
+        for (int i = 0; i < targets.Count; i++)
+        {
+            var t = targets[i];
+            if (string.IsNullOrWhiteSpace(t.Label)) continue;
+            var r = t.Rect;
+            if (!double.IsFinite(r.X) || !double.IsFinite(r.Y) || !double.IsFinite(r.Width) || !double.IsFinite(r.Height))
+                continue;
+            if (r.Width <= 2 || r.Height <= 2) continue;
+            // Skip oversized container regions so clicks don't snap to the center of an entire panel.
+            if (r.Width > 600 && r.Height > 400) continue;
+
+            double dx = physX < r.MinX ? r.MinX - physX : (physX > r.MaxX ? physX - r.MaxX : 0.0);
+            double dy = physY < r.MinY ? r.MinY - physY : (physY > r.MaxY ? physY - r.MaxY : 0.0);
+            double dist = double.Hypot(dx, dy);
+            if (dist > radiusPx) continue;
+
+            double sim = SemanticEngine.TokenSimilarity(targetName, t.Label);
+            if (sim < MinSimilarity) continue;
+
+            double area = r.Width * r.Height;
+            bool better = best is null
+                || sim > bestSim + 0.03
+                || (Math.Abs(sim - bestSim) <= 0.03 && (dist < bestDist - 1.0 || (Math.Abs(dist - bestDist) <= 1.0 && area < bestArea)));
+            if (better)
+            {
+                best = t;
+                bestSim = sim;
+                bestDist = dist;
+                bestArea = area;
+            }
+        }
+
+        if (best is null) return null;
+        int cx = (int)Math.Round((best.Rect.MinX + best.Rect.MaxX) * 0.5);
+        int cy = (int)Math.Round((best.Rect.MinY + best.Rect.MaxY) * 0.5);
+        return new TargetSnapResult(cx, cy, best, bestSim);
+    }
+
+    // ---- A4 Self-Healing UiAnchor Capture & T1-T4 Resolution ---------------------------------------------------
+
+    /// <summary>
+    /// Captures a multi-tier self-healing <see cref="UiAnchor"/> (AutomationId, ControlType, Name, ParentLandmark,
+    /// normalized RelRect, and 16x16 grayscale visual patch) at physical screen coordinates (<paramref name="px"/>, <paramref name="py"/>).
+    /// Returns null for password fields or JARVIS's own windows.
+    /// </summary>
+    public UiAnchor? CaptureAnchor(int px, int py, nint hwnd, Bitmap? frame = null)
+    {
+        if (hwnd == 0 || !Native.IsWindow(hwnd)) return null;
+        var fr = Native.FrameRect(hwnd);
+        var winRect = new RectD(fr.Left, fr.Top, Math.Max(0, fr.Right - fr.Left), Math.Max(0, fr.Bottom - fr.Top));
+        if (winRect.Width <= 4 || winRect.Height <= 4) return null;
+
+        string aid = "", role = "", name = "", parentLandmark = "";
+        RectD elemBox = new(px - 16, py - 16, 32, 32);
+
+        try
+        {
+            var el = automation.FromPoint(new Point(px, py));
+            if (el is not null)
+            {
+                if (el.Properties.ProcessId.ValueOrDefault == self) return null;
+                if (el.Properties.IsPassword.ValueOrDefault) return null;
+                aid = (el.Properties.AutomationId.ValueOrDefault ?? "").Trim();
+                role = RoleOf(el.Properties.ControlType.ValueOrDefault);
+                name = Native.Prefix((el.Properties.Name.ValueOrDefault ?? "").Trim(), 80);
+                var br = el.Properties.BoundingRectangle.ValueOrDefault;
+                if (br.Width > 2 && br.Height > 2 && double.IsFinite(br.X) && double.IsFinite(br.Y))
+                    elemBox = new RectD(br.X, br.Y, br.Width, br.Height);
+                parentLandmark = FindParentLandmark(el);
+            }
+        }
+        catch (Exception e) { Native.Log("capture anchor uia", e); }
+
+        var (relX, relY, relW, relH) = UiAnchor.NormalizeRect(elemBox, winRect);
+        int patchCx = elemBox.Width > 2 ? (int)Math.Round((elemBox.MinX + elemBox.MaxX) * 0.5) : px;
+        int patchCy = elemBox.Height > 2 ? (int)Math.Round((elemBox.MinY + elemBox.MaxY) * 0.5) : py;
+        string? patchB64 = null;
+        try
+        {
+            var gray32 = ExtractGrayRegion(patchCx - AnchorRawPatchPx / 2, patchCy - AnchorRawPatchPx / 2, AnchorRawPatchPx, AnchorRawPatchPx, winRect, frame);
+            if (gray32 is not null)
+            {
+                var patch16 = UiAnchorMatcher.DownsampleGrayTo16x16(gray32, AnchorRawPatchPx, AnchorRawPatchPx);
+                patchB64 = UiAnchor.EncodePatch(patch16);
+            }
+        }
+        catch (Exception e) { Native.Log("capture anchor patch", e); }
+
+        return new UiAnchor(aid, role, name, parentLandmark, relX, relY, relW, relH, patchB64);
+    }
+
+    /// <summary>
+    /// Resolves a saved <see cref="UiAnchor"/> inside <paramref name="hwnd"/> using tiered self-healing fallback:
+    /// T1 AutomationId -&gt; T2 ParentLandmark+Role -&gt; T3 RelRect -&gt; T4 16x16 grayscale NCC template match within +/-48px.
+    /// </summary>
+    public UiAnchorMatch? ResolveAnchor(UiAnchor anchor, nint hwnd, Bitmap? frame = null)
+    {
+        if (anchor is null || hwnd == 0 || !Native.IsWindow(hwnd)) return null;
+        var fr = Native.FrameRect(hwnd);
+        var winRect = new RectD(fr.Left, fr.Top, Math.Max(0, fr.Right - fr.Left), Math.Max(0, fr.Bottom - fr.Top));
+        if (winRect.Width <= 4 || winRect.Height <= 4) return null;
+
+        // Tiers 1-3: UIA candidate scan with lazy ParentLandmark lookup only on role-matching elements.
+        var candidates = new List<UiAnchorCandidate>();
+        timeouts = 0;
+        try
+        {
+            using (fastCache.Activate())
+            {
+                if (Root(hwnd) is { } root)
+                {
+                    var found = root.FindAllDescendants(interactiveCondition);
+                    int landmarkBudget = 12;
+                    for (int i = 0; i < found.Length && candidates.Count < MostItems && !TimedOut; i++)
+                    {
+                        var el = found[i];
+                        if (Read(el) is not { } info || info.Password || !info.Enabled || info.Offscreen) continue;
+                        var box = info.Box;
+                        if (box.Width <= 2 || box.Height <= 2 || !Intersects(box, winRect)) continue;
+                        var role = Role(info, ControlType.Unknown) ?? RoleOf(info.Type);
+                        var (rx, ry, rw, rh) = UiAnchor.NormalizeRect(box, winRect);
+
+                        string parentLm = "";
+                        if (landmarkBudget > 0
+                            && !string.IsNullOrWhiteSpace(anchor.ParentLandmark)
+                            && (string.Equals(role, anchor.ControlType, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(RoleOf(info.Type), anchor.ControlType, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            landmarkBudget--;
+                            parentLm = FindParentLandmark(el);
+                        }
+
+                        candidates.Add(new UiAnchorCandidate(
+                            candidates.Count,
+                            info.Id,
+                            role,
+                            Native.Prefix(info.Name.Trim(), 80),
+                            parentLm,
+                            box,
+                            rx, ry, rw, rh));
+                    }
+                }
+            }
+        }
+        catch (Exception e) { Failed("resolve anchor uia", e); }
+
+        if (candidates.Count > 0)
+        {
+            var uiaMatch = UiAnchorMatcher.MatchBest(anchor, candidates, winRect);
+            if (uiaMatch is not null && uiaMatch.Tier != UiAnchorTier.None)
+                return uiaMatch;
+        }
+
+        // Tier 4: 16x16 grayscale NCC template match within +/-48 px physical search window around projected rect center.
+        if (anchor.HasPatch && anchor.DecodePatch() is { Length: UiAnchorMatcher.PatchLength } template && anchor.HasRelativeRect)
+        {
+            try
+            {
+                var projected = anchor.ProjectToWindow(winRect);
+                int projCx = (int)Math.Round((projected.MinX + projected.MaxX) * 0.5);
+                int projCy = (int)Math.Round((projected.MinY + projected.MaxY) * 0.5);
+
+                const int searchRawSize = AnchorRawPatchPx + AnchorSearchMarginPx * 2; // 128 x 128 physical px (+/- 48px around 32x32 patch)
+                const int searchHalfSize = searchRawSize / 2; // 64 x 64 at 2x downsample (matches 16x16 patch scale)
+                int searchLeft = projCx - searchRawSize / 2;
+                int searchTop = projCy - searchRawSize / 2;
+
+                var rawGray = ExtractGrayRegion(searchLeft, searchTop, searchRawSize, searchRawSize, winRect, frame);
+                if (rawGray is not null)
+                {
+                    var halfGray = DownsampleGray2x(rawGray, searchRawSize, searchRawSize);
+                    var hit = UiAnchorMatcher.FindBestPatchOffset(
+                        template,
+                        halfGray,
+                        searchHalfSize,
+                        searchHalfSize,
+                        stride: 2,
+                        nccThreshold: UiAnchorMatcher.DefaultNccThreshold);
+                    if (hit is { } best)
+                    {
+                        double centerX = searchLeft + best.BestX * 2.0 + AnchorRawPatchPx * 0.5;
+                        double centerY = searchTop + best.BestY * 2.0 + AnchorRawPatchPx * 0.5;
+                        double w = Math.Max(16.0, projected.Width);
+                        double h = Math.Max(16.0, projected.Height);
+                        var resolvedRect = new RectD(centerX - w * 0.5, centerY - h * 0.5, w, h);
+                        return new UiAnchorMatch(-1, UiAnchorTier.T4VisualPatch, best.Score, resolvedRect, $"T4 VisualPatch NCC={best.Score:F2}");
+                    }
+                }
+            }
+            catch (Exception e) { Native.Log("resolve anchor t4", e); }
+        }
+
+        return null;
+    }
+
+    private string FindParentLandmark(AutomationElement el)
+    {
+        try
+        {
+            var cur = walker.GetParent(el);
+            for (int depth = 0; depth < 6 && cur is not null; depth++)
+            {
+                var ct = cur.Properties.ControlType.ValueOrDefault;
+                var nm = (cur.Properties.Name.ValueOrDefault ?? "").Trim();
+                var id = (cur.Properties.AutomationId.ValueOrDefault ?? "").Trim();
+                bool isContainer = ct is ControlType.ToolBar or ControlType.Pane or ControlType.Group or ControlType.Tab
+                    or ControlType.MenuBar or ControlType.List or ControlType.Tree or ControlType.Header or ControlType.AppBar or ControlType.Document or ControlType.Window;
+                if (isContainer)
+                {
+                    if (nm.Length >= 2 && nm.Length <= 60) return Native.Prefix(nm, 60);
+                    if (id.Length >= 2 && id.Length <= 60) return Native.Prefix(id, 60);
+                }
+                cur = walker.GetParent(cur);
+            }
+        }
+        catch { }
+        return "";
+    }
+
+    private static byte[]? ExtractGrayRegion(int physLeft, int physTop, int width, int height, RectD winRect, Bitmap? frame)
+    {
+        if (width <= 0 || height <= 0) return null;
+
+        if (frame is not null && frame.Width > 0 && frame.Height > 0 && winRect.Width > 0 && winRect.Height > 0)
+        {
+            double sx = frame.Width / winRect.Width;
+            double sy = frame.Height / winRect.Height;
+            int fx = (int)Math.Round((physLeft - winRect.MinX) * sx);
+            int fy = (int)Math.Round((physTop - winRect.MinY) * sy);
+            int fw = Math.Max(1, (int)Math.Round(width * sx));
+            int fh = Math.Max(1, (int)Math.Round(height * sy));
+            if (fx >= 0 && fy >= 0 && fx + fw <= frame.Width && fy + fh <= frame.Height)
+            {
+                using var crop = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(crop))
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    g.DrawImage(frame, new Rectangle(0, 0, width, height), new Rectangle(fx, fy, fw, fh), GraphicsUnit.Pixel);
+                }
+                return BitmapToGrayBytes(crop);
+            }
+        }
+
+        using var pooled = ScreenLook.CaptureRegionBitBltPooled(physLeft, physTop, width, height);
+        if (pooled is null) return null;
+        var buf = pooled.Buffer;
+        var gray = new byte[width * height];
+        for (int i = 0, p = 0; i < gray.Length; i++, p += 4)
+            gray[i] = (byte)((buf[p + 2] * 77 + buf[p + 1] * 150 + buf[p] * 29) >> 8);
+        return gray;
+    }
+
+    private static byte[] BitmapToGrayBytes(Bitmap bmp)
+    {
+        int w = bmp.Width, h = bmp.Height;
+        int rowBytes = w * 4;
+        var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var raw = ArrayPool<byte>.Shared.Rent(rowBytes * h);
+        try
+        {
+            if (data.Stride == rowBytes)
+                Marshal.Copy(data.Scan0, raw, 0, rowBytes * h);
+            else
+                for (int y = 0; y < h; y++)
+                    Marshal.Copy(data.Scan0 + y * data.Stride, raw, y * rowBytes, rowBytes);
+
+            var gray = new byte[w * h];
+            for (int i = 0, p = 0; i < gray.Length; i++, p += 4)
+                gray[i] = (byte)((raw[p + 2] * 77 + raw[p + 1] * 150 + raw[p] * 29) >> 8);
+            return gray;
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+            ArrayPool<byte>.Shared.Return(raw);
+        }
+    }
+
+    private static byte[] DownsampleGray2x(byte[] gray, int width, int height)
+    {
+        int outW = width / 2, outH = height / 2;
+        var dst = new byte[outW * outH];
+        for (int y = 0; y < outH; y++)
+        {
+            int r0 = (y * 2) * width;
+            int r1 = r0 + width;
+            int outRow = y * outW;
+            for (int x = 0; x < outW; x++)
+            {
+                int sx = x * 2;
+                int sum = gray[r0 + sx] + gray[r0 + sx + 1] + gray[r1 + sx] + gray[r1 + sx + 1];
+                dst[outRow + x] = (byte)(sum >> 2);
+            }
+        }
+        return dst;
+    }
 
     // ---- the screen reader flag ---------------------------------------------------------------------------------
 
@@ -156,8 +582,6 @@ internal sealed class Screen : IDisposable
 
     static Screen()
     {
-        // A normal exit and a crash both put the flag back. A killed process cannot; the flag is set without
-        // SPIF_UPDATEINIFILE, so it is not saved and ends with the Windows session at the latest.
         AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreAppAccessibility();
         AppDomain.CurrentDomain.UnhandledException += (_, _) => RestoreAppAccessibility();
     }
@@ -173,7 +597,6 @@ internal sealed class Screen : IDisposable
         {
             if (!SystemParametersInfoGet(SPI_GETSCREENREADER, 0, out var on, 0) || on != 0) return;
             if (Interlocked.CompareExchange(ref screenReaderOn, 1, 0) != 0) return;
-            // SPIF_SENDCHANGE tells running apps through WM_SETTINGCHANGE, so open browsers switch too.
             if (!SystemParametersInfoSet(SPI_SETSCREENREADER, 1, 0, SPIF_SENDCHANGE))
             {
                 Interlocked.Exchange(ref screenReaderOn, 0);
@@ -216,10 +639,6 @@ internal sealed class Screen : IDisposable
 
     private static bool TimedOut => timeouts >= MostTimeouts;
 
-    /// <summary>
-    /// Cleared if a window root ever has no cached children while a live read finds some. That would mean this Windows
-    /// build does not cache children as documented, and every read then asks the app directly (slower, still right).
-    /// </summary>
     private volatile bool cachedKidsWork = true;
 
     private void CheckCachedKids(AutomationElement root)
@@ -237,11 +656,6 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Native.Log("cached children check", e); }
     }
 
-    /// <summary>
-    /// An element's control children. <paramref name="cached"/> says the element came with its children in the cache
-    /// (from FromHandle or FindAll while the cache is on), so no call to the app is needed. The flag in the answer says
-    /// the same for the children: true when they were fetched with the cache on.
-    /// </summary>
     private (AutomationElement[] Kids, bool Cached) Kids(AutomationElement el, bool cached)
     {
         if (cached && cachedKidsWork)
@@ -273,7 +687,6 @@ internal sealed class Screen : IDisposable
             ControlType.Hyperlink => "link",
             ControlType.ComboBox => "popup",
             ControlType.MenuItem => parent == ControlType.MenuBar ? "menu" : "menuitem",
-            // The search role comes from the app or page's own role, never from a label. Safety relies on that.
             ControlType.Edit => i.Password ? "password" : "field",
             ControlType.Document => IsPage(i) ? null : i.Password ? "password" : "textarea",
             ControlType.TabItem => "tab",
@@ -296,8 +709,6 @@ internal sealed class Screen : IDisposable
 
     private static bool IsFieldRole(string role) => role is "field" or "textarea" or "search" or "password";
 
-    /// <summary>Mac: title, description, then placeholder and help for fields. Never what is written inside a field.</summary>
-    /// <param name="deep">False: name and help only, no calls to the app (the read is out of time).</param>
     private string Label(AutomationElement el, Info i, string role, bool kidsCached = false, bool deep = true)
     {
         var label = new[] { i.Name, i.Help }.Select(s => s.Trim()).FirstOrDefault(s => s.Length > 0) ?? "";
@@ -314,7 +725,6 @@ internal sealed class Screen : IDisposable
         return Native.Prefix(label, 120);
     }
 
-    /// <summary>Compact slider value and range read from cached RangeValue properties (or live when outside a cache scope).</summary>
     private string SliderRangeText(AutomationElement el)
     {
         try
@@ -354,7 +764,6 @@ internal sealed class Screen : IDisposable
         return "";
     }
 
-    /// <summary>The check mark read purely from cached availability &amp; value properties (zero PatternNotCachedException spam).</summary>
     private bool? Checked(AutomationElement el, string role)
     {
         try
@@ -375,25 +784,15 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Failed("root", e); return null; }
     }
 
-    /// <summary>
-    /// The numbered control list, as the AI sees it. Open menus and drop-downs of the same app come first.
-    /// One clock covers the walk and the labels: the walk keeps a little time for labels, and labels that need a look
-    /// inside a control stop when the budget is spent (they keep their name and help).
-    /// </summary>
     public Shot? Scan(Front front, int budgetMs = ScanBudgetMs)
     {
         var clock = Stopwatch.StartNew();
         timeouts = 0;
 
-        // When a classic Win32 dropdown menu (#32768 / ComboLBox) is open, the owner window sits in
-        // WM_ENTERMENULOOP and stalls UIA FromHandle/FindAllDescendants with 0x80131505 / 0x80040201.
-        // Scan ONLY the open menu popup(s) without touching the blocked main window behind them.
         var menuPopups = front.MenuPopups();
         if (menuPopups.Count > 0)
             return ScanMenuPopups(front, menuPopups, clock, Math.Min(budgetMs, 260));
 
-        // Fast path: single cross-process FindAllBuildCache (5-10x faster on Electron/Chrome/Chromium apps).
-        // Skip on apps where FindAllDescendants stalls modal dialogs / Win32 menu loops (e.g. MS Paint, KiCad).
         if (Launch.AvoidFastUiaScan(front.Exe))
             budgetMs = Math.Min(budgetMs, 350);
         else if (TryFastScan(front, clock, budgetMs) is { } fastShot)
@@ -404,6 +803,9 @@ internal sealed class Screen : IDisposable
         RectD frame;
         int index = 0, total;
         bool web = false, webReady = false;
+        bool isBrowser = IsBrowserExe(front.Exe);
+        string? browserUrl = null;
+        var browserTabs = new List<string>(12);
         var items = new List<Item>();
         var walkMs = budgetMs * 85 / 100;
         using (cache.Activate())
@@ -420,9 +822,10 @@ internal sealed class Screen : IDisposable
                 var (node, inWindow, parent, isRoot, kidsCached) = queue[index++];
                 if ((isRoot ? top : Read(node)) is not { } info) continue;
                 var box = info.Box;
-                // Scrolled away or outside the window: skip it and everything in it. Menus may hang outside.
                 if (inWindow && !isRoot && !Empty(box) && !Intersects(box, frame) && info.Type != ControlType.Menu) continue;
                 if (info.Framework is "Chrome" or "Gecko") web = true;
+                if (isBrowser)
+                    CollectBrowserMetadata(node, info, ref browserUrl, browserTabs);
                 if (Role(info, parent) is { } role && box.Width > 2 && box.Height > 2 && info.Enabled && !info.Offscreen)
                     found.Add((node, info, role, kidsCached));
                 if (Leaves.Contains(info.Type) || (info.Type == ControlType.Document && !IsPage(info))) continue;
@@ -435,7 +838,6 @@ internal sealed class Screen : IDisposable
                 foreach (var k in kids.Kids.Take(400)) queue.Add((k, inWindow && info.Type != ControlType.Menu, info.Type, false, kids.Cached));
             }
             total = queue.Count;
-            // Labels may need the text inside a control; check marks come from the cache. Both inside the same clock.
             foreach (var (el, info, role, kidsCached) in found)
             {
                 var deep = clock.ElapsedMilliseconds < budgetMs && !TimedOut;
@@ -443,7 +845,15 @@ internal sealed class Screen : IDisposable
                 items.Add(new Item(new Target(role, label, role is "checkbox" or "radio" ? Checked(el, role) : null, info.Box), el));
             }
         }
-        return new Shot(front, frame, items, index == total && !TimedOut, clock.Elapsed.TotalMilliseconds) { Web = web, WebReady = webReady };
+        if (isBrowser)
+            CacheBrowserInfo(front.Hwnd, browserUrl, browserTabs);
+        return new Shot(front, frame, items, index == total && !TimedOut, clock.Elapsed.TotalMilliseconds)
+        {
+            Web = web,
+            WebReady = webReady,
+            BrowserUrl = browserUrl,
+            BrowserTabs = browserTabs.Count > 0 ? browserTabs : null,
+        };
     }
 
     private Shot ScanMenuPopups(Front front, IReadOnlyList<nint> menuPopups, Stopwatch clock, int budgetMs)
@@ -493,6 +903,9 @@ internal sealed class Screen : IDisposable
                 var frame = Empty(top.Box) ? new RectD(-1e6, -1e6, 2e6, 2e6) : top.Box;
                 bool web = top.Framework is "Chrome" or "Gecko";
                 bool webReady = false;
+                bool isBrowser = IsBrowserExe(front.Exe);
+                string? browserUrl = null;
+                var browserTabs = new List<string>(12);
                 var items = new List<Item>(Math.Min(MostItems, 64));
 
                 void Collect(AutomationElement scopeRoot, bool isPopup)
@@ -504,22 +917,24 @@ internal sealed class Screen : IDisposable
 
                     foreach (var el in found)
                     {
-                        if (items.Count >= MostItems || clock.ElapsedMilliseconds >= budgetMs || TimedOut) break;
+                        if (clock.ElapsedMilliseconds >= budgetMs || TimedOut) break;
                         if (Read(el) is not { } info) continue;
                         if (info.Framework is "Chrome" or "Gecko") web = true;
+                        if (isBrowser && !isPopup)
+                            CollectBrowserMetadata(el, info, ref browserUrl, browserTabs);
                         if (info.Type == ControlType.Document && IsPage(info))
                         {
                             web = true;
                             webReady = true;
                             continue;
                         }
+                        if (items.Count >= MostItems) continue;
                         if (!info.Enabled || info.Offscreen) continue;
                         var box = info.Box;
                         if (box.Width <= 2 || box.Height <= 2) continue;
                         if (!isPopup && !Empty(box) && !Intersects(box, frame)) continue;
                         if (Role(info, ControlType.Unknown) is not { } role) continue;
                         if (role == "custom") continue;
-                        // Skip unnamed Custom nodes without ARIA interactive roles (Role already returns null for those).
                         var label = Label(el, info, role, kidsCached: false, deep: false);
                         items.Add(new Item(new Target(role, label, role is "checkbox" or "radio" ? Checked(el, role) : null, box), el));
                     }
@@ -531,10 +946,14 @@ internal sealed class Screen : IDisposable
 
                 if (TimedOut || items.Count == 0) return null;
                 if (web && items.Count > 0) webReady = true;
+                if (isBrowser)
+                    CacheBrowserInfo(front.Hwnd, browserUrl, browserTabs);
                 return new Shot(front, frame, items, items.Count < MostItems && !TimedOut, clock.Elapsed.TotalMilliseconds)
                 {
                     Web = web,
                     WebReady = webReady,
+                    BrowserUrl = browserUrl,
+                    BrowserTabs = browserTabs.Count > 0 ? browserTabs : null,
                 };
             }
         }
@@ -545,7 +964,6 @@ internal sealed class Screen : IDisposable
         }
     }
 
-    /// <summary>The control that has the keyboard, when it belongs to this app.</summary>
     public (Target Target, AutomationElement Element)? Focus(Front front)
     {
         timeouts = 0;
@@ -574,7 +992,6 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Native.Log("focus", e); return null; }
     }
 
-    /// <summary>The same control read again, so a stale or renamed control never gets a click.</summary>
     public Target? Current(AutomationElement el)
     {
         timeouts = 0;
@@ -585,12 +1002,11 @@ internal sealed class Screen : IDisposable
 
     public enum Hit { Clear, Covered, OtherApp }
 
-    /// <summary>What a real click at this point would hit.</summary>
     public Hit HitTest(AutomationElement el, PointD at, Front front)
     {
         try
         {
-            var found = automation.FromPoint(new System.Drawing.Point((int)Math.Round(at.X), (int)Math.Round(at.Y)));
+            var found = automation.FromPoint(new Point((int)Math.Round(at.X), (int)Math.Round(at.Y)));
             if (found is null) return Hit.Covered;
             var pid = found.Properties.ProcessId.ValueOrDefault;
             if (pid == self) return Hit.Covered;
@@ -606,10 +1022,6 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Native.Log("hit", e); return Hit.Covered; }
     }
 
-    /// <summary>
-    /// Uses the control without the mouse: Toggle for check boxes, Invoke for buttons and links, then Select or Expand.
-    /// Invoke can wait until a dialog it opened is closed, so it gets a short time and then counts as done.
-    /// </summary>
     public bool Press(Item it)
     {
         var el = it.Element;
@@ -640,7 +1052,6 @@ internal sealed class Screen : IDisposable
         return false;
     }
 
-    /// <summary>Sets a slider or range control directly through UIA RangeValuePattern without moving the mouse.</summary>
     public bool SetSliderValue(Item it, double value, out string detail)
     {
         detail = "";
@@ -682,10 +1093,6 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Failed("scrollable", e); return false; }
     }
 
-    /// <summary>
-    /// Scrolls a native scrollable control directly through UIA ScrollPattern without moving the mouse cursor.
-    /// Returns false whenever UIA scrolling is unsupported, unreliable (Chrome/Gecko), or produces no movement so the caller falls back to the wheel.
-    /// </summary>
     public bool TryScroll(Front front, int lines)
     {
         if (lines == 0) return true;
@@ -693,7 +1100,6 @@ internal sealed class Screen : IDisposable
         timeouts = 0;
         AutomationElement? target = null;
 
-        // 1. Prefer the focused element or its nearest vertically scrollable ancestor in the same app.
         try
         {
             var focused = automation.FocusedElement();
@@ -712,7 +1118,6 @@ internal sealed class Screen : IDisposable
         }
         catch (Exception e) { Failed("scroll focus", e); }
 
-        // 2. Otherwise BFS the front window within a tight ~80ms budget to find the primary scrollable pane.
         if (target is null && clock.ElapsedMilliseconds < 80 && !TimedOut)
         {
             AutomationElement? best = null;
@@ -753,7 +1158,6 @@ internal sealed class Screen : IDisposable
 
         if (target is null) return false;
 
-        // 3. Execute live ScrollPattern outside the cache scope and verify VerticalScrollPercent actually moved.
         try
         {
             if (!target.Patterns.Scroll.TryGetPattern(out var sp)) return false;
@@ -778,7 +1182,6 @@ internal sealed class Screen : IDisposable
             var after = sp.VerticalScrollPercent.ValueOrDefault;
             if (double.IsFinite(after) && Math.Abs(after - before) >= 0.01) return true;
 
-            // Fallback to proportional SetScrollPercent when Scroll() is a no-op on custom controls.
             var view = sp.VerticalViewSize.ValueOrDefault;
             var stepPct = Math.Clamp(abs * Math.Max(1.5, (double.IsFinite(view) && view > 0 ? view : 20.0) * 0.04), 2.0, 45.0);
             var next = Math.Clamp(before + (down ? stepPct : -stepPct), 0.0, 100.0);
@@ -793,10 +1196,6 @@ internal sealed class Screen : IDisposable
         return false;
     }
 
-    /// <summary>
-    /// Puts text into an empty native field in one go. Never on web pages and Electron apps: their scripts may not notice.
-    /// Returns false to fall back to typing.
-    /// </summary>
     public bool SetEmpty(AutomationElement el, string text)
     {
         try
@@ -811,7 +1210,6 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Native.Log("set value", e); return false; }
     }
 
-    /// <summary>The cursor is in a search field that still holds an earlier search.</summary>
     public bool OldSearch(Front front)
     {
         if (Focus(front) is not { } f || f.Target.Role != "search") return false;
@@ -819,7 +1217,6 @@ internal sealed class Screen : IDisposable
         catch (Exception e) { Native.Log("old search", e); return false; }
     }
 
-    /// <summary>Where things are in the window. It changes when the page moves, and says nothing about the content.</summary>
     public int? Layout(Front front)
     {
         var clock = Stopwatch.StartNew();
@@ -841,10 +1238,6 @@ internal sealed class Screen : IDisposable
         }
     }
 
-    /// <summary>
-    /// What the window says, in reading order, for a request that needs an answer. Never what is inside text fields.
-    /// Documents with no parts of their own (Notepad, Word) give their visible text through the Text pattern.
-    /// </summary>
     public List<string> Words(Front front)
     {
         var clock = Stopwatch.StartNew();
@@ -885,12 +1278,11 @@ internal sealed class Screen : IDisposable
         return output;
     }
 
-    /// <summary>Lightweight semantic element lookup at a screen coordinate for workflow recording. Returns null for password controls.</summary>
     public (string Role, string Label)? ElementAtPoint(PointD pt)
     {
         try
         {
-            var el = automation.FromPoint(new System.Drawing.Point((int)pt.X, (int)pt.Y));
+            var el = automation.FromPoint(new Point((int)pt.X, (int)pt.Y));
             if (el is null) return null;
             if (el.Properties.ProcessId.ValueOrDefault == self) return null;
             if (el.Properties.IsPassword.ValueOrDefault) return ("password", "");

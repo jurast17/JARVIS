@@ -10,10 +10,16 @@ namespace JARVIS.App;
 
 /// <summary>
 /// Private local clipboard history ring (last 30 items: text, URLs, file lists, images).
-/// Listens to WM_CLIPBOARDUPDATE on JARVIS's hidden message window and strictly skips password apps.
+/// Listens to WM_CLIPBOARDUPDATE on JARVIS's hidden message window and strictly skips password apps
+/// as well as Windows clipboard privacy formats (<c>ExcludeClipboardContentFromMonitorProcessing</c>,
+/// <c>CanIncludeInClipboardHistory</c>, and <c>Clipboard Viewer Ignore</c>).
 /// </summary>
 internal sealed class ClipboardMonitor
 {
+    private const string FormatExcludeMonitor = "ExcludeClipboardContentFromMonitorProcessing";
+    private const string FormatCanIncludeHistory = "CanIncludeInClipboardHistory";
+    private const string FormatViewerIgnore = "Clipboard Viewer Ignore";
+
     private static readonly Regex KvRx = new(@"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:""([^""]*)""|'([^']*)'|(\S+))", RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private readonly Settings settings;
     private readonly Dispatcher ui;
@@ -21,6 +27,7 @@ internal sealed class ClipboardMonitor
     private readonly string imgDir = Path.Combine(Settings.LocalFolder, "clipboard");
     private int imageSeq = 1;
     private volatile bool suppressNext;
+    private long suppressUntilTick;
 
     public int Count => ring.Count;
     public event Action? Changed;
@@ -29,17 +36,71 @@ internal sealed class ClipboardMonitor
     {
         this.settings = settings;
         this.ui = ui;
+        PruneOrphanedImagesOnStartup();
+    }
+
+    private void PruneOrphanedImagesOnStartup()
+    {
+        try
+        {
+            if (!Directory.Exists(imgDir)) return;
+            var orphans = Directory.GetFiles(imgDir, "clip_*.png");
+            if (orphans.Length == 0) return;
+            _ = Task.Run(() =>
+            {
+                foreach (var path in orphans) DeleteQuiet(path);
+            });
+        }
+        catch { }
+    }
+
+    private static bool IsExcludedByPrivacyFormat()
+    {
+        try
+        {
+            if (Clipboard.ContainsData(FormatExcludeMonitor) || Clipboard.ContainsData(FormatViewerIgnore))
+                return true;
+
+            if (Clipboard.ContainsData(FormatCanIncludeHistory))
+            {
+                var raw = Clipboard.GetData(FormatCanIncludeHistory);
+                if (raw is MemoryStream ms)
+                {
+                    var bytes = ms.ToArray();
+                    if (bytes.Length >= 4 && BitConverter.ToInt32(bytes, 0) == 0)
+                        return true;
+                }
+                else if (raw is byte[] buf)
+                {
+                    if (buf.Length >= 4 && BitConverter.ToInt32(buf, 0) == 0)
+                        return true;
+                }
+                else if (raw is int iv && iv == 0)
+                {
+                    return true;
+                }
+                else if (raw is uint uv && uv == 0)
+                {
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
     }
 
     public void OnClipboardUpdate()
     {
         if (!settings.ClipboardHistoryEnabled) return;
         if (suppressNext) { suppressNext = false; return; }
+        var until = Interlocked.Exchange(ref suppressUntilTick, 0);
+        if (until > 0 && Environment.TickCount64 <= until) return;
 
         try
         {
             var front = Front.Current();
             if (front is not null && Safety.IsPasswordApp(front.Exe)) return;
+            if (IsExcludedByPrivacyFormat()) return;
             var sourceApp = front?.Name ?? "";
 
             if (Clipboard.ContainsFileDropList())
@@ -140,22 +201,36 @@ internal sealed class ClipboardMonitor
                 await ui.InvokeAsync(() =>
                 {
                     suppressNext = true;
-                    if (entry.Kind == ClipboardKind.Image && !string.IsNullOrEmpty(entry.ImagePath) && File.Exists(entry.ImagePath))
+                    try
                     {
-                        var img = new BitmapImage(new Uri(entry.ImagePath));
-                        Clipboard.SetImage(img);
-                        PainterBridge.LastAttachedImagePath = entry.ImagePath;
+                        if (entry.Kind == ClipboardKind.Image && !string.IsNullOrEmpty(entry.ImagePath) && File.Exists(entry.ImagePath))
+                        {
+                            var img = new BitmapImage();
+                            img.BeginInit();
+                            img.CacheOption = BitmapCacheOption.OnLoad;
+                            img.UriSource = new Uri(entry.ImagePath);
+                            img.EndInit();
+                            img.Freeze();
+                            Clipboard.SetImage(img);
+                            PainterBridge.LastAttachedImagePath = entry.ImagePath;
+                        }
+                        else if (entry.Kind == ClipboardKind.FilePaths)
+                        {
+                            var col = new System.Collections.Specialized.StringCollection();
+                            foreach (var p in entry.FullText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                                col.Add(p);
+                            Clipboard.SetFileDropList(col);
+                        }
+                        else
+                        {
+                            Clipboard.SetText(entry.FullText);
+                        }
+                        // Suppress only the immediate async WM_CLIPBOARDUPDATE echo caused by our own Set* call.
+                        Interlocked.Exchange(ref suppressUntilTick, Environment.TickCount64 + 800);
                     }
-                    else if (entry.Kind == ClipboardKind.FilePaths)
+                    finally
                     {
-                        var col = new System.Collections.Specialized.StringCollection();
-                        foreach (var p in entry.FullText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-                            col.Add(p);
-                        Clipboard.SetFileDropList(col);
-                    }
-                    else
-                    {
-                        Clipboard.SetText(entry.FullText);
+                        suppressNext = false;
                     }
                 });
                 return $"Restored clipboard entry #{entry.Id} ({entry.Kind}) to the system clipboard.";
@@ -171,8 +246,20 @@ internal sealed class ClipboardMonitor
                     throw new Miss("No captured clipboard image found.");
                 if (map.TryGetValue("out", out var outPath) && !string.IsNullOrWhiteSpace(outPath))
                 {
-                    var dest = Path.GetFullPath(outPath);
-                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    string dest;
+                    try
+                    {
+                        dest = Path.GetFullPath(Environment.ExpandEnvironmentVariables(outPath.Trim().Trim('"')));
+                    }
+                    catch (Exception e)
+                    {
+                        throw new Miss($"Invalid output path: {e.Message}");
+                    }
+                    var destDir = Path.GetDirectoryName(dest);
+                    if (string.IsNullOrEmpty(destDir) || FileAutomation.IsProtectedDirectory(destDir))
+                        throw new Miss($"Refusing to save clipboard image into protected or invalid directory: '{dest}'.");
+                    Directory.CreateDirectory(destDir);
+                    UndoBridge.SnapshotBeforeWrite("clipboard", $"Save clipboard image #{entry.Id}", dest);
                     File.Copy(entry.ImagePath, dest, overwrite: true);
                     return $"Saved clipboard image #{entry.Id} to {dest}";
                 }

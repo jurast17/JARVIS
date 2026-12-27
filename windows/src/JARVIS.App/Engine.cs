@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -69,8 +70,12 @@ internal sealed class Engine
         public int Id { get; } = id;
         public string Text { get; } = text;
         public string Line = text;
+        public bool FromAutomation { get; init; }
         public readonly CancellationTokenSource Cts = new();
+        public CancellationTokenSource? TurnCts;
+        public string? PendingSteering;
         public readonly PauseGate Pause = new();
+        public readonly TaskLedger Ledger = new();
         public CancellationToken Token => Cts.Token;
         public readonly Mark Mark = new();
         public readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -92,21 +97,47 @@ internal sealed class Engine
     {
         public int Id { get; } = id;
         public string Text { get; } = text;
+        public bool FromAutomation { get; init; }
         public readonly CancellationTokenSource Cts = new();
         public readonly PauseGate Pause = new();
+        public readonly TaskLedger Ledger = new();
         public CancellationToken Token => Cts.Token;
         public readonly Stopwatch Clock = Stopwatch.StartNew();
         public int Steps;
         public string? LastSaid;
+        public bool HandedOff;
         public bool Ended;
+    }
+
+    /// <summary>Pending confirmation request raised by a background worker without blocking foreground tasks.</summary>
+    public sealed record PendingApproval(int MissionId, string Title, string PromptText, DateTimeOffset CreatedUtc);
+
+    private sealed record BgApprovalItem(PendingApproval Info, TaskCompletionSource<bool> Tcs);
+
+    /// <summary>5 ms local Win32 pre/post action verifier that short-circuits stale multi-step batches when focus or dialogs jump unexpectedly.</summary>
+    private readonly record struct ActionSnapshot(nint Hwnd, int Pid, string Title, int PopupCount)
+    {
+        public static ActionSnapshot Capture()
+        {
+            var hwnd = Native.GetForegroundWindow();
+            if (hwnd == 0) return new ActionSnapshot(0, 0, "", 0);
+            var pid = Native.Pid(hwnd);
+            var title = Native.Title(hwnd);
+            var popups = Front.Of(hwnd)?.MenuPopups().Count ?? 0;
+            return new ActionSnapshot(hwnd, pid, title, popups);
+        }
     }
 
     public const string AdminText = "That app runs as administrator, so Windows blocks JARVIS from controlling it.";
     public BrainCapabilities Capabilities => AntigravitySession.Capabilities;
 
+    private volatile string status = "";
+    private volatile string? question;
+    private volatile bool brainReady;
+
     public event Action? Changed;
-    public string Status { get; private set; } = "";
-    public string? Question { get; private set; }
+    public string Status { get => status; private set => status = value; }
+    public string? Question { get => question; private set => question = value; }
     public bool Listening { get; private set; }
     public bool ContinuousListening { get; private set; }
     public string ContinuousHint { get; private set; } = "";
@@ -116,6 +147,12 @@ internal sealed class Engine
     public bool Running => job is not null;
     /// <summary>Raised when J.A.R.V.I.S. should speak a reply or confirmation prompt aloud.</summary>
     public event Action<string>? Spoken;
+    /// <summary>Raised live as complete speakable clauses stream out of model deltas (routes into VoiceOut.EnqueueClause).</summary>
+    public event Action<string>? ClauseSpoken;
+    /// <summary>Raised at the start of a model turn to reset TTS clause deduplication.</summary>
+    public event Action? TurnSpeechReset;
+    /// <summary>Raised when a background worker pauses for non-blocking user confirmation.</summary>
+    public event Action<PendingApproval>? BackgroundApprovalRequested;
     /// <summary>Raised when J.A.R.V.I.S. draws a glowing HUD highlight box in physical screen pixels (rect, label, color).</summary>
     public event Action<RectD, string, string>? HighlightBoxRequested;
     /// <summary>Raised when J.A.R.V.I.S. draws a glowing HUD arrow, line, or circle (shape, p1, p2, radius, label, color).</summary>
@@ -183,7 +220,7 @@ internal sealed class Engine
     }
     /// <summary>What the settings window says about the Antigravity cloud session.</summary>
     public string BrainStatus { get; private set; } = "Checking Antigravity CLI...";
-    public bool BrainReady { get; private set; }
+    public bool BrainReady { get => brainReady; private set => brainReady = value; }
     public bool BrainChecking { get; private set; }
     /// <summary>The owner stopped everything. Speech listens for this to drop the microphone.</summary>
     public event Action? Halted;
@@ -246,6 +283,12 @@ internal sealed class Engine
     private readonly Dictionary<int, BackgroundJob> bgJobs = new();
     private readonly List<IBrain> bgBrainPool = new();
     private readonly object bgGate = new();
+    private readonly ToolIndexStore toolIndex = ToolIndexStore.Load();
+    private readonly ConcurrentDictionary<string, long> toolIndexFetched = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim headlessLiteGate = new(1, 1);
+    private IBrain? headlessLiteBrain;
+    private readonly Queue<BgApprovalItem> bgApprovals = new();
+    private BgApprovalItem? activeBgApproval;
     /// <summary>Callback allowing <c>apptool browser</c> to drive the persistent off-screen WebView2 browser.</summary>
     public Func<string, string, CancellationToken, Task<string>>? BrowserHandler { get; set; }
     /// <summary>Callbacks for Phase 2 meeting co-pilot, local visual timeline, screen translator, and live subtitles.</summary>
@@ -257,6 +300,30 @@ internal sealed class Engine
     public Func<string, string, CancellationToken, Task<string>>? SystemHandler { get; set; }
     public Func<string, string, CancellationToken, Task<string>>? AutomationHandler { get; set; }
     public TodoStore TodosStore => todos;
+    public ToolIndexStore ToolIndex => toolIndex;
+    public IEmbeddingProvider? Embedder
+    {
+        get => memory.Embedder;
+        set
+        {
+            memory.Embedder = value;
+            knowledge.Embedder = value;
+        }
+    }
+    public PendingApproval? ActiveBackgroundApproval { get { lock (bgGate) return activeBgApproval?.Info; } }
+    public IReadOnlyList<PendingApproval> PendingBackgroundApprovals
+    {
+        get
+        {
+            lock (bgGate)
+            {
+                var list = new List<PendingApproval>();
+                if (activeBgApproval is not null) list.Add(activeBgApproval.Info);
+                foreach (var item in bgApprovals) list.Add(item.Info);
+                return list;
+            }
+        }
+    }
 
     public void HandleWithGlimpse(string raw, Glimpse glimpse)
     {
@@ -265,13 +332,39 @@ internal sealed class Engine
         Handle(text.Length > 0 ? text : "Describe and analyze the attached image.");
     }
 
+    private IBrain GetOrCreateHeadlessLiteBrain()
+    {
+        if (headlessLiteBrain is { } existing) return existing;
+        var kind = settings.Model.Kind;
+        IBrain created;
+        if (kind == ModelKind.Antigravity)
+        {
+            var m = string.IsNullOrWhiteSpace(fastModelId) ? AntigravitySession.DefaultFastModel : fastModelId;
+            created = AntigravitySession.CreateHeadlessLite(m, BrainFolder);
+        }
+        else
+        {
+            var key = CurrentProviderKey();
+            var (bgFast, bgSpare, bgStrong) = settings.Model.Brains(BrainFolder, Array.Empty<string>(), key);
+            if (!ReferenceEquals(bgSpare, bgFast)) bgSpare?.Stop();
+            if (!ReferenceEquals(bgStrong, bgFast)) bgStrong?.Stop();
+            created = bgFast;
+        }
+        headlessLiteBrain = created;
+        return created;
+    }
+
+    /// <summary>
+    /// Runs a lightweight text-only prompt (screen translation, live subtitles, quick transforms) on a single
+    /// persistent <see cref="Prompt.HeadlessLiteSystem"/> ACP session without thrashing sessions.
+    /// </summary>
     public async Task<string> QuickTextPromptAsync(string prompt, CancellationToken ct)
     {
         if (apps is null) throw new Miss("JARVIS is still starting.");
-        IBrain? worker = null;
+        await headlessLiteGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            worker = AcquireBackgroundBrain();
+            var worker = GetOrCreateHeadlessLiteBrain();
             if (worker is AntigravitySession agy)
             {
                 await agy.EnsureReadyAsync(ct).ConfigureAwait(false);
@@ -287,7 +380,7 @@ internal sealed class Engine
         }
         finally
         {
-            if (worker is not null) ReleaseBackgroundBrain(worker);
+            headlessLiteGate.Release();
         }
     }
 
@@ -323,7 +416,8 @@ internal sealed class Engine
         {
             bg.Ended = true;
             bg.Pause.Resume();
-            try { bg.Cts.Cancel(); } catch { }
+            CancelPendingBackgroundApprovals(id);
+            try { bg.Cts.Cancel(); } catch (ObjectDisposedException) { } catch { }
             missions.SetState(id, MissionState.Cancelled, "Cancelled by owner");
             WidgetDataChanged?.Invoke(); Changed?.Invoke();
         }
@@ -348,7 +442,11 @@ internal sealed class Engine
     {
         "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe", "comet.exe",
     };
-    private static readonly string[] YesWords = { "yes", "yes please", "yeah", "yep", "do it", "go ahead", "confirm" };
+    private static readonly HashSet<string> GameExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "steam.exe", "robloxplayerbeta.exe", "minecraft.windows.exe", "cs2.exe", "dota2.exe",
+        "eldenring.exe", "cyberpunk2077.exe", "gta5.exe", "factorio.exe", "terraria.exe", "genshinimpact.exe",
+    };
 
     /// <summary>Raised on a worker thread when the installed app names are known.</summary>
     public event Action<IReadOnlyList<string>>? AppsLoaded;
@@ -762,13 +860,31 @@ internal sealed class Engine
     private string? CurrentProviderKey() =>
         settings.Model.KeyName is { } kn ? secrets.Get(kn) : null;
 
-    /// <summary>Reads the installed apps (their names go in the AI's instructions), then starts the selected provider.</summary>
+    /// <summary>Reads the installed apps (using &lt;2 ms disk cache when available) and starts the selected provider immediately.</summary>
     public async Task StartAsync(bool autostart = false)
     {
         try
         {
-            apps = await Apps.LoadAsync();
-            AppsLoaded?.Invoke(apps.Names.ToArray());
+            var cached = Apps.TryLoadCached();
+            if (cached is not null)
+            {
+                apps = cached;
+                AppsLoaded?.Invoke(apps.Names.ToArray());
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await apps.RefreshAsync().ConfigureAwait(false);
+                        AppsLoaded?.Invoke(apps.Names.ToArray());
+                    }
+                    catch (Exception ex) { Native.Log("apps bg refresh", ex); }
+                });
+            }
+            else
+            {
+                apps = await Apps.LoadAsync();
+                AppsLoaded?.Invoke(apps.Names.ToArray());
+            }
             RefreshConnectors();
             if (settings.LiveNotifEnabled) notifWatcher.Start();
             var key = CurrentProviderKey();
@@ -831,6 +947,7 @@ internal sealed class Engine
                 if (fastChanged)
                 {
                     CancelPendingCheck();
+                    FlushBackgroundBrains();
                     fast?.Stop();
                     if (!ReferenceEquals(spare, fast)) spare?.Stop();
                     var nextFast = new AntigravitySession(wantFast, true, BrainFolder, apps.Names);
@@ -850,6 +967,7 @@ internal sealed class Engine
             }
 
             CancelPendingCheck();
+            FlushBackgroundBrains();
             fast?.Stop();
             if (!ReferenceEquals(spare, fast)) spare?.Stop();
             strong?.Stop();
@@ -871,25 +989,38 @@ internal sealed class Engine
         }
     }
 
+    private void FlushBackgroundBrains()
+    {
+        lock (bgGate)
+        {
+            foreach (var b in bgBrainPool)
+                try { b.Stop(); } catch { }
+            bgBrainPool.Clear();
+        }
+        var lite = Interlocked.Exchange(ref headlessLiteBrain, null);
+        if (lite is not null)
+            try { lite.Stop(); } catch { }
+    }
+
     public void Shutdown()
     {
         try { scheduleTimer.Dispose(); } catch { }
         try { notifWatcher.Dispose(); } catch { }
         try { workflowRecorder?.Dispose(); } catch { }
         try { ConnectorBridge.Shutdown(); } catch { }
+        CancelPendingBackgroundApprovals(null);
         lock (bgGate)
         {
             foreach (var bg in bgJobs.Values)
             {
                 bg.Ended = true;
                 bg.Pause.Resume();
-                try { bg.Cts.Cancel(); } catch { }
+                try { bg.Cts.Cancel(); } catch (ObjectDisposedException) { } catch { }
             }
             bgJobs.Clear();
-            foreach (var b in bgBrainPool)
-                try { b.Stop(); } catch { }
-            bgBrainPool.Clear();
         }
+        FlushBackgroundBrains();
+        try { headlessLiteGate.Dispose(); } catch { }
         CancelPendingCheck();
         watcher.Dispose();
         Stop();
@@ -1228,38 +1359,227 @@ internal sealed class Engine
         Question = null;
         if (grace) this.grace = clock.ElapsedMilliseconds + 700;
         var a = answer; answer = null;
-        a?.TrySetResult(yes);
+        if (a is not null)
+        {
+            a.TrySetResult(yes);
+        }
+        else
+        {
+            BgApprovalItem? bgItem;
+            lock (bgGate)
+            {
+                bgItem = activeBgApproval;
+                activeBgApproval = null;
+            }
+            bgItem?.Tcs.TrySetResult(yes);
+            if (bgItem is not null && job is null)
+            {
+                Phase = ContinuousListening ? Phase.Listening : Phase.Idle;
+                Visible = ContinuousListening;
+                Status = ContinuousListening ? (string.IsNullOrEmpty(ContinuousHint) ? "Listening" : $"Listening ({ContinuousHint} to stop)") : "";
+            }
+        }
+        Changed?.Invoke();
+        PumpBackgroundApprovalOnUi();
+    }
+
+    /// <summary>Approves or denies a specific queued background worker confirmation by MissionId.</summary>
+    public bool ReplyBackgroundApproval(int missionId, bool approve)
+    {
+        BgApprovalItem? target = null;
+        bool wasActive = false;
+        lock (bgGate)
+        {
+            if (activeBgApproval is not null && activeBgApproval.Info.MissionId == missionId)
+            {
+                target = activeBgApproval;
+                activeBgApproval = null;
+                wasActive = true;
+            }
+            else if (bgApprovals.Count > 0)
+            {
+                var kept = new Queue<BgApprovalItem>(bgApprovals.Count);
+                while (bgApprovals.Count > 0)
+                {
+                    var item = bgApprovals.Dequeue();
+                    if (target is null && item.Info.MissionId == missionId) target = item;
+                    else kept.Enqueue(item);
+                }
+                while (kept.Count > 0) bgApprovals.Enqueue(kept.Dequeue());
+            }
+        }
+        if (target is null) return false;
+        target.Tcs.TrySetResult(approve);
+        if (wasActive)
+        {
+            PostToUi(() =>
+            {
+                if (answer is null)
+                {
+                    Question = null;
+                    if (job is null)
+                    {
+                        Phase = ContinuousListening ? Phase.Listening : Phase.Idle;
+                        Visible = ContinuousListening;
+                        Status = ContinuousListening ? (string.IsNullOrEmpty(ContinuousHint) ? "Listening" : $"Listening ({ContinuousHint} to stop)") : "";
+                    }
+                    Changed?.Invoke();
+                }
+                PumpBackgroundApprovalOnUi();
+            });
+        }
+        else
+        {
+            PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        }
+        return true;
+    }
+
+    private void CancelPendingBackgroundApprovals(int? missionId)
+    {
+        var cancelled = new List<BgApprovalItem>();
+        bool clearedActive = false;
+        lock (bgGate)
+        {
+            if (activeBgApproval is not null && (missionId is null || activeBgApproval.Info.MissionId == missionId.Value))
+            {
+                cancelled.Add(activeBgApproval);
+                activeBgApproval = null;
+                clearedActive = true;
+            }
+            if (bgApprovals.Count > 0)
+            {
+                var kept = new Queue<BgApprovalItem>();
+                while (bgApprovals.Count > 0)
+                {
+                    var item = bgApprovals.Dequeue();
+                    if (missionId is null || item.Info.MissionId == missionId.Value) cancelled.Add(item);
+                    else kept.Enqueue(item);
+                }
+                while (kept.Count > 0) bgApprovals.Enqueue(kept.Dequeue());
+            }
+        }
+        foreach (var c in cancelled) c.Tcs.TrySetResult(false);
+        if (clearedActive)
+        {
+            PostToUi(() =>
+            {
+                if (answer is null)
+                {
+                    Question = null;
+                    Changed?.Invoke();
+                }
+                PumpBackgroundApprovalOnUi();
+            });
+        }
+    }
+
+    private void PumpBackgroundApprovalOnUi()
+    {
+        PostToUi(() =>
+        {
+            if (Question is not null || answer is not null) return;
+            BgApprovalItem? next;
+            lock (bgGate)
+            {
+                if (activeBgApproval is not null || bgApprovals.Count == 0) return;
+                next = bgApprovals.Dequeue();
+                activeBgApproval = next;
+            }
+            Question = next.Info.PromptText;
+            hide?.Cancel();
+            Visible = true;
+            Status = next.Info.PromptText;
+            Phase = Phase.Asking;
+            BackgroundApprovalRequested?.Invoke(next.Info);
+            WidgetDataChanged?.Invoke();
+            Changed?.Invoke();
+            Spoken?.Invoke(next.Info.PromptText);
+        });
+    }
+
+    private async Task<bool> RequestBackgroundApprovalAsync(BackgroundJob bg, string promptText, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var info = new PendingApproval(bg.Id, bg.Text, promptText, DateTimeOffset.UtcNow);
+        var item = new BgApprovalItem(info, tcs);
+        missions.SetState(bg.Id, MissionState.Paused, "Awaiting approval: " + Native.Prefix(promptText, 64));
+        lock (bgGate) bgApprovals.Enqueue(item);
+        PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        PumpBackgroundApprovalOnUi();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+        using var _ = linked.Token.Register(() => CancelPendingBackgroundApprovals(bg.Id));
+
+        var approved = await tcs.Task.ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        missions.SetState(bg.Id, MissionState.Running, approved ? "Approved — continuing..." : "Approval declined");
+        PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+        return approved;
+    }
+
+    private void SteerActiveJob(string correction)
+    {
+        if (job is not { } active) return;
+        active.PendingSteering = correction;
+        active.Line = L.T($"Steering: {Native.Prefix(correction, 48)}", $"Корекція: {Native.Prefix(correction, 48)}");
+        Status = active.Line;
+        Visible = true;
+        Input.ReleaseAllHeld();
+        try { active.TurnCts?.Cancel(); } catch (ObjectDisposedException) { } catch { }
         Changed?.Invoke();
     }
 
-    public void Handle(string raw)
+    private void QueueForegroundContinuation(string directive)
+    {
+        var clean = (directive ?? "").Trim();
+        if (clean.Length == 0 || apps is null || fast is null || strong is null) return;
+        if (job is null)
+        {
+            Begin(clean);
+            return;
+        }
+        if (waiting.Count < 5)
+        {
+            waiting.Add(clean);
+            Status = "Next: " + Native.Prefix(clean, 56);
+            Visible = true;
+            Changed?.Invoke();
+        }
+    }
+
+    public void Handle(string raw, bool fromAutomation = false)
     {
         var text = raw.Trim();
         if (text.Length == 0) { EndListening(null); return; }
-        if (Question is not null) { Reply(YesWords.Contains(Router.Key(text))); return; }
+        if (Question is not null)
+        {
+            var confirm = OpenTalk.MatchConfirmation(text, ambientAudioActive: false, ownerVerified: true);
+            Reply(confirm == ConfirmationAnswer.Approve);
+            return;
+        }
         text = OpenTalk.Direct(text) ?? text;
         if (job is not null && OpenTalk.Kind(text) == OpenTalkKind.Stop) { Halt(); return; }
         if (apps is null || fast is null || strong is null) { Finish(apps is null ? "JARVIS is still starting. Try again in a moment." : BrainStatus); return; }
         if (job is not null)
         {
             // Parallel quick-task multitasking: instant non-GUI system controls run immediately without interrupting the active GUI task.
-            if (router.Match(text, clock.Elapsed.TotalSeconds) is Local.Steps { Items: [Step.SystemControl quickSc] })
+            if (!fromAutomation && router.Match(text, clock.Elapsed.TotalSeconds) is Local.Steps { Items: [Step.SystemControl quickSc] })
             {
                 RunQuickSystemControl(quickSc.Command, text);
                 return;
             }
-            // Live steering: if the user corrects the active job, cancel and pivot right away with combined context.
-            if (OpenTalk.Corrects(text))
+            // Stateful live steering: cancel only the in-flight turn without wiping job history, TaskLedger, or queue!
+            if (!fromAutomation && OpenTalk.Corrects(text))
             {
-                var prior = job.Text;
-                Stop();
-                Begin($"{prior} — correction from owner: {text}");
+                SteerActiveJob(text);
                 return;
             }
             // Parallel Multi-Agent Engine: dispatch non-GUI tasks concurrently on background workers without queuing!
             if (BackgroundTaskClassifier.CanRunInBackground(text) && BackgroundActiveCount < MaxBackgroundJobs)
             {
-                BeginBackground(text);
+                BeginBackground(text, fromAutomation);
                 return;
             }
             // People repeat themselves when nothing seems to happen. Doing it twice could send a message twice.
@@ -1270,10 +1590,10 @@ internal sealed class Engine
         }
         if (pendingAttachment is null && BackgroundTaskClassifier.IsExplicitBackground(text) && BackgroundActiveCount < MaxBackgroundJobs)
         {
-            BeginBackground(text);
+            BeginBackground(text, fromAutomation);
             return;
         }
-        Begin(text);
+        Begin(text, fromAutomation);
     }
 
     private void RunQuickSystemControl(string command, string? request = null)
@@ -1356,9 +1676,10 @@ internal sealed class Engine
         _ => EdgeTts.HasCyrillic(request) ? "Ukrainian (match the owner's Ukrainian speech)" : "English (auto: match the owner's language, English or Ukrainian)",
     };
 
-    private void Begin(string text)
+    private void Begin(string text, bool fromAutomation = false)
     {
-        var j = new Job(++count, text);
+        var j = new Job(++count, text) { FromAutomation = fromAutomation };
+        j.Ledger.SetGoal(text);
         var fg = Native.GetForegroundWindow();
         j.OriginHwnd = fg != 0 && Native.Pid(fg) != Environment.ProcessId && !Front.IsShell(fg) ? fg : LastApp;
         j.OriginCursor = Input.Pointer;
@@ -1380,6 +1701,115 @@ internal sealed class Engine
         var scan = early; early = null;
         Show(j, text);
         _ = Run(j, scan);
+    }
+
+    private List<string> ConnectedServerIds()
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in connectors)
+            if (c.Status == ConnectorStatus.Connected && !string.IsNullOrWhiteSpace(c.Id))
+                ids.Add(c.Id);
+        foreach (var s in DirectMcpClient.ListConfiguredServers())
+            if (!string.IsNullOrWhiteSpace(s.Id))
+                ids.Add(s.Id);
+        return ids.ToList();
+    }
+
+    private async Task EnsureMcpServerIndexedAsync(string connectorId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(connectorId) || !settings.McpEnabled) return;
+        var key = connectorId.Trim();
+        var now = Environment.TickCount64;
+        if (toolIndexFetched.TryGetValue(key, out var lastMs) && now - lastMs < 600_000 && toolIndex.GetServerTools(key).Count > 0)
+            return;
+        if (!DirectMcpClient.HasServer(key)) return;
+        toolIndexFetched[key] = now;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var schemas = await DirectMcpClient.FetchToolSchemasAsync(key, timeout.Token).ConfigureAwait(false);
+            if (schemas.Count > 0)
+            {
+                var indexed = schemas.Select(s => new IndexedTool(
+                    key,
+                    s.Name,
+                    s.Description,
+                    !string.IsNullOrWhiteSpace(s.ParametersSchemaJson)
+                        ? BuildCompactParamsFromJson(s.ParametersSchemaJson, s.InputSchemaSummary)
+                        : s.InputSchemaSummary,
+                    DateTimeOffset.UtcNow)).ToList();
+                toolIndex.UpsertServerTools(key, indexed);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception e)
+        {
+            toolIndexFetched.TryRemove(key, out _);
+            AppLog.Info("tool-index", $"lazy fetch skipped for {key}: {e.Message}");
+        }
+    }
+
+    private static string BuildCompactParamsFromJson(string json, string fallback)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var built = ToolIndexStore.BuildParamsSchema(doc.RootElement);
+            return built.Length > 0 ? built : fallback;
+        }
+        catch { return fallback; }
+    }
+
+    private void MaybePrimeMentionedMcpServers(string request)
+    {
+        if (!settings.McpEnabled || string.IsNullOrWhiteSpace(request)) return;
+        var low = request.ToLowerInvariant();
+        foreach (var srv in DirectMcpClient.ListConfiguredServers())
+        {
+            if (string.IsNullOrWhiteSpace(srv.Id) || srv.Id.Length < 3) continue;
+            if (!low.Contains(srv.Id.ToLowerInvariant(), StringComparison.Ordinal)) continue;
+            if (toolIndex.GetServerTools(srv.Id).Count == 0)
+                _ = EnsureMcpServerIndexedAsync(srv.Id, CancellationToken.None);
+        }
+    }
+
+    private async Task<string> RunDiscoverToolsAsync(string query, CancellationToken ct)
+    {
+        var q = (query ?? "").Trim();
+        var connected = ConnectedServerIds();
+
+        // Lazily populate ToolIndexStore if the query directly mentions an unindexed direct MCP server.
+        if (settings.McpEnabled && q.Length >= 2)
+        {
+            var qLow = q.ToLowerInvariant();
+            foreach (var srv in DirectMcpClient.ListConfiguredServers())
+            {
+                if (string.IsNullOrWhiteSpace(srv.Id)) continue;
+                var sidLow = srv.Id.ToLowerInvariant();
+                if ((qLow.Contains(sidLow, StringComparison.Ordinal) || sidLow.Contains(qLow, StringComparison.Ordinal))
+                    && toolIndex.GetServerTools(srv.Id).Count == 0)
+                {
+                    await EnsureMcpServerIndexedAsync(srv.Id, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        var parts = new List<string>();
+        var cards = IntentToolSelector.SearchCards(q, maxDomains: 3);
+        if (!string.IsNullOrWhiteSpace(cards))
+            parts.Add("Native domain cards:\n" + cards);
+
+        if (settings.McpEnabled)
+        {
+            var mcpHits = toolIndex.SearchTools(q, limit: 8, allowedServers: connected);
+            if (mcpHits.Count > 0)
+                parts.Add("MCP tools:\n" + string.Join("\n", mcpHits.Select(t => "- " + ToolIndexStore.FormatCompactToolLine(t))));
+        }
+
+        return parts.Count > 0
+            ? string.Join("\n", parts)
+            : $"No extra tool cards or cached MCP schemas matched '{Native.Prefix(q, 50)}'. Try apptool <domain> presets or mcp \"<server>\" \"tools\".";
     }
 
     private IBrain AcquireBackgroundBrain()
@@ -1415,9 +1845,10 @@ internal sealed class Engine
         try { brain.Stop(); } catch { }
     }
 
-    private void BeginBackground(string text)
+    private void BeginBackground(string text, bool fromAutomation = false)
     {
-        var bg = new BackgroundJob(++count, text);
+        var bg = new BackgroundJob(++count, text) { FromAutomation = fromAutomation };
+        bg.Ledger.SetGoal(text);
         lock (bgGate) bgJobs[bg.Id] = bg;
         missions.Start(bg.Id, text, MissionLane.Background);
         Status = L.T($"BG started: {Native.Prefix(text, 48)}", $"У фоні: {Native.Prefix(text, 48)}");
@@ -1434,7 +1865,9 @@ internal sealed class Engine
         var history = new List<string>();
         var textBuf = new List<string>();
         int bgLookups = 0;
+        int sentTextCount = 0;
         bool sentStatic = false;
+        MaybePrimeMentionedMcpServers(bg.Text);
         try
         {
             worker = AcquireBackgroundBrain();
@@ -1449,8 +1882,19 @@ internal sealed class Engine
                 await bg.Pause.WaitIfPausedAsync(token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
 
+                if (worker is AntigravitySession bgAgy && bgAgy.SessionTurns == 0)
+                {
+                    sentStatic = false;
+                    sentTextCount = 0;
+                }
+
+                var connectedIds = ConnectedServerIds();
+                var bgToolCards = IntentToolSelector.SelectToolCards(bg.Text, "", "");
+                var bgMcpSchemas = settings.McpEnabled ? toolIndex.FormatCompactSchemas(bg.Text, connectedIds) : null;
+                var bgLedger = CombineLedgerWithMission(bg.Ledger, bg.Id);
+
                 var turn = Prompt.Turn(
-                    "Background Worker (headless — no desktop GUI; do NOT use click/point/drag/type/key/see/look)",
+                    "Background Worker (headless — no desktop GUI; do NOT use click/point/drag/type/key/see/look; emit handoff_foreground \"summary\" if live GUI is needed)",
                     Array.Empty<Target>(),
                     bg.Text,
                     Prompt.Recent(history),
@@ -1462,8 +1906,14 @@ internal sealed class Engine
                     instructions: !sentStatic ? instructions.Get() : null,
                     todos: !sentStatic ? todos.OpenItemsForPrompt(12) : null,
                     connectors: settings.McpEnabled && !sentStatic ? ConnectorCatalog.PromptSummary(connectors) : null,
-                    workflows: !sentStatic ? workflows.PromptSummary() : null);
+                    workflows: !sentStatic ? workflows.PromptSummary() : null,
+                    sentTextCount: sentTextCount,
+                    round: round + 1,
+                    toolCards: bgToolCards,
+                    mcpToolSchemas: bgMcpSchemas,
+                    taskLedger: bgLedger);
                 sentStatic = true;
+                sentTextCount = textBuf.Count;
 
                 bool again = false, ended = false;
                 await foreach (var line in worker.Lines(turn, null, token).WithCancellation(token).ConfigureAwait(false))
@@ -1478,13 +1928,41 @@ internal sealed class Engine
                         case Step.Done:
                             ended = true;
                             break;
+                        case Step.DiscoverTools dt:
+                        {
+                            var found = await RunDiscoverToolsAsync(dt.Query, token).ConfigureAwait(false);
+                            textBuf.Add("[ToolDiscovery] " + found);
+                            history.Add("discovered tools for " + Prompt.Quote(dt.Query, 40));
+                            again = true;
+                            break;
+                        }
+                        case Step.HandoffForeground hf:
+                        {
+                            bg.HandedOff = true;
+                            var summary = string.IsNullOrWhiteSpace(hf.Summary) ? bg.Text : hf.Summary.Trim();
+                            var continuation = $"{bg.Text} [Continued from background worker: {summary}]";
+                            missions.SetState(bg.Id, MissionState.Completed, $"Handed off to foreground: {Native.Prefix(summary, 70)}");
+                            PostToUi(() =>
+                            {
+                                WidgetDataChanged?.Invoke();
+                                Changed?.Invoke();
+                                QueueForegroundContinuation(continuation);
+                            });
+                            ended = true;
+                            break;
+                        }
                         case Step.Note n:
                             history.Add("note: " + Prompt.Quote(n.Text, 500));
                             var planItems = MissionPlanParser.ParsePlanNote(n.Text);
                             if (planItems.Count >= 2)
                             {
+                                bg.Ledger.SetCurrentSubgoal(planItems[0]);
                                 missions.SetPlan(bg.Id, planItems);
                                 PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
+                            }
+                            else
+                            {
+                                bg.Ledger.AddKeyFact(n.Text);
                             }
                             break;
                         case Step.Weather w:
@@ -1494,8 +1972,9 @@ internal sealed class Engine
                                 foreach (var ln in await BackgroundBrowser.GetWeatherAsync(w.Location, token).ConfigureAwait(false))
                                     textBuf.Add("[Background weather] " + ln);
                                 history.Add("checked weather");
+                                bg.Ledger.AddMilestone("checked weather");
                                 bg.Steps++;
-                                missions.AdvanceChecklist(bg.Id);
+                                missions.AdvanceByStep(bg.Id, w);
                             }
                             again = true;
                             break;
@@ -1506,8 +1985,9 @@ internal sealed class Engine
                                 foreach (var ln in await BackgroundBrowser.SearchAsync(lk.Query, token).ConfigureAwait(false))
                                     textBuf.Add("[Background search] " + ln);
                                 history.Add("looked up " + Prompt.Quote(lk.Query, 40));
+                                bg.Ledger.AddMilestone("looked up " + lk.Query);
                                 bg.Steps++;
-                                missions.AdvanceChecklist(bg.Id);
+                                missions.AdvanceByStep(bg.Id, lk);
                             }
                             again = true;
                             break;
@@ -1520,38 +2000,69 @@ internal sealed class Engine
                                     lines = rendered;
                                 foreach (var ln in lines) textBuf.Add("[Background page] " + ln);
                                 history.Add("fetched " + Prompt.Quote(ft.Url, 50));
+                                bg.Ledger.AddMilestone("fetched " + ft.Url);
                                 bg.Steps++;
-                                missions.AdvanceChecklist(bg.Id);
+                                missions.AdvanceByStep(bg.Id, ft);
                             }
                             again = true;
                             break;
                         case Step.Mcp mcp:
                             if (!settings.McpEnabled) { history.Add("failed: MCP disabled"); again = true; break; }
-                            if (Safety.Check(mcp, null, null, "").InMode(settings.Asks) is not Verdict.Allow)
+                            var mcpVerdict = Safety.Check(mcp, null, null, "").InMode(bg.FromAutomation ? true : settings.Asks);
+                            if (mcpVerdict is Verdict.Deny md)
                             {
-                                history.Add($"blocked: mcp {mcp.Connector} requires confirmation in foreground");
+                                history.Add($"denied mcp {mcp.Connector}: {md.Text}");
+                                bg.Ledger.AddFailedApproach($"denied mcp {mcp.Connector}");
                                 again = true;
                                 break;
                             }
+                            if (mcpVerdict is Verdict.Confirm mc)
+                            {
+                                if (!await RequestBackgroundApprovalAsync(bg, mc.Text, token).ConfigureAwait(false))
+                                {
+                                    history.Add($"declined: owner did not approve mcp {mcp.Connector}");
+                                    bg.Ledger.AddFailedApproach($"owner declined mcp {mcp.Connector}");
+                                    again = true;
+                                    break;
+                                }
+                            }
                             missions.SetStatus(bg.Id, $"Running MCP {mcp.Connector}...", bg.Steps);
                             PostToUi(() => Changed?.Invoke());
+                            _ = EnsureMcpServerIndexedAsync(mcp.Connector, CancellationToken.None);
                             try
                             {
                                 var res = await ConnectorBridge.RunAsync(mcp.Connector, mcp.Task, fastModelId, token).ConfigureAwait(false);
                                 textBuf.Add($"[MCP:{mcp.Connector}] {res}");
                                 history.Add($"mcp {mcp.Connector}: ok");
+                                bg.Ledger.AddMilestone($"mcp {mcp.Connector}");
                                 bg.Steps++;
-                                missions.AdvanceChecklist(bg.Id);
+                                missions.AdvanceByStep(bg.Id, mcp);
                             }
-                            catch (Miss m) { history.Add($"failed mcp {mcp.Connector}: {m.Text}"); }
+                            catch (Miss m)
+                            {
+                                history.Add($"failed mcp {mcp.Connector}: {m.Text}");
+                                bg.Ledger.AddFailedApproach($"mcp {mcp.Connector}: {m.Text}");
+                            }
                             again = true;
                             break;
                         case Step.AppTool at:
-                            if (Safety.Check(at, null, null, "").InMode(settings.Asks) is not Verdict.Allow)
+                            var atVerdict = Safety.Check(at, null, null, "").InMode(bg.FromAutomation ? true : settings.Asks);
+                            if (atVerdict is Verdict.Deny atd)
                             {
-                                history.Add($"blocked: apptool {at.Domain} {at.Action} requires confirmation in foreground");
+                                history.Add($"denied apptool {at.Domain} {at.Action}: {atd.Text}");
+                                bg.Ledger.AddFailedApproach($"denied {at.Domain}.{at.Action}");
                                 again = true;
                                 break;
+                            }
+                            if (atVerdict is Verdict.Confirm atc)
+                            {
+                                if (!await RequestBackgroundApprovalAsync(bg, atc.Text, token).ConfigureAwait(false))
+                                {
+                                    history.Add($"declined: owner did not approve apptool {at.Domain} {at.Action}");
+                                    bg.Ledger.AddFailedApproach($"owner declined {at.Domain}.{at.Action}");
+                                    again = true;
+                                    break;
+                                }
                             }
                             missions.SetStatus(bg.Id, $"Running {at.Domain}.{at.Action}...", bg.Steps);
                             PostToUi(() => Changed?.Invoke());
@@ -1584,10 +2095,15 @@ internal sealed class Engine
                                 };
                                 textBuf.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
                                 history.Add($"apptool {at.Domain} {at.Action}: ok");
+                                bg.Ledger.AddMilestone($"{at.Domain}.{at.Action}");
                                 bg.Steps++;
-                                missions.AdvanceChecklist(bg.Id);
+                                missions.AdvanceByStep(bg.Id, at);
                             }
-                            catch (Miss m) { history.Add($"failed apptool {at.Domain} {at.Action}: {m.Text}"); }
+                            catch (Miss m)
+                            {
+                                history.Add($"failed apptool {at.Domain} {at.Action}: {m.Text}");
+                                bg.Ledger.AddFailedApproach($"{at.Domain}.{at.Action}: {m.Text}");
+                            }
                             again = true;
                             break;
                         case Step.Timer tm:
@@ -1612,7 +2128,7 @@ internal sealed class Engine
                             bg.LastSaid = s.Text;
                             break;
                         default:
-                            history.Add("failed: background worker cannot perform desktop GUI input steps; use background tools (browser, mcp, files, office, knowledge, etc.)");
+                            history.Add("failed: background worker cannot perform desktop GUI input steps; use background tools (browser, mcp, files, office, knowledge, etc.) or emit handoff_foreground \"summary\"");
                             again = true;
                             break;
                     }
@@ -1620,24 +2136,27 @@ internal sealed class Engine
                 if (!again) break;
             }
 
-            var answer = bg.LastSaid ?? L.T("Background task finished.", "Фонову задачу виконано.");
-            missions.SetState(bg.Id, MissionState.Completed, answer);
-            historyStore.Add(new HistoryEntry(bg.Id, "[BG] " + bg.Text, answer, "Background", "done", bg.Steps, DateTimeOffset.UtcNow));
-            PostToUi(() =>
+            if (!bg.HandedOff)
             {
-                WidgetDataChanged?.Invoke();
-                Changed?.Invoke();
-                if (!Running && !Speaking)
+                var answer = bg.LastSaid ?? L.T("Background task finished.", "Фонову задачу виконано.");
+                missions.SetState(bg.Id, MissionState.Completed, answer);
+                historyStore.Add(new HistoryEntry(bg.Id, "[BG] " + bg.Text, answer, "Background", "done", bg.Steps, DateTimeOffset.UtcNow));
+                PostToUi(() =>
                 {
-                    Chime.Play(subtle: true);
-                    Finish(answer, longer: true);
-                    Spoken?.Invoke(answer);
-                }
-                else
-                {
-                    Chime.Play(subtle: true);
-                }
-            });
+                    WidgetDataChanged?.Invoke();
+                    Changed?.Invoke();
+                    if (!Running && !Speaking)
+                    {
+                        Chime.Play(subtle: true);
+                        Finish(answer, longer: true);
+                        Spoken?.Invoke(answer);
+                    }
+                    else
+                    {
+                        Chime.Play(subtle: true);
+                    }
+                });
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -1653,7 +2172,9 @@ internal sealed class Engine
         finally
         {
             bg.Ended = true;
+            CancelPendingBackgroundApprovals(bg.Id);
             lock (bgGate) bgJobs.Remove(bg.Id);
+            try { bg.Cts.Dispose(); } catch { }
             if (worker is not null) ReleaseBackgroundBrain(worker);
             PostToUi(() => { WidgetDataChanged?.Invoke(); Changed?.Invoke(); });
         }
@@ -1915,13 +2436,72 @@ internal sealed class Engine
         if (awakeWindows.Count > 500) awakeWindows.Clear();
         awakeWindows.Add(front.Hwnd);
         var shot = found ?? new Shot(front, RectD.Zero, Array.Empty<Item>(), false, 0);
-        // Skip redundant Windows OCR when multimodal screenshots are active for browsers and visual workspaces.
-        var skipOcr = settings.Pictures != "off" && (Browsers.Contains(shot.Front.Exe) || ScreenLook.IsVisualWorkspace(shot.Front.Exe, shot.Targets.Count));
+        // Remove blanket skipOcr when central viewport UIA < 12 so canvas/Electron/PDF viewports get bilingual OCR targets.
+        var centralTargets = CountCentralViewportTargets(shot);
+        var sparseViewport = centralTargets < OcrFallback.SparseThreshold;
+        var skipOcr = !sparseViewport && settings.Pictures != "off"
+            && (Browsers.Contains(shot.Front.Exe) || ScreenLook.IsVisualWorkspace(shot.Front.Exe, shot.Targets.Count));
         if (!shot.Blocked && !skipOcr)
-            shot = await Task.Run(() => OcrFallback.Augment(shot), token);
+            shot = await Task.Run(() => OcrFallback.Augment(shot, forceViewportOcr: sparseViewport), token);
         j.Mark.Scan = shot.Ms;
         return shot;
     }
+
+    private static int CountCentralViewportTargets(Shot shot)
+    {
+        if (shot.Targets.Count == 0) return 0;
+        double topCutoff = shot.Window.Height > 40
+            ? shot.Window.MinY + shot.Window.Height * 0.12
+            : double.NegativeInfinity;
+        int n = 0;
+        foreach (var t in shot.Targets)
+        {
+            if (t.Role is "window button" or "menu") continue;
+            if (t.Rect.Height > 0 && t.Rect.MinY < topCutoff) continue;
+            n++;
+        }
+        return n;
+    }
+
+    private static bool IsCanvasOrGameApp(string? exe, int targetCount)
+    {
+        var name = Desktop.FileName(exe ?? "");
+        if (name.Length == 0) return false;
+        if (ScreenLook.IsVisualWorkspace(name, targetCount)) return true;
+        return GameExes.Contains(name) || name.StartsWith("valorant", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool WantsExplicitVisualVerification(string? request)
+    {
+        if (string.IsNullOrWhiteSpace(request)) return false;
+        var low = request.ToLowerInvariant();
+        return low.Contains("verify", StringComparison.Ordinal)
+            || low.Contains("double check", StringComparison.Ordinal)
+            || low.Contains("double-check", StringComparison.Ordinal)
+            || low.Contains("check how it looks", StringComparison.Ordinal)
+            || low.Contains("check the result", StringComparison.Ordinal)
+            || low.Contains("make sure it looks", StringComparison.Ordinal)
+            || low.Contains("перевір як виглядає", StringComparison.Ordinal)
+            || low.Contains("перевір результат", StringComparison.Ordinal)
+            || low.Contains("перевір візуально", StringComparison.Ordinal);
+    }
+
+    private string? CombineLedgerWithMission(TaskLedger ledger, int missionId)
+    {
+        var ledgerBlock = ledger.ToPromptBlock();
+        var missionSummary = missions.ToPromptSummary(missionId);
+        if (string.IsNullOrWhiteSpace(ledgerBlock)) return missionSummary;
+        if (string.IsNullOrWhiteSpace(missionSummary)) return ledgerBlock;
+        return ledgerBlock + "\n" + missionSummary;
+    }
+
+    private static bool ShouldTrackTrajectory(Step step) => step switch
+    {
+        Step.Click or Step.Type or Step.Key or Step.Scroll or Step.Glide or Step.Point or Step.RightPoint
+            or Step.DoublePoint or Step.Drag or Step.Open or Step.OpenBackground or Step.Web or Step.Window
+            or Step.Mcp or Step.AppTool or Step.SetSlider or Step.Lookup or Step.Fetch or Step.DiscoverTools => true,
+        _ => false,
+    };
 
     private static bool Fresh(int pid)
     {
@@ -1932,27 +2512,18 @@ internal sealed class Engine
     /// <summary>Windows whose UI Automation tree has been woken (or waited for once). Per window, not per program.</summary>
     private readonly HashSet<nint> awakeWindows = new();
 
-    /// <summary>Longest wait for the screen to settle after an action.</summary>
-    private const int SettleMs = 1200;
-
     /// <summary>
-    /// After an action, wait until two reads agree on roles and labels (positions may still move), for at most 1.2 s.
-    /// Complete reads must match in full; a read that ran out of time is compared on its first 60 controls.
+    /// Fast 2-4 ms visual frame-settle check via <see cref="ScreenLook.HasFrameSettledAsync"/> followed by a single
+    /// UIA scan (replaces blind 2x full-UIA walks, cutting 400-1200 ms per action round).
     /// </summary>
     private async Task<Shot> Settled(Job j)
     {
-        var clock = Stopwatch.StartNew();
-        await Task.Delay(100, j.Token);
-        var last = await Look(j);
-        while (clock.ElapsedMilliseconds + 70 < SettleMs)
-        {
-            if (last.Front.MenuPopups().Count > 0 && last.Targets.Count > 0) return last;
-            await Task.Delay(70, j.Token);
-            var next = await Look(j);
-            if (Settling.Same(next.Front.Same(last.Front), last.Targets, last.Complete, next.Targets, next.Complete)) return next;
-            last = next;
-        }
-        return last;
+        var token = j.Token;
+        await Task.Delay(60, token);
+        var front = Front.Current() ?? Here(j);
+        if (front is not null && front.Hwnd != 0 && !Blocked(front) && front.MenuPopups().Count == 0)
+            await ScreenLook.HasFrameSettledAsync(front.Hwnd, pollMs: 90, maxWaitMs: 450, ct: token);
+        return await Look(j);
     }
 
     private static string NotYet(string verb) => $"{verb} is not available on Windows yet. Do it another way";
@@ -1991,20 +2562,24 @@ internal sealed class Engine
         bool finished = false, toldBlocked = false;
         var written = new List<string>(); var before = new List<string>();
         IReadOnlyList<Target> listed = Array.Empty<Target>();
-        int repeats = 0, slips = 0, criticPasses = 0, bgLookups = 0;
+        int repeats = 0, slips = 0, criticPasses = 0, bgLookups = 0, sentTextCount = 0;
         var began = Stopwatch.StartNew();
         var picturesOn = settings.Pictures != "off";
         var sentPictureLastRound = false;
         bool visualWorkDone = false;
         string lastPlaybookApp = "";
         var exhaustedModels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var trajectory = new TrajectoryGuard();
         string? clipboardForTurn = null;
         if (RegexWantsClipboard(request))
             clipboardForTurn = ReadClipboardSafe(1200);
+        MaybePrimeMentionedMcpServers(request);
         try
         {
-        // Zero-latency complexity routing: creative/artistic/complex requests jump straight to Strong model via session/set_model.
-        var autoStrong = SmartRouting.NeedsStrongModel(request, shot.Front.Exe);
+        // Zero-latency weighted routing (Strong-tier, Initial-Screenshot, Semantic-Memory).
+        var initialConnectedIds = ConnectedServerIds();
+        var routing = SmartRouting.Evaluate(request, shot.Front.Exe, shot.Targets.Count, initialConnectedIds);
+        var autoStrong = routing.UseStrongModel;
         if (agy is not null)
         {
             agy.UseModel(autoStrong ? strongId : fastId);
@@ -2022,16 +2597,19 @@ internal sealed class Engine
             j.Mark.Lane = "antigravity-strong";
             Show(j, "Engaging deep reasoning");
         }
-        // Smart vision gating + parallel NativeBridge context read on Round 1.
+        // Smart vision gating + parallel NativeBridge context read + optional semantic memory archive recall on Round 1.
         string? prefetchedNativeCtx = null;
-        var wantsInitPic = settings.Pictures == "auto" && !shot.Blocked && !ScreenLook.Secret(shot.Front.Exe) && SmartRouting.NeedsInitialScreenshot(request, shot.Front.Exe);
+        IReadOnlyList<string>? archivedMemHits = null;
+        var wantsInitPic = settings.Pictures == "auto" && !shot.Blocked && !ScreenLook.Secret(shot.Front.Exe) && routing.NeedsInitialScreenshot;
         Task<string?>? initCtxTask = null;
         if (!shot.Blocked && shot.Front.Hwnd != 0)
         {
-            if (specRead is not null && specRead.Front.Same(shot.Front) && clock.ElapsedMilliseconds - specRead.AtMs < 8000)
+            if (shot.BrowserUrl is not null || shot.BrowserTabs is { Count: > 0 })
+                initCtxTask = Task.FromResult(NativeBridge.ReadContext(shot.Front, shot));
+            else if (specRead is not null && specRead.Front.Same(shot.Front) && clock.ElapsedMilliseconds - specRead.AtMs < 8000)
                 initCtxTask = specRead.NativeCtxTask;
             else
-                initCtxTask = Task.Run(() => NativeBridge.ReadContext(shot.Front), token);
+                initCtxTask = Task.Run(() => NativeBridge.ReadContext(shot.Front, shot), token);
         }
         Task<Glimpse?>? initPicTask = wantsInitPic
             ? Task.Run<Glimpse?>(() =>
@@ -2041,19 +2619,39 @@ internal sealed class Engine
                 catch (Exception e) { Native.Log("look auto", e); return null; }
             }, token)
             : null;
-        if (initCtxTask is not null && initPicTask is not null)
+        Task<IReadOnlyList<string>>? semanticMemTask = (settings.MemoryEnabled && routing.NeedsSemanticMemory)
+            ? Task.Run<IReadOnlyList<string>>(() =>
+            {
+                try
+                {
+                    var hits = memory.SearchRelevant(request, queryVec: null, topK: 4, includeHot: false);
+                    return hits.Select(h => $"[Recall:{h.Kind}] {h.Text}").ToList();
+                }
+                catch { return Array.Empty<string>(); }
+            }, token)
+            : null;
+
+        var initTasks = new List<Task>(3);
+        if (initCtxTask is not null) initTasks.Add(initCtxTask);
+        if (initPicTask is not null) initTasks.Add(initPicTask);
+        if (semanticMemTask is not null) initTasks.Add(semanticMemTask);
+        if (initTasks.Count > 0)
+            await Task.WhenAll(initTasks);
+
+        if (initCtxTask is not null)
         {
-            await Task.WhenAll(initCtxTask, initPicTask);
             try { prefetchedNativeCtx = await initCtxTask; } catch { }
-            if (await initPicTask is { } initial) { j.Picture = j.PendingPicture = initial; j.Looks++; }
+            if (prefetchedNativeCtx is null && !shot.Blocked && shot.Front.Hwnd != 0)
+                try { prefetchedNativeCtx = NativeBridge.ReadContext(shot.Front, shot); } catch { }
         }
-        else if (initPicTask is not null)
+        if (initPicTask is not null && await initPicTask is { } initial)
         {
-            if (await initPicTask is { } initial) { j.Picture = j.PendingPicture = initial; j.Looks++; }
+            j.Picture = j.PendingPicture = initial;
+            j.Looks++;
         }
-        else if (initCtxTask is not null)
+        if (semanticMemTask is not null)
         {
-            try { prefetchedNativeCtx = await initCtxTask; } catch { }
+            try { archivedMemHits = await semanticMemTask; } catch { }
         }
         for (int round = 0; round < 250; round++)
         {
@@ -2118,8 +2716,28 @@ internal sealed class Engine
             var sendPic = j.PendingPicture;
             j.PendingPicture = null;
             sentPictureLastRound = sendPic is not null;
-            if (agy is not null && agy.SessionTurns == 0) sentStaticContext = false;
-            var sendMemory = settings.MemoryEnabled && !sentStaticContext ? memory.FactsForPrompt() : null;
+            if (agy is not null && agy.SessionTurns == 0)
+            {
+                sentStaticContext = false;
+                sentTextCount = 0;
+            }
+            IReadOnlyList<string>? sendMemory = null;
+            if (settings.MemoryEnabled && !sentStaticContext)
+            {
+                var hotFacts = memory.FactsForPrompt();
+                if (archivedMemHits is { Count: > 0 })
+                {
+                    var mergedMem = new List<string>(hotFacts.Count + archivedMemHits.Count);
+                    mergedMem.AddRange(hotFacts);
+                    mergedMem.AddRange(archivedMemHits);
+                    sendMemory = mergedMem;
+                }
+                else
+                {
+                    sendMemory = hotFacts;
+                }
+                archivedMemHits = null;
+            }
             var sendInstructions = !sentStaticContext ? instructions.Get() : null;
             var sendTodos = !sentStaticContext ? todos.OpenItemsForPrompt(12) : null;
             IReadOnlyList<string> sendTalk = !sentStaticContext ? Recent() : Array.Empty<string>();
@@ -2127,7 +2745,7 @@ internal sealed class Engine
             prefetchedNativeCtx = null;
             if (nativeCtx is null && !shot.Blocked && shot.Front.Hwnd != 0)
             {
-                try { nativeCtx = await Task.Run(() => NativeBridge.ReadContext(shot.Front), token); }
+                try { nativeCtx = await Task.Run(() => NativeBridge.ReadContext(shot.Front, shot), token); }
                 catch (OperationCanceledException) { throw; }
                 catch { }
             }
@@ -2142,6 +2760,10 @@ internal sealed class Engine
                 if (merged.Count > 0) sendPlaybook = merged;
                 lastPlaybookApp = playbookCacheKey;
             }
+            var connectedIds = ConnectedServerIds();
+            var toolCards = IntentToolSelector.SelectToolCards(request, shot.Front.Exe, shot.Front.Title);
+            var mcpToolSchemas = settings.McpEnabled ? toolIndex.FormatCompactSchemas(request, connectedIds) : null;
+            var taskLedgerBlock = CombineLedgerWithMission(j.Ledger, j.Id);
             var turn = Prompt.Turn(
                 shot.App,
                 shot.Targets,
@@ -2164,20 +2786,45 @@ internal sealed class Engine
                 clipboard: clipboardForTurn,
                 connectors: settings.McpEnabled && !sentStaticContext ? ConnectorCatalog.PromptSummary(connectors) : null,
                 monitors: !sentStaticContext ? Front.MultiMonitorSummary(shot.Front.Hwnd) : null,
-                workflows: !sentStaticContext ? workflows.PromptSummary() : null);
+                workflows: !sentStaticContext ? workflows.PromptSummary() : null,
+                sentTextCount: sentTextCount,
+                round: round + 1,
+                toolCards: toolCards,
+                mcpToolSchemas: mcpToolSchemas,
+                taskLedger: taskLedgerBlock);
             clipboardForTurn = null;
             sentStaticContext = true;
+            sentTextCount = text.Count;
             pointing = "";
             var sent = Stopwatch.StartNew();
             j.Mark.Rounds++;
             Phase = Phase.Thinking; Changed?.Invoke();
             bool reading = false, again = false, ended = false, started = false;
             bool usedVisualAction = false, usedCanvasAction = false, usedPointerOnly = false, hadNonCanvasAction = false, usedBgOnly = false;
+            var sayExtractor = new StreamingSayExtractor();
+            var extractorGate = new object();
+            var canStreamDeltas = agy is not null && ReferenceEquals(brain, agy);
+            TurnSpeechReset?.Invoke();
+            Action<string>? onDelta = canStreamDeltas
+                ? delta =>
+                {
+                    IReadOnlyList<string> clauses;
+                    lock (extractorGate) clauses = sayExtractor.Feed(delta);
+                    foreach (var clause in clauses) ClauseSpoken?.Invoke(clause);
+                }
+                : null;
+            using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            j.TurnCts = turnCts;
+            var turnToken = turnCts.Token;
+            var steeredThisTurn = false;
             try
             {
-                await foreach (var line in brain.Lines(turn, sendPic, token).WithCancellation(token))
+                var lineStream = canStreamDeltas
+                    ? agy!.Lines(turn, sendPic, onDelta, turnToken)
+                    : brain.Lines(turn, sendPic, turnToken);
+                await foreach (var line in lineStream.WithCancellation(turnToken))
                 {
-                    token.ThrowIfCancellationRequested();
+                    turnToken.ThrowIfCancellationRequested();
                     var trimmed = line.Trim();
                     // The stream must still drain after the plan ends, whatever else it says.
                     if (again || ended || trimmed.Length == 0 || trimmed.StartsWith("```", StringComparison.Ordinal)) continue;
@@ -2200,11 +2847,69 @@ internal sealed class Engine
                         again = true;
                         continue;
                     }
+                    if (ShouldTrackTrajectory(step))
+                    {
+                        var screenSig = TrajectoryGuard.BuildScreenSignature(shot.App, shot.Front.Title, shot.Targets);
+                        var loopVerdict = trajectory.Record(step, screenSig);
+                        if (loopVerdict.Action == LoopAction.Reflexion)
+                        {
+                            history.Add(loopVerdict.Hint ?? "Reflexion: detected a repeated loop; try a different approach.");
+                            j.Ledger.AddFailedApproach(loopVerdict.Hint);
+                            if (picturesOn && j.PendingPicture is null && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
+                            {
+                                try
+                                {
+                                    var loopPic = await Task.Run(() => CaptureShot(shot, whole: false), turnToken);
+                                    j.Picture = j.PendingPicture = loopPic;
+                                    j.Looks++;
+                                }
+                                catch { }
+                            }
+                            again = true;
+                            continue;
+                        }
+                        if (loopVerdict.Action == LoopAction.Escalate)
+                        {
+                            history.Add(loopVerdict.Hint ?? "Escalating: loop persisted; re-evaluate approach.");
+                            j.Ledger.AddFailedApproach(loopVerdict.Hint);
+                            if (agy is not null)
+                            {
+                                if (!usingStrong) { agy.UseModel(strongId); usingStrong = true; j.Mark.Lane = "antigravity-strong"; Show(j, "Thinking harder"); }
+                                else if (!string.Equals(agy.ActiveModel, "gemini-4-neon-xhigh", StringComparison.Ordinal)) { agy.UseModel("gemini-4-neon-xhigh"); Show(j, "Engaging maximum reasoning"); }
+                            }
+                            else if (brain != strong && strong is not null)
+                            {
+                                brain = strong;
+                                usingStrong = true;
+                                j.Mark.Lane = "antigravity-strong";
+                                Show(j, "Trying another way");
+                            }
+                            again = true;
+                            continue;
+                        }
+                        if (loopVerdict.Action == LoopAction.Abort)
+                        {
+                            throw new DiveError(lastMiss ?? loopVerdict.Hint ?? "I was stuck in a loop, so I stopped.");
+                        }
+                    }
                     switch (step)
                     {
                         case Step.Done: ended = true; break;
                         case Step.Look: again = true; break;
                         case Step.Read: again = true; reading = true; j.Mark.Read = true; break;
+                        case Step.DiscoverTools dt:
+                        {
+                            var discovered = await RunDiscoverToolsAsync(dt.Query, turnToken);
+                            text.Add("[ToolDiscovery] " + discovered);
+                            history.Add("discovered tools for " + Prompt.Quote(dt.Query, 40));
+                            usedBgOnly = true;
+                            again = true;
+                            break;
+                        }
+                        case Step.HandoffForeground:
+                            history.Add("note: already executing in foreground; proceed directly");
+                            again = true;
+                            break;
                         case Step.See s:
                             if (!picturesOn) { history.Add("failed: Look at screen is turned off in Settings"); again = true; break; }
                             if (shot.Blocked) { history.Add("failed: that window runs as administrator"); again = true; break; }
@@ -2296,9 +3001,14 @@ internal sealed class Engine
                             var planItems = MissionPlanParser.ParsePlanNote(n.Text);
                             if (planItems.Count >= 2)
                             {
+                                j.Ledger.SetCurrentSubgoal(planItems[0]);
                                 missions.SetPlan(j.Id, planItems);
                                 WidgetDataChanged?.Invoke();
                                 Changed?.Invoke();
+                            }
+                            else
+                            {
+                                j.Ledger.AddKeyFact(n.Text);
                             }
                             break;
                         case Step.Remember r:
@@ -2384,16 +3094,20 @@ internal sealed class Engine
                             }
                             await Settle(j, Safety.Check(mcp, null, null, shot.Bundle));
                             Show(j, L.T($"Using {mcp.Connector} connector...", $"Використовую {mcp.Connector}..."));
+                            _ = EnsureMcpServerIndexedAsync(mcp.Connector, CancellationToken.None);
                             try
                             {
-                                var res = await ConnectorBridge.RunAsync(mcp.Connector, mcp.Task, fastModelId, token);
+                                var res = await ConnectorBridge.RunAsync(mcp.Connector, mcp.Task, fastModelId, turnToken);
                                 text.Add($"[MCP:{mcp.Connector}] {res}");
                                 history.Add($"mcp {mcp.Connector}: ok");
+                                j.Ledger.AddMilestone($"mcp {mcp.Connector}");
                                 j.Acted();
+                                missions.AdvanceByStep(j.Id, mcp);
                             }
                             catch (Miss miss)
                             {
                                 history.Add($"failed mcp {mcp.Connector}: {miss.Text}");
+                                j.Ledger.AddFailedApproach($"mcp {mcp.Connector}: {miss.Text}");
                             }
                             usedBgOnly = true;
                             again = true;
@@ -2434,8 +3148,9 @@ internal sealed class Engine
                                 };
                                 text.Add($"[AppTool:{at.Domain}.{at.Action}] {res}");
                                 history.Add($"apptool {at.Domain} {at.Action}: ok");
+                                j.Ledger.AddMilestone($"{at.Domain}.{at.Action}");
                                 j.Acted();
-                                missions.AdvanceChecklist(j.Id);
+                                missions.AdvanceByStep(j.Id, at);
                                 if ((at.Domain == "photo" && at.Action is not ("info" or "presets" or "xmp" or "retouch" or "auto_retouch"))
                                     || (at.Domain == "draw" && at.Action is "ai_shape" or "ai_trace" or "ai_jsx" or "paint_live"))
                                     visualWorkDone = true;
@@ -2443,6 +3158,7 @@ internal sealed class Engine
                             catch (Miss miss)
                             {
                                 history.Add($"failed apptool {at.Domain} {at.Action}: {miss.Text}");
+                                j.Ledger.AddFailedApproach($"{at.Domain}.{at.Action}: {miss.Text}");
                             }
                             if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis" or "knowledge" or "clipboard" or "browser" or "undo" or "meeting" or "timeline" or "translate" or "subtitles" or "system" or "automation"
                                 || (at.Domain == "workflow" && at.Action != "run")
@@ -2541,10 +3257,32 @@ internal sealed class Engine
                             again = true;
                             break;
                         }
-                        case Step.Say s: j.LastSaid = s.Text; Show(j, s.Text); j.Mark.Said = true; Spoken?.Invoke(s.Text); break;
+                        case Step.Say s:
+                        {
+                            j.LastSaid = s.Text;
+                            Show(j, s.Text);
+                            j.Mark.Said = true;
+                            bool alreadyStreamed;
+                            if (canStreamDeltas)
+                            {
+                                IReadOnlyList<string> tailClauses;
+                                lock (extractorGate)
+                                {
+                                    tailClauses = sayExtractor.Feed("\n");
+                                    alreadyStreamed = sayExtractor.WasLineStreamed(s.Text);
+                                }
+                                foreach (var clause in tailClauses) ClauseSpoken?.Invoke(clause);
+                            }
+                            else
+                            {
+                                alreadyStreamed = false;
+                            }
+                            if (!alreadyStreamed) Spoken?.Invoke(s.Text);
+                            break;
+                        }
                         default:
                             // Opening/system/annotation steps do not require the control list or an active foreground window.
-                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.AppTool or Step.Widget or Step.ReturnFocus;
+                            var free = step is Step.Open or Step.OpenBackground or Step.Web or Step.Notifications or Step.Back or Step.Window or Step.SystemControl or Step.HighlightBox or Step.Annotate or Step.Sketch or Step.ScreenText or Step.ClearAnnotations or Step.HoldKey or Step.KeyState or Step.MouseState { X: null } or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.AppTool or Step.Widget or Step.ReturnFocus or Step.DiscoverTools or Step.HandoffForeground;
                             if (step is Step.Drag or Step.Stroke or Step.ModDrag)
                             {
                                 usedVisualAction = true;
@@ -2561,21 +3299,65 @@ internal sealed class Engine
                                 if (step is Step.SetSlider) visualWorkDone = true;
                                 hadNonCanvasAction = true;
                             }
+                            var preAction = ActionSnapshot.Capture();
+                            if (!free && shot.Front.Hwnd != 0 && preAction.Hwnd != 0 && preAction.Hwnd != shot.Front.Hwnd && preAction.Pid != shot.Front.Pid)
+                            {
+                                history.Add($"verified pre-check: foreground window changed to {Prompt.Quote(preAction.Title, 50)}; re-scanning before next step");
+                                again = true;
+                                break;
+                            }
                             try
                             {
-                                if (await Perform(j, step, free ? null : shot) is { } did) history.Add(did); else again = true;
+                                if (await Perform(j, step, free ? null : shot) is { } did)
+                                {
+                                    history.Add(did);
+                                    j.Ledger.AddMilestone(did);
+                                    missions.AdvanceByStep(j.Id, step);
+                                    // 5 ms local post-action verifier: short-circuit stale multi-step batches when a click/key/point opens a new window or popup.
+                                    if (!free && step is Step.Click or Step.Point or Step.RightPoint or Step.DoublePoint or Step.Key or Step.Type)
+                                    {
+                                        var postAction = ActionSnapshot.Capture();
+                                        if (postAction.Hwnd != 0 && preAction.Hwnd != 0 && postAction.Hwnd != preAction.Hwnd)
+                                        {
+                                            history.Add($"verified post-check: window switched to {Prompt.Quote(postAction.Title, 50)}; re-scanning");
+                                            hadNonCanvasAction = true;
+                                            again = true;
+                                        }
+                                        else if (postAction.PopupCount > preAction.PopupCount)
+                                        {
+                                            history.Add("verified post-check: menu or dialog opened; re-scanning");
+                                            hadNonCanvasAction = true;
+                                            again = true;
+                                        }
+                                    }
+                                }
+                                else again = true;
                                 if (j.Mark.Rounds > 3) Show(j, $"Step {j.Mark.Steps}: {Native.Prefix(request, 60)}");
                             }
                             catch (Miss miss)
                             {
                                 // One blocked step is not the end: tell the AI and let it find another way.
                                 history.Add("failed, try another way: " + miss.Text); lastMiss = miss.Text;
+                                j.Ledger.AddFailedApproach(miss.Text);
                                 hadNonCanvasAction = true;
                                 again = true;
                             }
                             break;
                     }
                 }
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && j.PendingSteering is { } steer)
+            {
+                j.PendingSteering = null;
+                steeredThisTurn = true;
+                history.Add($"owner live steering (pivot immediately): {Prompt.Quote(steer, 240)}");
+                j.Ledger.SetCurrentSubgoal(steer);
+                request = $"{j.Text} — live correction from owner: {steer}";
+                trajectory.Reset();
+                Show(j, L.T($"Pivoting: {Native.Prefix(steer, 52)}", $"Корекція: {Native.Prefix(steer, 52)}"));
+                shot = await Look(j);
+                again = true;
+                started = true;
             }
             catch (BrainError b)
             {
@@ -2606,12 +3388,23 @@ internal sealed class Engine
                     again = true; started = true;
                 }
             }
+            finally
+            {
+                if (ReferenceEquals(j.TurnCts, turnCts)) j.TurnCts = null;
+                if (canStreamDeltas && !token.IsCancellationRequested && !steeredThisTurn)
+                {
+                    IReadOnlyList<string> flushed;
+                    lock (extractorGate) flushed = sayExtractor.Flush();
+                    foreach (var clause in flushed) ClauseSpoken?.Invoke(clause);
+                }
+            }
+            if (steeredThisTurn) continue;
             // A stopped run ends the stream early. That is not a bad plan.
             token.ThrowIfCancellationRequested();
             if (!started) throw new DiveError(L.T("I got a plan I could not read, so I stopped.", "Отримано нерозпізнаний план, зупинено."));
-            // Fresh-Eyes Visual Critic pass before declaring done on visual/multi-step work.
+            // Fresh-Eyes Visual Critic pass restricted strictly to visualWorkDone or explicit visual verification requests (no 6-12s tax on ordinary tasks!).
             if (ended && !again && settings.VisualCritic && picturesOn && criticPasses < 1
-                && (visualWorkDone || (j.Looks >= 2 && j.Mark.Steps >= 3))
+                && (visualWorkDone || (j.Looks >= 1 && WantsExplicitVisualVerification(request)))
                 && !shot.Blocked && shot.Front.Hwnd != 0 && !ScreenLook.Secret(shot.Front.Exe))
             {
                 try
@@ -2673,7 +3466,7 @@ internal sealed class Engine
                 }, token);
                 var ctxTask = Task.Run<string?>(() =>
                 {
-                    try { return NativeBridge.ReadContext(shot.Front); }
+                    try { return NativeBridge.ReadContext(shot.Front, shot); }
                     catch { return null; }
                 }, token);
                 await Task.WhenAll(picTask, ctxTask);
@@ -2729,7 +3522,7 @@ internal sealed class Engine
 
     private async Task Settle(Job j, Verdict verdict)
     {
-        switch (verdict.InMode(settings.Asks))
+        switch (verdict.InMode(j.FromAutomation ? true : settings.Asks))
         {
             case Verdict.Allow: return;
             case Verdict.Deny d: throw new DiveError(d.Text);
@@ -2890,7 +3683,7 @@ internal sealed class Engine
         j.Token.ThrowIfCancellationRequested();
         switch (step)
         {
-            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget or Step.ReturnFocus or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
+            case Step.Look or Step.Read or Step.See or Step.Zoom or Step.Windows or Step.Note or Step.Remember or Step.ForgetMemory or Step.Learn or Step.Unlearn or Step.Weather or Step.Lookup or Step.Fetch or Step.Timer or Step.Schedule or Step.Unschedule or Step.Todo or Step.ReadClipboard or Step.Mcp or Step.Widget or Step.ReturnFocus or Step.DiscoverTools or Step.HandoffForeground or Step.Hard or Step.Say or Step.Done or Step.Take: return null;
             // Later: slow scrolling and windows by place.
             case Step.Glide: throw new Miss(NotYet("slow scrolling") + ": use scroll down 25");
             case Step.Window w:
@@ -2996,6 +3789,12 @@ internal sealed class Engine
                 NotBlocked(front);
                 if (j.Picture is not { } pic || pic.Place(p.X, p.Y) is not { } place)
                     throw new Miss("That place needs a new picture. Use see first.");
+                // 5 ms local Target-Snap on non-canvas / non-game apps snaps VLM pixel clicks to exact UIA/OCR centers.
+                if (shot is not null && !IsCanvasOrGameApp(front.Exe, shot.Targets.Count))
+                {
+                    var snap = Screen.TrySnapToLocalTarget((int)Math.Round(place.X), (int)Math.Round(place.Y), p.Name, shot.Targets, radiusPx: 24);
+                    if (snap is not null) place = new PointD(snap.X, snap.Y);
+                }
                 // Keep j.Picture intact so multiple point clicks on the same screenshot (e.g. tool -> color -> brush) execute in one turn.
                 if (!pic.Whole)
                 {
@@ -3104,6 +3903,11 @@ internal sealed class Engine
                 NotBlocked(front);
                 if (j.Picture is not { } pic || pic.Place(rp.X, rp.Y) is not { } place)
                     throw new Miss("That place needs a new picture. Use see first.");
+                if (shot is not null && !IsCanvasOrGameApp(front.Exe, shot.Targets.Count))
+                {
+                    var snap = Screen.TrySnapToLocalTarget((int)Math.Round(place.X), (int)Math.Round(place.Y), rp.Name, shot.Targets, radiusPx: 24);
+                    if (snap is not null) place = new PointD(snap.X, snap.Y);
+                }
                 if (!pic.Whole)
                 {
                     var owner = ScreenLook.OwnerAt(place);
@@ -3121,6 +3925,11 @@ internal sealed class Engine
                 NotBlocked(front);
                 if (j.Picture is not { } pic || pic.Place(dp.X, dp.Y) is not { } place)
                     throw new Miss("That place needs a new picture. Use see first.");
+                if (shot is not null && !IsCanvasOrGameApp(front.Exe, shot.Targets.Count))
+                {
+                    var snap = Screen.TrySnapToLocalTarget((int)Math.Round(place.X), (int)Math.Round(place.Y), dp.Name, shot.Targets, radiusPx: 24);
+                    if (snap is not null) place = new PointD(snap.X, snap.Y);
+                }
                 if (!pic.Whole)
                 {
                     var owner = ScreenLook.OwnerAt(place);

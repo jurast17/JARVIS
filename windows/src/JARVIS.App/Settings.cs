@@ -32,12 +32,20 @@ internal sealed class Settings
     [JsonPropertyName("voiceMode")] public string VoiceMode { get; set; } = "toggle";
     /// <summary>"auto" (default: look at screen first to reduce hallucinations), "on" (only when AI asks), or "off".</summary>
     [JsonPropertyName("pictures")] public string Pictures { get; set; } = "auto";
-    /// <summary>"cloud" (default: Edge Neural TTS), "piper" (offline neural VITS), "windows" (built-in offline), or "off".</summary>
+    /// <summary>"cloud" (default: Edge Neural TTS), "kokoro" (offline Kokoro-82M), "piper" (offline neural VITS), "windows" (built-in offline), or "off".</summary>
     [JsonPropertyName("ttsMode")] public string TtsMode { get; set; } = "cloud";
     /// <summary>Cloud neural voice ID for Edge TTS (English).</summary>
     [JsonPropertyName("ttsVoice")] public string TtsVoice { get; set; } = EdgeTts.DefaultVoice;
     /// <summary>Cloud neural voice ID for Edge TTS (Ukrainian).</summary>
     [JsonPropertyName("ttsUkrainianVoice")] public string TtsUkrainianVoice { get; set; } = EdgeTts.DefaultUkrainianVoice;
+    /// <summary>True: prefer local Kokoro-82M INT8 neural voice for English when installed.</summary>
+    [JsonPropertyName("kokoroEnabled")] public bool KokoroEnabled { get; set; } = false;
+    /// <summary>Kokoro-82M voice ID (e.g. bm_george, bm_lewis, bf_emma).</summary>
+    [JsonPropertyName("kokoroVoice")] public string KokoroVoice { get; set; } = PiperTts.DefaultKokoroVoice;
+    /// <summary>True: verify owner voiceprint biometrics ("Voice Lock") on spoken commands and confirmations.</summary>
+    [JsonPropertyName("voiceLockEnabled")] public bool VoiceLockEnabled { get; set; } = false;
+    /// <summary>Cosine similarity threshold for Owner Voice Lock (0.25..0.95, default 0.52).</summary>
+    [JsonPropertyName("voiceLockThreshold")] public float VoiceLockThreshold { get; set; } = VoiceBiometrics.DefaultThreshold;
     /// <summary>True: speak short real-time commentary while performing actions.</summary>
     [JsonPropertyName("commentActions")] public bool CommentActions { get; set; } = false;
     /// <summary>Wake-word guard against music/phone calls: "off", "auto" (when speaker media plays), or "always".</summary>
@@ -149,7 +157,9 @@ internal sealed class Settings
                 if (s.UiLanguage is not ("en" or "uk")) s.UiLanguage = "en";
                 if (s.VoiceMode is not ("toggle" or "hold")) s.VoiceMode = "toggle";
                 if (s.Pictures is not ("auto" or "on" or "off")) s.Pictures = "auto";
-                if (s.TtsMode is not ("cloud" or "piper" or "windows" or "off")) s.TtsMode = "cloud";
+                if (s.TtsMode is not ("cloud" or "kokoro" or "piper" or "windows" or "off")) s.TtsMode = "cloud";
+                if (string.IsNullOrWhiteSpace(s.KokoroVoice)) s.KokoroVoice = PiperTts.DefaultKokoroVoice;
+                s.VoiceLockThreshold = Math.Clamp(float.IsFinite(s.VoiceLockThreshold) ? s.VoiceLockThreshold : VoiceBiometrics.DefaultThreshold, 0.25f, 0.95f);
                 if (s.WakeWordGuard is not ("off" or "auto" or "always")) s.WakeWordGuard = "auto";
                 if (s.LiveAlertsMode is not ("off" or "messages" or "all")) s.LiveAlertsMode = "messages";
                 if (s.HudTheme is not ("stark" or "gold" or "cyan" or "emerald")) s.HudTheme = "stark";

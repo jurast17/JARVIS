@@ -48,13 +48,13 @@ struct SpeechSetupView: View {
         if !SpeechSetup.supported {
             Text(SpeechSetup.intel).foregroundStyle(.secondary).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
         } else if setup.state == .done {
-            Label(engine.parakeet.ready ? "Parakeet speech is on." : "Parakeet speech is installed. If it does not start, reopen OsmoDive.", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+            Label(engine.parakeet.ready ? "Parakeet speech is on." : "Parakeet speech is installed. If it does not start, reopen JARVIS.", systemImage: "checkmark.circle").foregroundStyle(.secondary)
         } else if setup.needed {
             VStack(alignment: .leading, spacing: 8) {
                 switch setup.state {
                 case .running(let step):
                     HStack(spacing: 8) { ProgressView().controlSize(.small); Text(step).font(.subheadline) }
-                    Text("Keep OsmoDive open. Holding right Option still works with Apple speech meanwhile.").foregroundStyle(.secondary).font(.subheadline)
+                    Text("Keep JARVIS open. Holding right Option still works with Apple speech meanwhile.").foregroundStyle(.secondary).font(.subheadline)
                 case .failed(let why):
                     Text("Speech setup failed: \(why)").foregroundStyle(.orange).font(.subheadline)
                     Button("Try again") { engine.setUpSpeech() }
@@ -76,8 +76,8 @@ struct Home: View {
     /// Microphone and Speech Recognition. Nil when both are allowed or not asked yet.
     static func hearing() -> (note: String, pane: String)? {
         let mic = AVCaptureDevice.authorizationStatus(for: .audio), speech = SFSpeechRecognizer.authorizationStatus()
-        if mic == .denied || mic == .restricted { return ("The microphone is off for OsmoDive.", "Privacy_Microphone") }
-        if speech == .denied || speech == .restricted { return ("Speech Recognition is off for OsmoDive.", "Privacy_SpeechRecognition") }
+        if mic == .denied || mic == .restricted { return ("The microphone is off for JARVIS.", "Privacy_Microphone") }
+        if speech == .denied || speech == .restricted { return ("Speech Recognition is off for JARVIS.", "Privacy_SpeechRecognition") }
         return nil
     }
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -176,7 +176,7 @@ struct Home: View {
     private var holding = false
     private var pressedAt = 0.0, tappedAt = 0.0
     private let hands = NSMenuItem(title: "Hands-free", action: #selector(toggleHands), keyEquivalent: "")
-    private let name = NSMenuItem(title: "Only listen after \"OsmoDive\"", action: #selector(toggleName), keyEquivalent: "")
+    private let name = NSMenuItem(title: "Only listen after \"JARVIS\"", action: #selector(toggleName), keyEquivalent: "")
     private var home: NSWindow!
 
     func applicationDidFinishLaunching(_: Notification) {
@@ -200,7 +200,7 @@ struct Home: View {
         home.center()
         let bar = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
         appMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        appMenu.addItem(withTitle: "Quit OsmoDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit JARVIS", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         bar.addItem(appItem)
         // Without this menu, paste does not work in the key and address fields.
@@ -362,7 +362,7 @@ struct Home: View {
             v.frame.size = v.fittingSize; v.layoutSubtreeIfNeeded()
             // Give the AI check a moment, so the picture shows what it found.
             try? await sleepMS(3000); v.frame.size = v.fittingSize; v.layoutSubtreeIfNeeded()
-            if let r = v.bitmapImageRepForCachingDisplay(in: v.bounds) { v.cacheDisplay(in: v.bounds, to: r); try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/osmodive-window.png")) }
+            if let r = v.bitmapImageRepForCachingDisplay(in: v.bounds) { v.cacheDisplay(in: v.bounds, to: r); try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/jarvis-window.png")) }
             return save([["mode": "window"]])
         }
         if CommandLine.arguments.contains("--bench-ears") { return save(await ears(engine)) }

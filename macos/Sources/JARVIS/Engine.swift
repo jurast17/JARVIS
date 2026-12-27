@@ -259,7 +259,7 @@ private final class NoBrain: Brain {
     // MARK: talking
 
     func keyDown() {
-        guard AXIsProcessTrusted() else { return finish("Turn on OsmoDive in System Settings, Privacy & Security, Accessibility") }
+        guard AXIsProcessTrusted() else { return finish("Turn on JARVIS in System Settings, Privacy & Security, Accessibility") }
         if handsFree { return }
         if question == nil {
             // Requests that are running go on. Only a slow scroll for reading ends here.
@@ -438,17 +438,17 @@ private final class NoBrain: Brain {
         else if let t = awakeToken { ProcessInfo.processInfo.endActivity(t); awakeToken = nil }
         watchEyes()
         guard on else { mic.stop(); return finish(message ?? "Hands-free off") }
-        guard Parakeet.installed else { return setHandsFree(false, "Hands-free needs the speech model. Set it up in the OsmoDive window first.") }
-        guard AXIsProcessTrusted() else { setHandsFree(false); return finish("Turn on OsmoDive in System Settings, Privacy & Security, Accessibility") }
+        guard Parakeet.installed else { return setHandsFree(false, "Hands-free needs the speech model. Set it up in the JARVIS window first.") }
+        guard AXIsProcessTrusted() else { setHandsFree(false); return finish("Turn on JARVIS in System Settings, Privacy & Security, Accessibility") }
         show("Starting hands-free")
         lastUse = .now
         Task { [weak self] in
             for _ in 0..<200 where self?.parakeet.ready == false { try? await sleepMS(100) }
             guard let self, self.handsFree else { return }
-            guard self.parakeet.ready else { return self.setHandsFree(false, "The speech model did not start. Quit and reopen OsmoDive.") }
+            guard self.parakeet.ready else { return self.setHandsFree(false, "The speech model did not start. Quit and reopen JARVIS.") }
             do { if microphone { try await self.mic.start() } } catch { return self.setHandsFree(false, error.localizedDescription) }
             guard self.handsFree else { return self.mic.stop() }
-            self.finish(self.nameOnly ? "Hands-free is on. Start with \"OsmoDive\"." : "Hands-free is on. Just talk.")
+            self.finish(self.nameOnly ? "Hands-free is on. Start with \"JARVIS\"." : "Hands-free is on. Just talk.")
             while self.handsFree {
                 try? await sleepMS(15_000)
                 if self.handsFree, !self.running, self.lastUse.duration(to: .now) > .seconds(1800) { self.setHandsFree(false, "Hands-free off after 30 quiet minutes") }
@@ -1037,7 +1037,7 @@ private final class NoBrain: Brain {
             job.picture = nil
             if let whole = seeing {
                 do {
-                    guard pictures else { throw Miss("pictures are switched off. The owner can switch on Look at pictures in the OsmoDive window") }
+                    guard pictures else { throw Miss("pictures are switched off. The owner can switch on Look at pictures in the JARVIS window") }
                     guard job.looks < Glimpse.most else { throw Miss("no more pictures for this request") }
                     job.looks += 1; show("Looking at the screen")
                     job.seen = Look.windows()
@@ -1052,7 +1052,7 @@ private final class NoBrain: Brain {
         // Silence looked like a fault. Say that the words were heard and left alone.
         if mark.steps == 0, !mark.said {
             mark.ignored = true
-            show("Heard, not done: “\(request.prefix(60))”" + (handsFree ? ". Say “OsmoDive” first to make sure." : ""))
+            show("Heard, not done: “\(request.prefix(60))”" + (handsFree ? ". Say “JARVIS” first to make sure." : ""))
         }
         log()
     }

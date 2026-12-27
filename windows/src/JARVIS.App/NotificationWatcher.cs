@@ -79,6 +79,7 @@ internal sealed class NotificationWatcher : IDisposable
             var fetched = ReadSnapshotSafe();
             if (fetched.Count == 0 && seeded) return;
 
+            bool changed = false;
             var newlyArrived = new List<LiveNotification>();
             lock (gate)
             {
@@ -91,6 +92,7 @@ internal sealed class NotificationWatcher : IDisposable
                     if (fetched.Count > 0)
                         highWaterId = fetched.Max(n => n.Id);
                     Version++;
+                    changed = true;
                 }
                 else
                 {
@@ -109,13 +111,12 @@ internal sealed class NotificationWatcher : IDisposable
                         recent.Clear();
                         recent.AddRange(fetched);
                         Version++;
+                        changed = true;
                     }
                 }
             }
 
-            if (!seeded || newlyArrived.Count > 0)
-                Changed?.Invoke();
-            else
+            if (changed)
                 Changed?.Invoke();
 
             // Cap spoken bursts to at most 3 notifications per poll cycle so reconnect floods never spam TTS.

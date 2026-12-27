@@ -101,7 +101,7 @@ private func verdict(_ s: Step, _ t: Target? = nil, focus: Target? = nil, app: S
 
 @Test func namingAndPointing() {
     #expect(OpenTalk.direct("Dive, open Notes") == "open Notes" && OpenTalk.direct("Hey Dive open Notes") == "open Notes")
-    #expect(OpenTalk.direct("Osmo Dive, open Notes") == "open Notes" && OpenTalk.direct("hey osmodive open Notes") == "open Notes" && OpenTalk.direct("Osmo, open Notes") == nil)
+    #expect(OpenTalk.direct("JARVIS, open Notes") == "open Notes" && OpenTalk.direct("hey jarvis open Notes") == "open Notes" && OpenTalk.direct("Osmo, open Notes") == nil)
     #expect(OpenTalk.direct("Dive into the report") == nil && OpenTalk.direct("Dive") == nil && OpenTalk.direct("open Dive now") == nil)
     for t in ["Osmo Dive.", "J.A.R.V.I.S", "Hey, Osmo Drive!", "Ozmo dive?"] { #expect(OpenTalk.calls(t), "\(t)") }
     #expect(OpenTalk.direct("Ozmo drive, open Notes") == "open Notes" && !OpenTalk.calls("Osmo Dive, open Notes") && !OpenTalk.calls("open Notes") && OpenTalk.direct("Osmo died, open notes.") == "open notes." && OpenTalk.direct("drive to work") == nil)

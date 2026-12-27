@@ -7,19 +7,24 @@ public sealed record TranscriptSegment(int Index, string Speaker, string Text, D
 
 /// <summary>
 /// Thread-safe rolling transcript buffer for Meeting, Call &amp; Lecture Co-Pilot.
-/// Merges consecutive utterances from the same speaker within 6 seconds (up to 400 chars).
+/// Merges consecutive utterances from the same speaker within 6 seconds (up to 400 chars),
+/// and supports live speaker renaming across both past and future diarized segments.
 /// </summary>
 public sealed class MeetingSessionBuffer
 {
     public const int MaxSegments = 600;
     private readonly object gate = new();
     private readonly List<TranscriptSegment> segments = new();
+    private readonly Dictionary<string, string> speakerAliases = new(StringComparer.OrdinalIgnoreCase);
     private int nextIndex = 1;
     private int version;
+    private bool isActive;
+    private string title = "";
+    private DateTimeOffset? startedUtc;
 
-    public bool IsActive { get; private set; }
-    public string Title { get; private set; } = "";
-    public DateTimeOffset? StartedUtc { get; private set; }
+    public bool IsActive { get { lock (gate) return isActive; } }
+    public string Title { get { lock (gate) return title; } }
+    public DateTimeOffset? StartedUtc { get { lock (gate) return startedUtc; } }
     public int Version { get { lock (gate) return version; } }
     public int Count { get { lock (gate) return segments.Count; } }
 
@@ -27,11 +32,11 @@ public sealed class MeetingSessionBuffer
     {
         lock (gate)
         {
-            IsActive = true;
-            Title = string.IsNullOrWhiteSpace(title)
+            isActive = true;
+            this.title = string.IsNullOrWhiteSpace(title)
                 ? $"Session {DateTime.Now:yyyy-MM-dd HH:mm}"
                 : Core.Text.Prefix(title.Trim(), 80);
-            StartedUtc = DateTimeOffset.UtcNow;
+            startedUtc = DateTimeOffset.UtcNow;
             version++;
         }
     }
@@ -40,8 +45,8 @@ public sealed class MeetingSessionBuffer
     {
         lock (gate)
         {
-            if (!IsActive) return;
-            IsActive = false;
+            if (!isActive) return;
+            isActive = false;
             version++;
         }
     }
@@ -51,9 +56,10 @@ public sealed class MeetingSessionBuffer
         lock (gate)
         {
             segments.Clear();
+            speakerAliases.Clear();
             nextIndex = 1;
-            Title = "";
-            StartedUtc = null;
+            title = "";
+            startedUtc = null;
             version++;
         }
     }
@@ -62,10 +68,12 @@ public sealed class MeetingSessionBuffer
     {
         var clean = (text ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
         if (clean.Length < 2) return null;
-        var spk = string.IsNullOrWhiteSpace(speaker) ? "Speaker" : speaker.Trim();
+        var rawSpk = string.IsNullOrWhiteSpace(speaker) ? "Speaker" : speaker.Trim();
 
         lock (gate)
         {
+            var spk = speakerAliases.TryGetValue(rawSpk, out var mapped) ? mapped : rawSpk;
+
             if (segments.Count > 0)
             {
                 var last = segments[^1];
@@ -89,6 +97,63 @@ public sealed class MeetingSessionBuffer
             if (segments.Count > MaxSegments) segments.RemoveAt(0);
             version++;
             return seg;
+        }
+    }
+
+    /// <summary>
+    /// Renames all segments matching <paramref name="oldLabel"/> (case-insensitive) to <paramref name="newName"/>
+    /// and remembers the alias so subsequent utterances from that speaker use the new name too.
+    /// Returns the number of existing segments updated.
+    /// </summary>
+    public int RenameSpeaker(string oldLabel, string newName)
+    {
+        var oldClean = (oldLabel ?? "").Trim();
+        var newClean = Core.Text.Prefix((newName ?? "").Trim(), 40);
+        if (oldClean.Length == 0 || newClean.Length == 0) return 0;
+
+        lock (gate)
+        {
+            // Remap any earlier alias chain that pointed to oldClean as well.
+            var keysToRepoint = speakerAliases
+                .Where(kv => string.Equals(kv.Value, oldClean, StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var k in keysToRepoint)
+                speakerAliases[k] = newClean;
+            speakerAliases[oldClean] = newClean;
+
+            int updated = 0;
+            for (int i = 0; i < segments.Count; i++)
+            {
+                if (string.Equals(segments[i].Speaker, oldClean, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(segments[i].Speaker, newClean, StringComparison.Ordinal))
+                    {
+                        segments[i] = segments[i] with { Speaker = newClean };
+                    }
+                    updated++;
+                }
+            }
+
+            if (updated > 0 || keysToRepoint.Count > 0)
+                version++;
+            return updated;
+        }
+    }
+
+    /// <summary>Returns distinct speaker names observed in this session, in order of first appearance.</summary>
+    public IReadOnlyList<string> Speakers()
+    {
+        lock (gate)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>();
+            foreach (var s in segments)
+            {
+                if (seen.Add(s.Speaker))
+                    list.Add(s.Speaker);
+            }
+            return list;
         }
     }
 

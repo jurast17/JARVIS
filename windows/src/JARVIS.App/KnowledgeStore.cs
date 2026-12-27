@@ -7,9 +7,11 @@ using Microsoft.Data.Sqlite;
 namespace JARVIS.App;
 
 /// <summary>
-/// Local private PC Knowledge Index backed by SQLite FTS5 (<c>%LOCALAPPDATA%\JARVIS\knowledge.db</c>).
+/// Local private PC Knowledge Index backed by pooled WAL SQLite FTS5 + optional FP16 semantic embeddings
+/// (<c>%LOCALAPPDATA%\JARVIS\knowledge.db</c>).
 /// Indexes opt-in user folders incrementally (.txt, .md, code, .docx, .xlsx, .pptx, .pdf, KiCad files)
-/// using zero extra NuGet packages (reuses bundled Microsoft.Data.Sqlite + OfficeReader).
+/// without holding DB locks during filesystem traversal or file extraction, and supports hybrid
+/// FTS5 BM25 + SIMD cosine Reciprocal Rank Fusion search.
 /// </summary>
 internal sealed class KnowledgeStore
 {
@@ -23,6 +25,7 @@ internal sealed class KnowledgeStore
 
     public string DbPath => dbPath;
     public bool Indexing { get; private set; }
+    public IEmbeddingProvider? Embedder { get; set; }
 
     public KnowledgeStore(string? dbPath = null)
     {
@@ -34,8 +37,11 @@ internal sealed class KnowledgeStore
     {
         var dir = Path.GetDirectoryName(dbPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        var conn = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+        var conn = new SqliteConnection($"Data Source={dbPath};Pooling=True");
         conn.Open();
+        using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000; PRAGMA busy_timeout=3000;";
+        pragma.ExecuteNonQuery();
         return conn;
     }
 
@@ -62,6 +68,15 @@ internal sealed class KnowledgeStore
                         content,
                         tokenize='unicode61'
                     );
+                    CREATE TABLE IF NOT EXISTS chunk_vectors (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        path TEXT NOT NULL,
+                        filename TEXT NOT NULL,
+                        chunk_idx INTEGER NOT NULL,
+                        snippet TEXT NOT NULL,
+                        embedding BLOB
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_chunk_vectors_path ON chunk_vectors(path);
                     CREATE TABLE IF NOT EXISTS meta (
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
@@ -111,7 +126,7 @@ internal sealed class KnowledgeStore
             {
                 using var conn = Open();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "DELETE FROM files; DELETE FROM chunks_fts; DELETE FROM meta WHERE key='last_indexed';";
+                cmd.CommandText = "DELETE FROM files; DELETE FROM chunks_fts; DELETE FROM chunk_vectors; DELETE FROM meta WHERE key='last_indexed';";
                 cmd.ExecuteNonQuery();
             }
         }
@@ -121,11 +136,20 @@ internal sealed class KnowledgeStore
     public Task<KnowledgeStats> IndexFoldersAsync(IReadOnlyList<string> folders, CancellationToken ct) =>
         Task.Run(() => IndexFolders(folders, ct), ct);
 
+    private sealed record PreparedFile(
+        string FullPath,
+        string FileName,
+        long MtimeTicks,
+        long Size,
+        IReadOnlyList<string> Chunks,
+        IReadOnlyList<byte[]?> Embeddings);
+
     private KnowledgeStats IndexFolders(IReadOnlyList<string> folders, CancellationToken ct)
     {
         Indexing = true;
         try
         {
+            // Step 1 (UNLOCKED): walk directories without holding gate so searches stay instantaneous.
             var discovered = new List<(string FullPath, long MtimeTicks, long Size)>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -138,56 +162,89 @@ internal sealed class KnowledgeStore
                 if (discovered.Count >= MaxFiles) break;
             }
 
+            // Step 2 (short read lock): snapshot existing file metadata from SQLite.
+            var existing = new Dictionary<string, (long MtimeTicks, long Size)>(StringComparer.OrdinalIgnoreCase);
             lock (gate)
             {
                 using var conn = Open();
-                var existing = new Dictionary<string, (long MtimeTicks, long Size)>(StringComparer.OrdinalIgnoreCase);
-                using (var cmd = conn.CreateCommand())
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT path, mtime_ticks, size FROM files";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                    existing[r.GetString(0)] = (r.GetInt64(1), r.GetInt64(2));
+            }
+
+            var toDelete = existing.Keys.Where(oldPath => !seen.Contains(oldPath)).ToList();
+
+            // Step 3 (UNLOCKED): extract text, chunk, and optionally compute FP16 embeddings outside the DB lock.
+            var prepared = new List<PreparedFile>();
+            var emptyFiles = new List<string>();
+            var emb = Embedder is { IsReady: true } e ? e : null;
+
+            foreach (var (fullPath, mtime, size) in discovered)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (existing.TryGetValue(fullPath, out var ex) && ex.MtimeTicks == mtime && ex.Size == size)
+                    continue;
+
+                var extracted = ExtractText(fullPath);
+                var chunks = KnowledgeIndex.ChunkText(extracted);
+                if (chunks.Count == 0)
                 {
-                    cmd.CommandText = "SELECT path, mtime_ticks, size FROM files";
-                    using var r = cmd.ExecuteReader();
-                    while (r.Read())
-                        existing[r.GetString(0)] = (r.GetInt64(1), r.GetInt64(2));
+                    emptyFiles.Add(fullPath);
+                    continue;
                 }
 
-                using var tx = conn.BeginTransaction();
-
-                // Remove deleted or unconfigured files.
-                foreach (var oldPath in existing.Keys.ToList())
-                {
-                    if (!seen.Contains(oldPath))
-                        DeleteFile(conn, tx, oldPath);
-                }
-
-                foreach (var (fullPath, mtime, size) in discovered)
+                var fileName = Path.GetFileName(fullPath);
+                var blobs = new List<byte[]?>(chunks.Count);
+                for (int idx = 0; idx < chunks.Count; idx++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (existing.TryGetValue(fullPath, out var ex) && ex.MtimeTicks == mtime && ex.Size == size)
-                        continue;
-
-                    var extracted = ExtractText(fullPath);
-                    var chunks = KnowledgeIndex.ChunkText(extracted);
-                    if (chunks.Count == 0)
+                    byte[]? blob = null;
+                    if (emb is not null)
                     {
-                        DeleteFile(conn, tx, fullPath);
-                        continue;
+                        try
+                        {
+                            var vec = emb.EmbedPassage($"{fileName}\n{chunks[idx]}");
+                            if (vec is { Length: > 0 })
+                                blob = Fp16VectorCodec.Pack(vec);
+                        }
+                        catch { }
                     }
+                    blobs.Add(blob);
+                }
 
-                    DeleteFile(conn, tx, fullPath);
-                    var fileName = Path.GetFileName(fullPath);
+                prepared.Add(new PreparedFile(fullPath, fileName, mtime, size, chunks, blobs));
+            }
+
+            // Step 4 (DB write lock ONLY): commit batched SQLite transaction cleanly.
+            lock (gate)
+            {
+                using var conn = Open();
+                using var tx = conn.BeginTransaction();
+
+                foreach (var oldPath in toDelete)
+                    DeleteFile(conn, tx, oldPath);
+                foreach (var emptyPath in emptyFiles)
+                    DeleteFile(conn, tx, emptyPath);
+
+                foreach (var pf in prepared)
+                {
+                    DeleteFile(conn, tx, pf.FullPath);
 
                     using (var insFile = conn.CreateCommand())
                     {
                         insFile.Transaction = tx;
                         insFile.CommandText = "INSERT INTO files(path, mtime_ticks, size, chunk_count) VALUES($p, $m, $s, $c)";
-                        insFile.Parameters.AddWithValue("$p", fullPath);
-                        insFile.Parameters.AddWithValue("$m", mtime);
-                        insFile.Parameters.AddWithValue("$s", size);
-                        insFile.Parameters.AddWithValue("$c", chunks.Count);
+                        insFile.Parameters.AddWithValue("$p", pf.FullPath);
+                        insFile.Parameters.AddWithValue("$m", pf.MtimeTicks);
+                        insFile.Parameters.AddWithValue("$s", pf.Size);
+                        insFile.Parameters.AddWithValue("$c", pf.Chunks.Count);
                         insFile.ExecuteNonQuery();
                     }
 
                     using (var insChunk = conn.CreateCommand())
+                    using (var insVec = conn.CreateCommand())
                     {
                         insChunk.Transaction = tx;
                         insChunk.CommandText = "INSERT INTO chunks_fts(path, filename, chunk_idx, content) VALUES($p, $f, $i, $c)";
@@ -195,13 +252,29 @@ internal sealed class KnowledgeStore
                         var fParam = insChunk.Parameters.Add("$f", SqliteType.Text);
                         var iParam = insChunk.Parameters.Add("$i", SqliteType.Integer);
                         var cParam = insChunk.Parameters.Add("$c", SqliteType.Text);
-                        pParam.Value = fullPath;
-                        fParam.Value = fileName;
-                        for (int idx = 0; idx < chunks.Count; idx++)
+                        pParam.Value = pf.FullPath;
+                        fParam.Value = pf.FileName;
+
+                        insVec.Transaction = tx;
+                        insVec.CommandText = "INSERT INTO chunk_vectors(path, filename, chunk_idx, snippet, embedding) VALUES($p, $f, $i, $sn, $e)";
+                        var vpParam = insVec.Parameters.Add("$p", SqliteType.Text);
+                        var vfParam = insVec.Parameters.Add("$f", SqliteType.Text);
+                        var viParam = insVec.Parameters.Add("$i", SqliteType.Integer);
+                        var vsParam = insVec.Parameters.Add("$sn", SqliteType.Text);
+                        var veParam = insVec.Parameters.Add("$e", SqliteType.Blob);
+                        vpParam.Value = pf.FullPath;
+                        vfParam.Value = pf.FileName;
+
+                        for (int idx = 0; idx < pf.Chunks.Count; idx++)
                         {
                             iParam.Value = idx;
-                            cParam.Value = chunks[idx];
+                            cParam.Value = pf.Chunks[idx];
                             insChunk.ExecuteNonQuery();
+
+                            viParam.Value = idx;
+                            vsParam.Value = Native.Prefix(pf.Chunks[idx].Replace('\r', ' ').Replace('\n', ' '), 240);
+                            veParam.Value = pf.Embeddings[idx] is { Length: > 0 } b ? b : DBNull.Value;
+                            insVec.ExecuteNonQuery();
                         }
                     }
                 }
@@ -216,6 +289,7 @@ internal sealed class KnowledgeStore
 
                 tx.Commit();
             }
+
             return Stats(folders);
         }
         finally
@@ -247,7 +321,6 @@ internal sealed class KnowledgeStore
                     }
                 }
 
-                // Fallback to filename/content LIKE match when FTS returns 0 rows.
                 if (hits.Count == 0)
                 {
                     var pattern = "%" + query.Trim() + "%";
@@ -268,6 +341,74 @@ internal sealed class KnowledgeStore
         return hits;
     }
 
+    /// <summary>
+    /// Hybrid bilingual EN↔UA search fusing SQLite FTS5 BM25 rankings with dense FP16 SIMD cosine similarity
+    /// via <see cref="ReciprocalRankFusion"/>. Gracefully falls back to pure FTS5 when no query vector or stored embeddings exist.
+    /// </summary>
+    public IReadOnlyList<KnowledgeHit> SearchHybrid(string query, float[]? queryVec, int limit = 8)
+    {
+        limit = Math.Clamp(limit, 1, 25);
+        if (string.IsNullOrWhiteSpace(query) && (queryVec is null || queryVec.Length == 0))
+            return Array.Empty<KnowledgeHit>();
+
+        if (queryVec is null && !string.IsNullOrWhiteSpace(query) && Embedder is { IsReady: true } emb)
+            queryVec = emb.EmbedQuery(query);
+
+        var lexical = string.IsNullOrWhiteSpace(query) ? Array.Empty<KnowledgeHit>() : Search(query, Math.Max(limit * 3, 20));
+        if (queryVec is null || queryVec.Length == 0)
+            return lexical.Take(limit).ToList();
+
+        var metaByKey = new Dictionary<string, KnowledgeHit>(StringComparer.OrdinalIgnoreCase);
+        var lexKeys = new List<string>(lexical.Count);
+        foreach (var h in lexical)
+        {
+            var key = $"{h.Path}#{h.ChunkIndex}";
+            if (metaByKey.TryAdd(key, h))
+                lexKeys.Add(key);
+        }
+
+        var vecCandidates = new List<(string Key, byte[]? Blob)>();
+        lock (gate)
+        {
+            try
+            {
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT path, filename, chunk_idx, snippet, embedding FROM chunk_vectors WHERE embedding IS NOT NULL";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var path = r.GetString(0);
+                    var fileName = r.GetString(1);
+                    var chunkIdx = r.GetInt32(2);
+                    var snippet = r.GetString(3);
+                    var blob = (byte[])r.GetValue(4);
+                    var key = $"{path}#{chunkIdx}";
+                    if (!metaByKey.ContainsKey(key))
+                        metaByKey[key] = new KnowledgeHit(path, fileName, chunkIdx, snippet, 0.0);
+                    vecCandidates.Add((key, blob));
+                }
+            }
+            catch (SqliteException e)
+            {
+                Native.Log("knowledge hybrid vector scan", e);
+            }
+        }
+
+        if (vecCandidates.Count == 0)
+            return lexical.Take(limit).ToList();
+
+        var semRanked = SemanticEngine.RankVectors(queryVec, vecCandidates, topK: Math.Max(limit * 3, 24), minSimilarity: 0.22f);
+        var fused = ReciprocalRankFusion.Fuse(lexKeys, semRanked, limit: limit, minSemanticSimilarity: 0.22f);
+        var results = new List<KnowledgeHit>(fused.Count);
+        foreach (var f in fused)
+        {
+            if (metaByKey.TryGetValue(f.Key, out var hit))
+                results.Add(hit with { Score = f.Score });
+        }
+        return results;
+    }
+
     public async Task<string> RunToolAsync(string action, string args, Settings settings, Action saveSettings, CancellationToken ct)
     {
         var act = (action ?? "").Trim().ToLowerInvariant();
@@ -278,7 +419,8 @@ internal sealed class KnowledgeStore
             {
                 var st = Stats(settings.KnowledgeFolders);
                 var foldersText = st.Folders.Count == 0 ? "(none configured)" : string.Join("; ", st.Folders);
-                return $"Knowledge Index: {st.FileCount} files, {st.ChunkCount} chunks | last={(st.LastIndexedUtc?.LocalDateTime.ToString("yyyy-MM-dd HH:mm") ?? "never")} | folders={foldersText}";
+                var mode = Embedder is { IsReady: true } ? "hybrid FTS5+E5" : "FTS5";
+                return $"Knowledge Index ({mode}): {st.FileCount} files, {st.ChunkCount} chunks | last={(st.LastIndexedUtc?.LocalDateTime.ToString("yyyy-MM-dd HH:mm") ?? "never")} | folders={foldersText}";
             }
             case "add_folder":
             {
@@ -316,7 +458,7 @@ internal sealed class KnowledgeStore
             {
                 var query = map.TryGetValue("query", out var q) ? q : args.Trim().Trim('"');
                 int limit = map.TryGetValue("limit", out var lStr) && int.TryParse(lStr, out var l) ? l : 6;
-                var hits = Search(query, limit);
+                var hits = Embedder is { IsReady: true } ? SearchHybrid(query, null, limit) : Search(query, limit);
                 if (hits.Count == 0)
                     return $"No local knowledge matches for '{query}'.";
                 var sb = new StringBuilder();
@@ -358,13 +500,11 @@ internal sealed class KnowledgeStore
 
     private static void DeleteFile(SqliteConnection conn, SqliteTransaction tx, string path)
     {
-        using (var del = conn.CreateCommand())
-        {
-            del.Transaction = tx;
-            del.CommandText = "DELETE FROM files WHERE path=$p; DELETE FROM chunks_fts WHERE path=$p;";
-            del.Parameters.AddWithValue("$p", path);
-            del.ExecuteNonQuery();
-        }
+        using var del = conn.CreateCommand();
+        del.Transaction = tx;
+        del.CommandText = "DELETE FROM files WHERE path=$p; DELETE FROM chunks_fts WHERE path=$p; DELETE FROM chunk_vectors WHERE path=$p;";
+        del.Parameters.AddWithValue("$p", path);
+        del.ExecuteNonQuery();
     }
 
     private static void Walk(string dir, int depth, List<(string, long, long)> output, HashSet<string> seen, CancellationToken ct)

@@ -262,6 +262,43 @@ internal static class EdgeTts
     private static long warmLastUsedTick;
     private const long WarmIdleTimeoutMs = 22_000;
 
+    /// <summary>
+    /// Speculatively opens and pre-configures the warm Edge TTS WebSocket (e.g. during <c>Phase.Thinking</c>)
+    /// so <see cref="SynthesizeStreamAsync"/> hits a hot socket with 0 ms TLS/WS handshake latency.
+    /// Non-blocking if a synthesis stream or warmup is already active; never throws on offline networks.
+    /// </summary>
+    public static async Task WarmConnectAsync(CancellationToken token = default)
+    {
+        if (warmSocket is { State: WebSocketState.Open }
+            && (Environment.TickCount64 - Volatile.Read(ref warmLastUsedTick)) <= WarmIdleTimeoutMs - 3_000)
+            return;
+
+        if (!await StreamLock.WaitAsync(0, token).ConfigureAwait(false))
+            return;
+
+        try
+        {
+            if (warmSocket is { State: WebSocketState.Open }
+                && (Environment.TickCount64 - Volatile.Read(ref warmLastUsedTick)) <= WarmIdleTimeoutMs - 3_000)
+                return;
+
+            ResetWarmSocket();
+            var ws = await ConnectAndConfigureAsync(token).ConfigureAwait(false);
+            warmSocket = ws;
+            Volatile.Write(ref warmLastUsedTick, Environment.TickCount64);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Native.Log("edge tts warm", ex);
+            ResetWarmSocket();
+        }
+        finally
+        {
+            StreamLock.Release();
+        }
+    }
+
     public static async Task<byte[]> SynthesizeAsync(string text, string voice, CancellationToken token)
     {
         var cleanText = (text ?? "").Trim();
@@ -324,7 +361,7 @@ internal static class EdgeTts
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 bool reusing = warmSocket is { State: WebSocketState.Open }
-                               && (Environment.TickCount64 - warmLastUsedTick) <= WarmIdleTimeoutMs;
+                               && (Environment.TickCount64 - Volatile.Read(ref warmLastUsedTick)) <= WarmIdleTimeoutMs;
                 if (!reusing)
                     ResetWarmSocket();
 
@@ -447,7 +484,7 @@ internal static class EdgeTts
                 }
 
                 if (turnEnded && ws.State == WebSocketState.Open)
-                    warmLastUsedTick = Environment.TickCount64;
+                    Volatile.Write(ref warmLastUsedTick, Environment.TickCount64);
                 else
                     ResetWarmSocket();
                 return;
@@ -514,7 +551,7 @@ internal static class EdgeTts
     {
         var ws = warmSocket;
         warmSocket = null;
-        warmLastUsedTick = 0;
+        Volatile.Write(ref warmLastUsedTick, 0);
         if (ws is null) return;
         try { ws.Abort(); } catch { }
         try { ws.Dispose(); } catch { }

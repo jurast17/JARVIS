@@ -38,6 +38,7 @@ public sealed class UndoJournal
     private readonly string blobsFolder;
     private readonly string journalPath;
     private readonly List<UndoTransaction> items = new();
+    private readonly HashSet<string> revertingIds = new(StringComparer.OrdinalIgnoreCase);
     private int version;
 
     public string RootFolder => rootFolder;
@@ -107,10 +108,10 @@ public sealed class UndoJournal
 
     public (bool Ok, string Summary) Revert(string? txId = null)
     {
-        UndoTransaction? target;
-        int idx;
+        UndoTransaction target;
         lock (gate)
         {
+            int idx;
             if (string.IsNullOrWhiteSpace(txId))
                 idx = items.FindIndex(t => !t.Reverted);
             else
@@ -120,107 +121,133 @@ public sealed class UndoJournal
                     ? "No reversible JARVIS file actions available."
                     : $"Transaction '{txId}' not found or already reverted.");
             target = items[idx];
+            if (!revertingIds.Add(target.Id))
+                return (false, $"Transaction '{target.Id}' is already being reverted.");
         }
 
-        int restored = 0, skipped = 0;
-        var moves = target.Ops.Where(o => o.Kind == UndoOpKind.Move).ToList();
-        var touchedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        // Safe 2-pass reverse move so swap cycles (A <-> B) never collide.
-        if (moves.Count > 0)
+        try
         {
-            var staged = new List<(string TempPath, string DestPath, string OrigCurrent)>();
-            foreach (var op in moves)
+            int restored = 0, skipped = 0;
+            var moves = target.Ops.Where(o => o.Kind == UndoOpKind.Move).ToList();
+            var touchedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Safe 2-pass reverse move so swap cycles (A <-> B) never collide.
+            if (moves.Count > 0)
+            {
+                var staged = new List<(string TempPath, string DestPath, string OrigCurrent)>();
+                foreach (var op in moves)
+                {
+                    try
+                    {
+                        if (!File.Exists(op.TargetPath)) { skipped++; continue; }
+                        var curDir = Path.GetDirectoryName(op.TargetPath);
+                        if (!string.IsNullOrEmpty(curDir)) touchedDirs.Add(curDir);
+                        var tmp = Path.Combine(curDir ?? ".", $".jarvis_undo_{Guid.NewGuid():N}.tmp");
+                        File.Move(op.TargetPath, tmp);
+                        staged.Add((tmp, op.SourcePath, op.TargetPath));
+                    }
+                    catch { skipped++; }
+                }
+                foreach (var st in staged)
+                {
+                    try
+                    {
+                        var destDir = Path.GetDirectoryName(st.DestPath);
+                        if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
+                        if (File.Exists(st.DestPath))
+                        {
+                            // Avoid clobbering a file that appeared after the original operation.
+                            File.Move(st.TempPath, st.OrigCurrent);
+                            skipped++;
+                            continue;
+                        }
+                        File.Move(st.TempPath, st.DestPath);
+                        restored++;
+                    }
+                    catch
+                    {
+                        skipped++;
+                        try { if (File.Exists(st.TempPath)) File.Move(st.TempPath, st.OrigCurrent); } catch { }
+                    }
+                }
+            }
+
+            foreach (var op in target.Ops.Where(o => o.Kind != UndoOpKind.Move))
             {
                 try
                 {
-                    if (!File.Exists(op.TargetPath)) { skipped++; continue; }
-                    var curDir = Path.GetDirectoryName(op.TargetPath);
-                    if (!string.IsNullOrEmpty(curDir)) touchedDirs.Add(curDir);
-                    var tmp = Path.Combine(curDir ?? ".", $".jarvis_undo_{Guid.NewGuid():N}.tmp");
-                    File.Move(op.TargetPath, tmp);
-                    staged.Add((tmp, op.SourcePath, op.TargetPath));
+                    if (op.Kind == UndoOpKind.Overwrite)
+                    {
+                        if (string.IsNullOrEmpty(op.BackupPath) || !File.Exists(op.BackupPath)) { skipped++; continue; }
+                        var dir = Path.GetDirectoryName(op.TargetPath);
+                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                        File.Copy(op.BackupPath, op.TargetPath, overwrite: true);
+                        restored++;
+                    }
+                    else if (op.Kind == UndoOpKind.Create)
+                    {
+                        if (!File.Exists(op.TargetPath)) { skipped++; continue; }
+                        File.Delete(op.TargetPath);
+                        restored++;
+                    }
                 }
                 catch { skipped++; }
             }
-            foreach (var st in staged)
+
+            // Remove category folders left empty after reverting an organize batch.
+            var sourceParents = new HashSet<string>(
+                moves.Select(m => Path.GetDirectoryName(m.SourcePath) ?? "").Where(p => p.Length > 0),
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var dir in touchedDirs)
             {
+                if (sourceParents.Contains(dir) || FileAutomation.IsProtectedDirectory(dir)) continue;
                 try
                 {
-                    var destDir = Path.GetDirectoryName(st.DestPath);
-                    if (!string.IsNullOrEmpty(destDir)) Directory.CreateDirectory(destDir);
-                    if (File.Exists(st.DestPath))
-                    {
-                        // Avoid clobbering a file that appeared after the original operation.
-                        File.Move(st.TempPath, st.OrigCurrent);
-                        skipped++;
-                        continue;
-                    }
-                    File.Move(st.TempPath, st.DestPath);
-                    restored++;
+                    if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
+                        Directory.Delete(dir, recursive: false);
                 }
-                catch
-                {
-                    skipped++;
-                    try { if (File.Exists(st.TempPath)) File.Move(st.TempPath, st.OrigCurrent); } catch { }
-                }
+                catch { }
             }
-        }
 
-        foreach (var op in target.Ops.Where(o => o.Kind != UndoOpKind.Move))
-        {
-            try
+            if (restored == 0 && skipped > 0)
             {
-                if (op.Kind == UndoOpKind.Overwrite)
-                {
-                    if (string.IsNullOrEmpty(op.BackupPath) || !File.Exists(op.BackupPath)) { skipped++; continue; }
-                    var dir = Path.GetDirectoryName(op.TargetPath);
-                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.Copy(op.BackupPath, op.TargetPath, overwrite: true);
-                    restored++;
-                }
-                else if (op.Kind == UndoOpKind.Create)
-                {
-                    if (!File.Exists(op.TargetPath)) { skipped++; continue; }
-                    File.Delete(op.TargetPath);
-                    restored++;
-                }
+                return (false, $"Could not revert '{target.Description}': 0 restored, {skipped} skipped (files may be locked, moved, or missing).");
             }
-            catch { skipped++; }
-        }
 
-        // Remove category folders left empty after reverting an organize batch.
-        var sourceParents = new HashSet<string>(
-            moves.Select(m => Path.GetDirectoryName(m.SourcePath) ?? "").Where(p => p.Length > 0),
-            StringComparer.OrdinalIgnoreCase);
-        foreach (var dir in touchedDirs)
-        {
-            if (sourceParents.Contains(dir) || FileAutomation.IsProtectedDirectory(dir)) continue;
-            try
+            lock (gate)
             {
-                if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any())
-                    Directory.Delete(dir, recursive: false);
+                var curIdx = items.FindIndex(t => t.Id == target.Id);
+                if (curIdx >= 0) items[curIdx] = items[curIdx] with { Reverted = true };
+                SaveLocked();
+                version++;
             }
-            catch { }
-        }
 
-        lock (gate)
+            return (true, $"Reverted '{target.Description}': {restored} restored{(skipped > 0 ? $", {skipped} skipped" : "")}.");
+        }
+        finally
         {
-            var curIdx = items.FindIndex(t => t.Id == target.Id);
-            if (curIdx >= 0) items[curIdx] = items[curIdx] with { Reverted = true };
-            SaveLocked();
-            version++;
+            lock (gate) revertingIds.Remove(target.Id);
         }
-
-        return (true, $"Reverted '{target.Description}': {restored} restored{(skipped > 0 ? $", {skipped} skipped" : "")}.");
     }
 
     public void Clear()
     {
         lock (gate)
         {
+            var removedIds = items.Select(t => t.Id).ToList();
             items.Clear();
-            try { if (Directory.Exists(blobsFolder)) Directory.Delete(blobsFolder, recursive: true); } catch { }
+            if (revertingIds.Count == 0)
+            {
+                try { if (Directory.Exists(blobsFolder)) Directory.Delete(blobsFolder, recursive: true); } catch { }
+            }
+            else
+            {
+                foreach (var id in removedIds)
+                {
+                    if (!revertingIds.Contains(id))
+                        DeleteTxBlobs(id);
+                }
+            }
             SaveLocked();
             version++;
         }

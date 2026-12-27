@@ -33,6 +33,7 @@ public sealed record BrainCapabilities(
 public sealed class AntigravitySession : IBrain, IDisposable
 {
     public const string AgentName = "jarvis-brain";
+    public const string HeadlessAgentName = "jarvis-lite";
     public const string DefaultFastModel = "gemini-4-hydrogen-low";
     public const string DefaultStrongModel = "gemini-4-neon-medium";
     public const int MaxTurns = 64;
@@ -90,6 +91,7 @@ public sealed class AntigravitySession : IBrain, IDisposable
     {
         public required string Turn { get; init; }
         public Glimpse? Picture { get; init; }
+        public Action<string>? OnDelta { get; init; }
         public required ChannelWriter<string> Out { get; init; }
         public bool Finish(Exception? error = null) => error is null ? Out.TryComplete() : Out.TryComplete(error);
     }
@@ -116,6 +118,7 @@ public sealed class AntigravitySession : IBrain, IDisposable
     private readonly bool quick;
     private readonly string folder;
     private readonly string system;
+    private readonly string agentName;
     private readonly string? executableOverride;
     private readonly List<Request> waiting = new();
     private readonly Dictionary<long, TaskCompletionSource<JsonObject>> pendingRpc = new();
@@ -145,7 +148,14 @@ public sealed class AntigravitySession : IBrain, IDisposable
         lock (gate) activeModel = modelId.Trim();
     }
 
-    public AntigravitySession(string model, bool quick, string folder, IEnumerable<string>? apps = null, string? executable = null)
+    public AntigravitySession(
+        string model,
+        bool quick,
+        string folder,
+        IEnumerable<string>? apps = null,
+        string? executable = null,
+        string? systemPromptOverride = null,
+        string? agentNameOverride = null)
     {
         var fallback = quick ? DefaultFastModel : DefaultStrongModel;
         this.model = string.IsNullOrWhiteSpace(model) ? fallback : model.Trim();
@@ -153,8 +163,15 @@ public sealed class AntigravitySession : IBrain, IDisposable
         this.quick = quick;
         this.folder = folder;
         executableOverride = executable;
-        system = Prompt.Instructions(apps ?? Array.Empty<string>());
+        agentName = string.IsNullOrWhiteSpace(agentNameOverride) ? AgentName : agentNameOverride.Trim();
+        system = !string.IsNullOrWhiteSpace(systemPromptOverride)
+            ? systemPromptOverride
+            : Prompt.Instructions(apps ?? Array.Empty<string>());
     }
+
+    /// <summary>Creates a lightweight persistent headless text/translation session backed by <see cref="Prompt.HeadlessLiteSystem"/>.</summary>
+    public static AntigravitySession CreateHeadlessLite(string model, string folder, string? executable = null) =>
+        new(model, quick: true, folder, apps: null, executable: executable, systemPromptOverride: Prompt.HeadlessLiteSystem, agentNameOverride: HeadlessAgentName);
 
     // ---- Finding agy.exe (passive check, never spawns agy) ------------------------------------------------------
 
@@ -255,12 +272,13 @@ public sealed class AntigravitySession : IBrain, IDisposable
 
     // ---- Custom agent & strict settings files -------------------------------------------------------------------
 
-    public static string AgentFilePath(string folder) => Path.Combine(folder, ".agents", "agents", AgentName + ".md");
+    public static string AgentFilePath(string folder, string agentName = AgentName) =>
+        Path.Combine(folder, ".agents", "agents", agentName + ".md");
     public static string SettingsFilePath(string folder) => Path.Combine(folder, "settings.strict.json");
 
-    public static string BuildAgentMarkdown(string instructions) =>
+    public static string BuildAgentMarkdown(string instructions, string agentName = AgentName) =>
         "---\n" +
-        $"name: {AgentName}\n" +
+        $"name: {agentName}\n" +
         "description: \"JARVIS desktop action planner (text-only, no tools).\"\n" +
         "mainAgent: true\n" +
         "subagent: false\n" +
@@ -272,16 +290,16 @@ public sealed class AntigravitySession : IBrain, IDisposable
 
     public const string StrictSettingsJson = "{\"toolPermission\":\"strict\",\"permissions\":{\"deny\":[\"*\"]}}\n";
 
-    public static (string AgentPath, string SettingsPath) WriteRuntimeFiles(string folder, string instructions)
+    public static (string AgentPath, string SettingsPath) WriteRuntimeFiles(string folder, string instructions, string agentName = AgentName)
     {
-        var agentPath = AgentFilePath(folder);
+        var agentPath = AgentFilePath(folder, agentName);
         var settingsPath = SettingsFilePath(folder);
         var utf8 = new UTF8Encoding(false);
         lock (FileGate)
         {
             Directory.CreateDirectory(Path.Combine(folder, ".git"));
             Directory.CreateDirectory(Path.GetDirectoryName(agentPath)!);
-            WriteIfChanged(agentPath, BuildAgentMarkdown(instructions), utf8);
+            WriteIfChanged(agentPath, BuildAgentMarkdown(instructions, agentName), utf8);
             WriteIfChanged(settingsPath, StrictSettingsJson, utf8);
         }
         return (agentPath, settingsPath);
@@ -434,10 +452,17 @@ public sealed class AntigravitySession : IBrain, IDisposable
         });
     }
 
-    public async IAsyncEnumerable<string> Lines(string turn, Glimpse? picture = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<string> Lines(string turn, Glimpse? picture = null, CancellationToken cancellationToken = default) =>
+        Lines(turn, picture, null, cancellationToken);
+
+    /// <summary>
+    /// Plans one turn, optionally delivering raw streaming text deltas to <paramref name="onDelta"/>
+    /// strictly before completed lines are yielded (enabling live clause-by-clause TTS streaming).
+    /// </summary>
+    public async IAsyncEnumerable<string> Lines(string turn, Glimpse? picture, Action<string>? onDelta, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var channel = Channel.CreateUnbounded<string>();
-        var request = new Request { Turn = turn, Picture = picture, Out = channel.Writer };
+        var request = new Request { Turn = turn, Picture = picture, OnDelta = onDelta, Out = channel.Writer };
         lock (gate) { waiting.Add(request); _ = PumpAsync(); }
         using var registration = cancellationToken.Register(() => Cancel(request, cancellationToken));
         await foreach (var line in channel.Reader.ReadAllAsync(CancellationToken.None)) yield return line;
@@ -505,13 +530,21 @@ public sealed class AntigravitySession : IBrain, IDisposable
         }
     }
 
+    /// <summary>Evaluates whether an idle session should rotate. Never force-rotates 0-picture text sessions when <paramref name="maxPictures"/> &lt;= 0.</summary>
+    public static bool ShouldRotate(bool stale, int pictureCount, int maxPictures, int turns)
+    {
+        if (stale || turns >= MaxTurns) return true;
+        if (pictureCount <= 0) return false;
+        return maxPictures <= 0 ? pictureCount > 0 : pictureCount >= maxPictures;
+    }
+
     /// <summary>Pre-rotates a heavy/stale session in the background while idle so the next user turn never waits ~2s.</summary>
     public void RotateIfHeavy(int maxPictures = 4)
     {
         lock (gate)
         {
             if (process is null || process.HasExited || input is null || busy || rotating || sessionId is null) return;
-            if (!stale && pictureCount < maxPictures && turns < MaxTurns) return;
+            if (!ShouldRotate(stale, pictureCount, maxPictures, turns)) return;
             rotating = true;
         }
         _ = Task.Run(async () =>
@@ -639,7 +672,7 @@ public sealed class AntigravitySession : IBrain, IDisposable
     private void StartProcess()
     {
         var path = executableOverride ?? Executable() ?? throw new BrainError(InstallText);
-        try { WriteRuntimeFiles(folder, system); }
+        try { WriteRuntimeFiles(folder, system, agentName); }
         catch (Exception e) { throw new BrainError("JARVIS could not write its Antigravity agent file: " + e.GetType().Name); }
 
         var info = new ProcessStartInfo(path)
@@ -657,7 +690,7 @@ public sealed class AntigravitySession : IBrain, IDisposable
         foreach (var a in new[]
                  {
                      "acp",
-                     "--agent", AgentName,
+                     "--agent", agentName,
                      "--include-default-customizations=false",
                      "--disable-telemetry",
                  })
@@ -811,10 +844,29 @@ public sealed class AntigravitySession : IBrain, IDisposable
             string? line;
             while ((line = await p.StandardOutput.ReadLineAsync().ConfigureAwait(false)) is not null)
             {
+                Action<string>? deltaCb = null;
+                string? deltaText = null;
+                Request? deltaTarget = null;
                 lock (gate)
                 {
                     if (!ReferenceEquals(p, process)) return;
-                    Read(line);
+                    (deltaCb, deltaText, deltaTarget) = Read(line);
+                }
+                if (deltaText is not null)
+                {
+                    // Deliver raw delta outside lock(gate) strictly BEFORE emitting completed lines to channel.
+                    if (deltaCb is not null)
+                    {
+                        try { deltaCb(deltaText); } catch { }
+                    }
+                    lock (gate)
+                    {
+                        if (!ReferenceEquals(p, process)) return;
+                        if (ReferenceEquals(reply, deltaTarget) && reply is not null)
+                        {
+                            foreach (var parsedLine in parser.Add(deltaText)) reply.Out.TryWrite(parsedLine);
+                        }
+                    }
                 }
             }
         }
@@ -863,7 +915,7 @@ public sealed class AntigravitySession : IBrain, IDisposable
         else _ = PumpAsync();
     }
 
-    private void Read(string raw)
+    private (Action<string>? DeltaCb, string? Delta, Request? Target) Read(string raw)
     {
         var outcome = ParseAcpMessage(raw, activePromptId);
         if (outcome.Diagnostic is not null) Diagnostics?.Invoke(outcome.Diagnostic);
@@ -887,26 +939,28 @@ public sealed class AntigravitySession : IBrain, IDisposable
         if (outcome.Fatal)
         {
             Teardown(outcome.Error ?? new BrainError("Antigravity stopped safely."));
-            return;
+            return (null, null, null);
         }
 
         if (outcome.Heartbeat) lastWord = Environment.TickCount64;
-        if (outcome.Ignored) return;
+        if (outcome.Ignored) return (null, null, null);
 
         // Resolve non-prompt JSON-RPC calls (initialize, session/new, session/set_model, session/close)
         if (outcome.ResponseId is { } respId && pendingRpc.TryGetValue(respId, out var tcs))
         {
             if (outcome.Error is { } rpcErr) tcs.TrySetException(rpcErr);
             else tcs.TrySetResult(outcome.Result ?? new JsonObject());
-            return;
+            return (null, null, null);
         }
 
         if (outcome.Delta is { } delta)
         {
+            if (!outcome.Complete)
+                return (reply?.OnDelta, delta, reply);
             foreach (var line in parser.Add(delta)) reply?.Out.TryWrite(line);
         }
 
-        if (!outcome.Complete) return;
+        if (!outcome.Complete) return (null, null, null);
 
         if (outcome.Error is { } err)
         {
@@ -919,5 +973,6 @@ public sealed class AntigravitySession : IBrain, IDisposable
         }
         reply = null; busy = false; activePromptId = null; parser = new Reply();
         _ = PumpAsync();
+        return (null, null, null);
     }
 }

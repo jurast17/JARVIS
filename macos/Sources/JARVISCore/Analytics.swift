@@ -5,14 +5,14 @@ import Foundation
 /// and only while the owner allows it. The README lists every event ("Privacy and analytics").
 public enum Analytics {
     /// The PostHog project key. It is a public ingestion key by PostHog's design: it can only add events, never read them.
-    /// A build can set its own with the `OsmoDivePostHogKey` entry in Info.plist.
+    /// A build can set its own with the `JARVISPostHogKey` entry in Info.plist.
     public static let projectKey = "phc_DoNxPSLsPmXtzX4HbZ7Z4LE4P37P7AKyo6HbkRoKbcz8"
     public static let endpoint = URL(string: "https://us.i.posthog.com/batch/")!
-    public static let privacyLink = URL(string: "https://github.com/shreyvaughn/osmodive#privacy-and-analytics")!
+    public static let privacyLink = URL(string: "https://github.com/jurast17/JARVIS#privacy-and-analytics")!
     /// The settings switch and the one plain line under it.
     public static let toggleTitle = "Share anonymous usage data"
     public static let toggleNote = "Sends timings, errors and which features you use. Never your words, speech, screen, app names or files."
-    public static let notice = "OsmoDive sends anonymous usage data to help us improve it. No prompts, speech or screen content. Turn off in Settings."
+    public static let notice = "JARVIS sends anonymous usage data to help us improve it. No prompts, speech or screen content. Turn off in Settings."
     /// Most events kept while offline. Older ones are dropped first.
     public static let mostQueued = 500
     public static let batchSize = 100
@@ -62,22 +62,22 @@ public enum Analytics {
 
     /// The events and the properties each may carry besides `common`.
     public static let events: [String: Set<String>] = [
-        "osmodive_app_started": ["os", "os_version", "arch", "engine", "ai_provider", "language"],
-        "osmodive_setup_step": ["step", "status", "error_kind", "seconds"],
-        "osmodive_speech_engine": ["engine", "install_seconds", "load_ms"],
-        "osmodive_task": ["outcome", "steps", "total_ms", "first_response_ms", "error_kind", "lane"],
-        "osmodive_error": ["error_type", "frames", "source", "fatal"],
-        "osmodive_settings_changed": ["setting", "value"],
-        "osmodive_daily_active": [],
+        "jarvis_app_started": ["os", "os_version", "arch", "engine", "ai_provider", "language"],
+        "jarvis_setup_step": ["step", "status", "error_kind", "seconds"],
+        "jarvis_speech_engine": ["engine", "install_seconds", "load_ms"],
+        "jarvis_task": ["outcome", "steps", "total_ms", "first_response_ms", "error_kind", "lane"],
+        "jarvis_error": ["error_type", "frames", "source", "fatal"],
+        "jarvis_settings_changed": ["setting", "value"],
+        "jarvis_daily_active": [],
     ]
 
     /// PostHog's own keys: no person profile, no IP address, no place from the IP.
     static let fixed: [String: Any] = ["$ip": NSNull(), "$geoip_disable": true, "$process_person_profile": false]
 
-    /// False when the owner switched it off, or JARVIS_NO_ANALYTICS, OSMODIVE_NO_ANALYTICS, or DO_NOT_TRACK is set.
+    /// False when the owner switched it off, or JARVIS_NO_ANALYTICS or DO_NOT_TRACK is set.
     public static func allowed(optedIn: Bool, environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         guard optedIn else { return false }
-        for name in ["JARVIS_NO_ANALYTICS", "OSMODIVE_NO_ANALYTICS", "DO_NOT_TRACK"] {
+        for name in ["JARVIS_NO_ANALYTICS", "DO_NOT_TRACK"] {
             if let v = environment[name]?.trimmingCharacters(in: .whitespaces).lowercased(), ["1", "true", "yes", "on"].contains(v) { return false }
         }
         return true
@@ -160,7 +160,7 @@ public enum Analytics {
 public final class AnalyticsRecorder: @unchecked Sendable {
     public typealias Transport = @Sendable (_ body: Data, _ done: @escaping @Sendable (Bool) -> Void) -> Void
 
-    private let work = DispatchQueue(label: "osmodive.analytics")
+    private let work = DispatchQueue(label: "jarvis.analytics")
     private let folder: URL
     private let key: String, platform: String, version: String
     private let environment: [String: String]
@@ -210,7 +210,7 @@ public final class AnalyticsRecorder: @unchecked Sendable {
         }
     }
 
-    /// `osmodive_daily_active`, at most once per local calendar day.
+    /// `jarvis_daily_active`, at most once per local calendar day.
     public func dailyActive(now: Date = Date()) {
         work.async { [self] in
             guard enabled else { return }
@@ -219,7 +219,7 @@ public final class AnalyticsRecorder: @unchecked Sendable {
             if (try? String(contentsOf: dayFile, encoding: .utf8)) == today { return }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? today.write(to: dayFile, atomically: true, encoding: .utf8)
-            if let p = Analytics.payload("osmodive_daily_active", [:], installID: installID(), platform: platform, version: version, at: now) {
+            if let p = Analytics.payload("jarvis_daily_active", [:], installID: installID(), platform: platform, version: version, at: now) {
                 queue.append(p); save()
             }
         }

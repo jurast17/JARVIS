@@ -10,7 +10,7 @@ import SwiftUI
     private static let defaults = UserDefaults.standard
     /// The settings switch. Off by default (matching Windows fork privacy settings).
     static var optedIn: Bool { defaults.object(forKey: "analytics") as? Bool ?? false }
-    /// JARVIS_NO_ANALYTICS, OSMODIVE_NO_ANALYTICS, or DO_NOT_TRACK is set, so the switch has no effect.
+    /// JARVIS_NO_ANALYTICS or DO_NOT_TRACK is set, so the switch has no effect.
     static let blockedByEnvironment = !Analytics.allowed(optedIn: true)
     nonisolated static let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/JARVIS/analytics")
     nonisolated static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
@@ -29,12 +29,12 @@ import SwiftUI
         guard recorder.isEnabled else { return }
         // Swift traps cannot be caught. A start after a run that never reached quit counts as one unclean exit.
         if FileManager.default.fileExists(atPath: running.path) {
-            recorder.track("osmodive_error", ["error_type": "unclean_exit", "source": "unclean_exit", "fatal": true])
+            recorder.track("jarvis_error", ["error_type": "unclean_exit", "source": "unclean_exit", "fatal": true])
         }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: running.path, contents: nil)
         NSSetUncaughtExceptionHandler { e in
-            Usage.recorder.record(now: "osmodive_error", ["error_type": e.name.rawValue, "frames": Analytics.frames(e.callStackSymbols), "source": "exception", "fatal": true])
+            Usage.recorder.record(now: "jarvis_error", ["error_type": e.name.rawValue, "frames": Analytics.frames(e.callStackSymbols), "source": "exception", "fatal": true])
         }
         let os = ProcessInfo.processInfo.operatingSystemVersion
         #if arch(arm64)
@@ -42,10 +42,10 @@ import SwiftUI
         #else
         let arch = "x86_64"
         #endif
-        recorder.track("osmodive_app_started", ["os": "macos", "os_version": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", "arch": arch,
+        recorder.track("jarvis_app_started", ["os": "macos", "os_version": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", "arch": arch,
                                                 "engine": Parakeet.installed ? "parakeet" : "apple", "ai_provider": engine.ai.kind.rawValue,
                                                 "language": Locale.current.language.languageCode?.identifier ?? ""])
-        if !Parakeet.installed { recorder.track("osmodive_speech_engine", ["engine": "apple"]) }
+        if !Parakeet.installed { recorder.track("jarvis_speech_engine", ["engine": "apple"]) }
         recorder.dailyActive()
         recorder.start()
         watch(engine)
@@ -60,32 +60,32 @@ import SwiftUI
     static func setOptedIn(_ on: Bool) {
         defaults.set(on, forKey: "analytics")
         recorder.setOptedIn(on)
-        if on { recorder.track("osmodive_settings_changed", ["setting": "analytics", "value": "on"]) }
+        if on { recorder.track("jarvis_settings_changed", ["setting": "analytics", "value": "on"]) }
     }
 
     static func task(failed: Bool, stopped: Bool, steps: Int, totalMs: Int, firstMs: Double?, errorKind: String, lane: String) {
         var p: [String: Any] = ["outcome": failed ? "failed" : stopped ? "cancelled" : "finished", "steps": steps, "total_ms": totalMs, "lane": Analytics.lane(lane)]
         if let firstMs { p["first_response_ms"] = Int(firstMs) }
         if failed, !errorKind.isEmpty { p["error_kind"] = errorKind }
-        recorder.track("osmodive_task", p)
+        recorder.track("jarvis_task", p)
     }
 
     static func setup(_ step: String, _ status: String, kind: String? = nil, seconds: Double? = nil) {
         var p: [String: Any] = ["step": step, "status": status]
         if let kind { p["error_kind"] = kind }
         if let seconds { p["seconds"] = Int(seconds.rounded()) }
-        recorder.track("osmodive_setup_step", p)
+        recorder.track("jarvis_setup_step", p)
     }
 
     static func speech(_ engine: String, installSeconds: Double? = nil, loadMs: Double? = nil) {
         var p: [String: Any] = ["engine": engine]
         if let installSeconds { p["install_seconds"] = Int(installSeconds.rounded()) }
         if let loadMs { p["load_ms"] = Int(loadMs) }
-        recorder.track("osmodive_speech_engine", p)
+        recorder.track("jarvis_speech_engine", p)
     }
 
     private static func changed(_ setting: String, _ value: String) {
-        recorder.track("osmodive_settings_changed", ["setting": setting, "value": value])
+        recorder.track("jarvis_settings_changed", ["setting": setting, "value": value])
     }
 
     /// Settings changes: the name and, for switches and choices, the new value.
@@ -135,7 +135,7 @@ struct UsageToggle: View {
         Toggle(isOn: Binding(get: { on }, set: { on = $0; Usage.setOptedIn($0) })) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(Analytics.toggleTitle).font(.headline)
-                Text(Usage.blockedByEnvironment ? "Off: JARVIS_NO_ANALYTICS, OSMODIVE_NO_ANALYTICS, or DO_NOT_TRACK is set." : Analytics.toggleNote).foregroundStyle(.secondary).font(.subheadline)
+                Text(Usage.blockedByEnvironment ? "Off: JARVIS_NO_ANALYTICS or DO_NOT_TRACK is set." : Analytics.toggleNote).foregroundStyle(.secondary).font(.subheadline)
                 Link("What is sent", destination: Analytics.privacyLink).font(.subheadline)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.toggleStyle(.switch).disabled(Usage.blockedByEnvironment)

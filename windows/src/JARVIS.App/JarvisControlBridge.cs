@@ -107,8 +107,18 @@ internal static class JarvisControlBridge
                     s.Model.Strong = val.Trim(); model = true; save = true; changed.Add($"strong_model={s.Model.Strong}");
                     break;
                 case "tts_mode":
-                    if (low is "cloud" or "piper" or "windows" or "off") { s.TtsMode = low; save = true; changed.Add($"tts_mode={low}"); }
-                    else unknown.Add("tts_mode (use cloud|piper|windows|off)");
+                    if (low is "cloud" or "kokoro" or "piper" or "windows" or "off") { s.TtsMode = low; save = true; changed.Add($"tts_mode={low}"); }
+                    else unknown.Add("tts_mode (use cloud|kokoro|piper|windows|off)");
+                    break;
+                case "kokoro":
+                case "kokoro_enabled":
+                    if (TryBool(low, out var ke)) { s.KokoroEnabled = ke; save = true; changed.Add($"kokoro={ke}"); }
+                    break;
+                case "kokoro_voice":
+                    s.KokoroVoice = val.Trim(); save = true; changed.Add($"kokoro_voice={s.KokoroVoice}");
+                    break;
+                case "voice_lock":
+                    if (TryBool(low, out var vl)) { s.VoiceLockEnabled = vl; save = true; changed.Add($"voice_lock={vl}"); }
                     break;
                 case "tts_voice":
                     s.TtsVoice = val.Trim(); save = true; changed.Add($"tts_voice={s.TtsVoice}");

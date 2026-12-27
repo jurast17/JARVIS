@@ -107,7 +107,7 @@ internal sealed class Parakeet : IRecognizer
         config.ModelConfig.Transducer.Joiner = Recognizers.NativePath(P("joiner.int8.onnx"));
         config.ModelConfig.Tokens = Recognizers.NativePath(P("tokens.txt"));
         config.ModelConfig.ModelType = "nemo_transducer";
-        config.ModelConfig.NumThreads = Recognizers.Threads;
+        config.ModelConfig.NumThreads = AudioMath.ParakeetThreads(Environment.ProcessorCount);
         config.ModelConfig.Provider = "cpu";
         config.ModelConfig.Debug = 0;
         config.DecodingMethod = "greedy_search";

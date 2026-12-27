@@ -32,7 +32,7 @@ final class Gaze: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unche
 
     func start() async throws {
         guard session == nil else { return }
-        guard await AVCaptureDevice.requestAccess(for: .video) else { throw DiveError("Enable Camera for OsmoDive under Privacy & Security.") }
+        guard await AVCaptureDevice.requestAccess(for: .video) else { throw DiveError("Enable Camera for JARVIS under Privacy & Security.") }
         guard session == nil else { return }
         guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .unspecified) ?? AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: camera) else { throw DiveError("No camera found.") }
@@ -138,7 +138,7 @@ final class Gaze: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unche
     }
 }
 
-/// A soft ring where OsmoDive thinks the owner looks. It never takes clicks.
+/// A soft ring where JARVIS thinks the owner looks. It never takes clicks.
 @MainActor final class EyeRing {
     private let window: NSWindow
     private var hide: Task<Void, Never>?

@@ -24,7 +24,7 @@ public final class CodexSession: Brain, @unchecked Sendable {
     private var turns: [String: Turn] = [:]
     private var waiting: [(String, Glimpse?, Turn)] = []
 
-    /// Without a given executable, Codex is looked for at each start, so installing it while OsmoDive runs works.
+    /// Without a given executable, Codex is looked for at each start, so installing it while JARVIS runs works.
     public init(model: String, effort: String, folder: URL, apps: [String] = [], executable: String? = nil) {
         self.model = model.trimmingCharacters(in: .whitespacesAndNewlines); self.effort = effort; self.folder = folder; chosen = executable
         system = Prompt.instructions(apps: apps) + Self.note
@@ -131,7 +131,7 @@ public final class CodexSession: Brain, @unchecked Sendable {
         let on = after.filter { $0.value && Self.tools.contains($0.key) && !(checked && $0.key == "unified_exec") }
         guard after["shell_tool"] == false, on.isEmpty else {
             let version = (Self.run(path, ["--version"]) ?? "this Codex").trimmingCharacters(in: .whitespacesAndNewlines)
-            throw BrainError("I could not switch off the tools in \(version) (\((on.keys.sorted() + (after["shell_tool"] == false ? [] : ["shell_tool"])).joined(separator: ", "))), so I did not start it. OsmoDive is checked with Codex 0.179.")
+            throw BrainError("I could not switch off the tools in \(version) (\((on.keys.sorted() + (after["shell_tool"] == false ? [] : ["shell_tool"])).joined(separator: ", "))), so I did not start it. JARVIS is checked with Codex 0.179.")
         }
         guard let list = Self.run(path, disable + ["mcp", "list", "--json"]),
               let servers = try? JSONSerialization.jsonObject(with: Data(list.utf8)) as? [[String: Any]] else { throw BrainError("I could not read the MCP servers in Codex, so I did not start it.") }

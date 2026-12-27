@@ -11,7 +11,7 @@ private final class Sent: @unchecked Sendable {
 }
 
 private func recorder(optedIn: Bool = true, env: [String: String] = [:], ok: Bool = true) -> (AnalyticsRecorder, Sent, URL) {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("osmodive-analytics-\(UUID().uuidString)")
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis-analytics-\(UUID().uuidString)")
     let sent = Sent()
     let r = AnalyticsRecorder(folder: folder, key: "phc_test", platform: "macos", version: "1.0.0", optedIn: optedIn, environment: env) { body, done in
         sent.add(body); done(ok)
@@ -26,19 +26,19 @@ private func recorder(optedIn: Bool = true, env: [String: String] = [:], ok: Boo
         "prompt": "open my bank and pay rent", "transcript": "hello", "app_name": "Mail", "window_title": "Inbox", "path": "/Users/someone/file.txt",
         "error_kind": "/Users/someone/secret", "$set": ["email": "a@b.c"],
     ]
-    let p = try #require(Analytics.payload("osmodive_task", props, installID: "id-1", platform: "macos", version: "1.0.0"))
+    let p = try #require(Analytics.payload("jarvis_task", props, installID: "id-1", platform: "macos", version: "1.0.0"))
     let sent = try #require(p["properties"] as? [String: Any])
     #expect(Set(sent.keys).isSubset(of: Analytics.allKeys))
-    #expect(Set(sent.keys).isSubset(of: Analytics.events["osmodive_task"]!.union(Analytics.common).union(["distinct_id", "$ip", "$geoip_disable", "$process_person_profile"])))
+    #expect(Set(sent.keys).isSubset(of: Analytics.events["jarvis_task"]!.union(Analytics.common).union(["distinct_id", "$ip", "$geoip_disable", "$process_person_profile"])))
     #expect(sent["prompt"] == nil && sent["path"] == nil && sent["error_kind"] == nil && sent["$set"] == nil)
     #expect(sent["outcome"] as? String == "finished" && sent["steps"] as? Int == 3)
     #expect(sent["app"] as? String == "J.A.R.V.I.S" && sent["distinct_id"] as? String == "id-1")
     #expect(sent["$ip"] is NSNull && sent["$geoip_disable"] as? Bool == true && sent["$process_person_profile"] as? Bool == false)
-    #expect((p["event"] as? String)?.hasPrefix("osmodive_") == true)
-    #expect(Analytics.payload("osmodive_prompt", ["text": "x"], installID: "i", platform: "macos", version: "1") == nil)
+    #expect((p["event"] as? String)?.hasPrefix("jarvis_") == true)
+    #expect(Analytics.payload("jarvis_prompt", ["text": "x"], installID: "i", platform: "macos", version: "1") == nil)
     // Every event name has the prefix, and every property an event may carry has a rule.
     for (name, keys) in Analytics.events {
-        #expect(name.hasPrefix("osmodive_"))
+        #expect(name.hasPrefix("jarvis_"))
         #expect(keys.union(Analytics.common).isSubset(of: Set(Analytics.rules.keys)), "\(name)")
     }
     // Values that break their rule are dropped.
@@ -50,9 +50,9 @@ private func recorder(optedIn: Bool = true, env: [String: String] = [:], ok: Boo
 
 @Test func analyticsFramesHaveNoPaths() {
     let mac = ["3   Dive   0x0000000100a2c3d4 $s4Dive6EngineC4workyyF + 52", "/Users/someone/dev/Dive.swift:12"]
-    let win = ["   at OsmoDive.App.Engine.Work(Job j) in C:\\Users\\someone\\src\\Engine.cs:line 120", "   at System.Threading.Tasks.Task.Run()"]
+    let win = ["   at JARVIS.App.Engine.Work(Job j) in C:\\Users\\someone\\src\\Engine.cs:line 120", "   at System.Threading.Tasks.Task.Run()"]
     let f = Analytics.frames(mac + win)
-    #expect(f == "$s4Dive6EngineC4workyyF | OsmoDive.App.Engine.Work | System.Threading.Tasks.Task.Run")
+    #expect(f == "$s4Dive6EngineC4workyyF | JARVIS.App.Engine.Work | System.Threading.Tasks.Task.Run")
     #expect(!f.contains("someone") && !f.contains("/") && !f.contains("\\"))
     #expect(Analytics.clean("frames", f) as? String == f)
 }
@@ -61,14 +61,13 @@ private func recorder(optedIn: Bool = true, env: [String: String] = [:], ok: Boo
     #expect(Analytics.allowed(optedIn: true, environment: [:]))
     #expect(!Analytics.allowed(optedIn: false, environment: [:]))
     #expect(!Analytics.allowed(optedIn: true, environment: ["JARVIS_NO_ANALYTICS": "1"]))
-    #expect(!Analytics.allowed(optedIn: true, environment: ["OSMODIVE_NO_ANALYTICS": "1"]))
     #expect(!Analytics.allowed(optedIn: true, environment: ["DO_NOT_TRACK": "1"]))
     #expect(!Analytics.allowed(optedIn: true, environment: ["DO_NOT_TRACK": "true"]))
     #expect(Analytics.allowed(optedIn: true, environment: ["DO_NOT_TRACK": "0"]))
 
-    for (optedIn, env) in [(false, [String: String]()), (true, ["OSMODIVE_NO_ANALYTICS": "1"]), (true, ["DO_NOT_TRACK": "1"])] {
+    for (optedIn, env) in [(false, [String: String]()), (true, ["JARVIS_NO_ANALYTICS": "1"]), (true, ["DO_NOT_TRACK": "1"])] {
         let (r, sent, folder) = recorder(optedIn: optedIn, env: env)
-        r.track("osmodive_app_started", ["os": "macos"])
+        r.track("jarvis_app_started", ["os": "macos"])
         r.dailyActive()
         r.flush(); r.finish(wait: 1)
         #expect(!r.isEnabled && r.pending == 0 && sent.count == 0)
@@ -78,21 +77,21 @@ private func recorder(optedIn: Bool = true, env: [String: String] = [:], ok: Boo
 
 @Test func analyticsTurningOffDropsTheQueue() {
     let (r, sent, folder) = recorder(ok: false)
-    r.track("osmodive_app_started", ["os": "macos"])
-    r.track("osmodive_daily_active")
+    r.track("jarvis_app_started", ["os": "macos"])
+    r.track("jarvis_daily_active")
     #expect(r.pending == 2)
     #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("queue.jsonl").path))
     r.setOptedIn(false)
     #expect(r.pending == 0)
     #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("queue.jsonl").path))
-    r.track("osmodive_task", ["outcome": "finished"])
+    r.track("jarvis_task", ["outcome": "finished"])
     r.flush(); r.finish(wait: 1)
     #expect(r.pending == 0 && sent.count == 0)
 }
 
 @Test func analyticsSendsBatchesAndKeepsFailures() throws {
     let (r, sent, folder) = recorder(ok: true)
-    for _ in 0..<3 { r.track("osmodive_task", ["outcome": "finished", "steps": 1]) }
+    for _ in 0..<3 { r.track("jarvis_task", ["outcome": "finished", "steps": 1]) }
     r.finish(wait: 2)
     #expect(sent.count == 1 && r.pending == 0)
     let body = try #require(try JSONSerialization.jsonObject(with: sent.all[0]) as? [String: Any])
@@ -100,7 +99,7 @@ private func recorder(optedIn: Bool = true, env: [String: String] = [:], ok: Boo
     #expect((body["batch"] as? [[String: Any]])?.count == 3)
     // A failed send keeps the events, in memory and on disk, for the next try.
     let (r2, _, folder2) = recorder(ok: false)
-    r2.track("osmodive_daily_active")
+    r2.track("jarvis_daily_active")
     r2.finish(wait: 2)
     #expect(r2.pending == 1)
     let reopened = AnalyticsRecorder(folder: folder2, key: "phc_test", platform: "macos", version: "1", optedIn: true, environment: [:]) { _, done in done(false) }

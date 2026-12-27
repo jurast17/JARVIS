@@ -61,7 +61,7 @@ final class Voice {
             if first { Usage.setup("mic", allowed ? "done" : "failed", kind: allowed ? nil : "denied") }
             guard let self, id == self.generation else { return }
             guard allowed else {
-                self.fail("Enable Microphone for OsmoDive under Privacy & Security.")
+                self.fail("Enable Microphone for JARVIS under Privacy & Security.")
                 return
             }
             let auth = await withCheckedContinuation { continuation in

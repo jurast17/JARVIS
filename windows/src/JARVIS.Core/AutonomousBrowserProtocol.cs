@@ -24,24 +24,137 @@ public sealed record BrowserPageSnapshot(
 /// </summary>
 public static class AutonomousBrowserProtocol
 {
-    public static string BuildDomExtractScript(int maxElements = 60, int maxText = 1600)
+    private const string FindElementHelperJs = """
+        const findEl = (id) => {
+          const cached = window.__jarvisEls && window.__jarvisEls[id];
+          if (cached && cached.isConnected) return cached;
+          const q = '[data-jarvis-id="' + id + '"]';
+          const walk = (root, depth) => {
+            if (!root || depth > 8) return null;
+            try {
+              const direct = root.querySelector(q);
+              if (direct) return direct;
+            } catch {}
+            let all = [];
+            try { all = root.querySelectorAll('*'); } catch { return null; }
+            for (const el of all) {
+              if (el.shadowRoot) {
+                const hit = walk(el.shadowRoot, depth + 1);
+                if (hit) return hit;
+              }
+              if ((el.tagName || '').toLowerCase() === 'iframe') {
+                try {
+                  if (el.contentDocument) {
+                    const hit = walk(el.contentDocument, depth + 1);
+                    if (hit) return hit;
+                  }
+                } catch {}
+              }
+            }
+            return null;
+          };
+          return walk(document, 0);
+        };
+        """;
+
+    public static string BuildDomExtractScript(int maxElements = 80, int maxText = 1600)
     {
         maxElements = Math.Clamp(maxElements, 10, 120);
         maxText = Math.Clamp(maxText, 200, 6000);
         return $$"""
         (() => {
-          document.querySelectorAll('[data-jarvis-id]').forEach(el => el.removeAttribute('data-jarvis-id'));
           const sel = 'a[href], button, input:not([type=hidden]), textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="tab"], [contenteditable="true"]';
+          const vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 1280;
+          const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 720;
+          const visitedRoots = new Set();
+          const seenEls = new Set();
+          const candidates = [];
+          let docOrder = 0;
+
+          const clearIds = (root, depth) => {
+            if (!root || depth > 8 || visitedRoots.has(root)) return;
+            visitedRoots.add(root);
+            try {
+              root.querySelectorAll('[data-jarvis-id]').forEach(el => el.removeAttribute('data-jarvis-id'));
+              const all = root.querySelectorAll('*');
+              for (const el of all) {
+                if (el.shadowRoot) clearIds(el.shadowRoot, depth + 1);
+                if ((el.tagName || '').toLowerCase() === 'iframe') {
+                  try {
+                    if (el.contentDocument) clearIds(el.contentDocument, depth + 1);
+                  } catch {}
+                }
+              }
+            } catch {}
+          };
+
+          const collect = (root, ox, oy, depth) => {
+            if (!root || depth > 8) return;
+            let matches = [];
+            try { matches = root.querySelectorAll(sel); } catch {}
+            for (const el of matches) {
+              if (seenEls.has(el)) continue;
+              seenEls.add(el);
+              let r;
+              try { r = el.getBoundingClientRect(); } catch { continue; }
+              if (r.width < 3 || r.height < 3) continue;
+              const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              let st;
+              try { st = win.getComputedStyle(el); } catch { continue; }
+              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) continue;
+              const top = r.top + oy;
+              const bottom = r.bottom + oy;
+              const left = r.left + ox;
+              const right = r.right + ox;
+              const inViewport = bottom > 0 && top < vh && right > 0 && left < vw;
+              const distY = inViewport ? 0 : (bottom <= 0 ? -bottom : top - vh);
+              candidates.push({ el, inViewport, top, left, distY, order: docOrder++ });
+            }
+
+            let all = [];
+            try { all = root.querySelectorAll('*'); } catch { return; }
+            for (const el of all) {
+              if (el.shadowRoot) collect(el.shadowRoot, ox, oy, depth + 1);
+              if ((el.tagName || '').toLowerCase() === 'iframe') {
+                try {
+                  const frameDoc = el.contentDocument;
+                  if (frameDoc) {
+                    const fr = el.getBoundingClientRect();
+                    if (fr.width >= 3 && fr.height >= 3) {
+                      collect(frameDoc, ox + fr.left, oy + fr.top, depth + 1);
+                    }
+                  }
+                } catch {}
+              }
+            }
+          };
+
+          clearIds(document, 0);
+          collect(document, 0, 0, 0);
+
+          candidates.sort((a, b) => {
+            if (a.inViewport !== b.inViewport) return a.inViewport ? -1 : 1;
+            if (a.inViewport) {
+              const band = Math.round(a.top / 16) - Math.round(b.top / 16);
+              if (band !== 0) return band;
+              const dx = a.left - b.left;
+              if (Math.abs(dx) > 4) return dx;
+              return a.order - b.order;
+            }
+            const dd = a.distY - b.distY;
+            if (Math.abs(dd) > 24) return dd;
+            return a.order - b.order;
+          });
+
+          const limit = Math.min(candidates.length, {{maxElements}});
           const out = [];
-          const nodes = document.querySelectorAll(sel);
-          let idx = 1;
-          for (const el of nodes) {
-            if (idx > {{maxElements}}) break;
-            const r = el.getBoundingClientRect();
-            if (r.width < 3 || r.height < 3) continue;
-            const st = window.getComputedStyle(el);
-            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) continue;
-            el.setAttribute('data-jarvis-id', String(idx));
+          const elMap = Object.create(null);
+          for (let i = 0; i < limit; i++) {
+            const idx = i + 1;
+            const c = candidates[i];
+            const el = c.el;
+            try { el.setAttribute('data-jarvis-id', String(idx)); } catch {}
+            elMap[idx] = el;
             const tag = (el.tagName || '').toLowerCase();
             const role = (el.getAttribute('role') || '').toLowerCase();
             const rawText = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
@@ -55,10 +168,11 @@ public static class AutonomousBrowserProtocol
               text: rawText.slice(0, 90),
               type,
               placeholder: placeholder.slice(0, 70),
-              href
+              href,
+              inViewport: c.inViewport
             });
-            idx++;
           }
+          window.__jarvisEls = elMap;
           const bodyText = (document.body ? document.body.innerText : '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, {{maxText}});
           return JSON.stringify({
             url: location.href,
@@ -73,7 +187,8 @@ public static class AutonomousBrowserProtocol
     public static string BuildClickScript(int id) =>
         $$"""
         (() => {
-          const el = document.querySelector('[data-jarvis-id="{{id}}"]');
+          {{FindElementHelperJs}}
+          const el = findEl({{id}});
           if (!el) return 'not_found';
           el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
           try { el.focus({ preventScroll: true }); } catch {}
@@ -88,14 +203,16 @@ public static class AutonomousBrowserProtocol
         var submitFlag = submit ? "true" : "false";
         return $$"""
         (() => {
-          const el = document.querySelector('[data-jarvis-id="{{id}}"]');
+          {{FindElementHelperJs}}
+          const el = findEl({{id}});
           if (!el) return 'not_found';
           el.scrollIntoView({ behavior: 'instant', block: 'center' });
           el.focus();
           const val = {{jsonText}};
           const tag = (el.tagName || '').toLowerCase();
+          const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
           if (tag === 'input' || tag === 'textarea') {
-            const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const proto = tag === 'textarea' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
             const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
             if (setter) setter.call(el, val);
             else el.value = val;
@@ -124,7 +241,8 @@ public static class AutonomousBrowserProtocol
         var jsonVal = JsonSerializer.Serialize(value ?? "");
         return $$"""
         (() => {
-          const el = document.querySelector('[data-jarvis-id="{{id}}"]');
+          {{FindElementHelperJs}}
+          const el = findEl({{id}});
           if (!el || (el.tagName || '').toLowerCase() !== 'select') return 'not_found';
           const want = {{jsonVal}}.trim().toLowerCase();
           let matched = null;

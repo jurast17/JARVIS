@@ -22,6 +22,7 @@
     <ApplicationIcon>JARVIS.ico</ApplicationIcon>
     <!-- WFO0003 is for WinForms apps. This is a WPF app, and WPF takes Per-Monitor V2 from app.manifest. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <PublishReadyToRun Condition="'$(Configuration)' == 'Release' and '$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
   </PropertyGroup>
 
   <ItemGroup>

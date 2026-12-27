@@ -97,6 +97,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private ClipboardMonitor? clipboardMonitor;
     public AutonomousBrowser? Browser { get; private set; }
     public AudioCaptureHub? AudioHub { get; private set; }
+    public VoiceBiometrics? Biometrics { get; private set; }
+    public OnnxEmbedder? Embedder { get; private set; }
     public TimelineStore? Timeline { get; private set; }
     public AutomationEngine? Automations { get; private set; }
     public RemoteWebServer? RemoteWeb { get; private set; }
@@ -105,6 +107,9 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private SnipOverlay? snipOverlay;
     private RadialWheelOverlay? radialWheel;
     private readonly SelfEcho selfEcho = new();
+    private Phase lastEnginePhase = Phase.Idle;
+    private long captionSeq;
+    private readonly SemaphoreSlim captionTranslateGate = new(1, 1);
     private HwndSource? messages;
     private Desktop.Combo? typeCombo, muteCombo, stopCombo, snipCombo, radialCombo;
     private string? typeComboTaken, registeredTypeHotkeyId, muteComboTaken, registeredMuteHotkeyId, stopComboTaken, registeredStopHotkeyId, snipComboTaken, registeredSnipHotkeyId, radialComboTaken, registeredRadialHotkeyId;
@@ -185,8 +190,17 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             };
             SpeechSetup.WhisperModel = Settings.Speech;
             SpeechSetup.Language = Settings.Language;
+            Biometrics = new VoiceBiometrics { Enabled = Settings.VoiceLockEnabled };
+            Embedder = new OnnxEmbedder(autoLoad: false);
+            _ = Task.Run(() => Embedder.TryInitialize());
             speech = new Speech { DeviceId = Settings.MicDevice };
-            openMic = new OpenMic { DeviceId = Settings.MicDevice, UseUkrainianFallback = Settings.Language == "uk", HardwareAecEnabled = Settings.HardwareAec };
+            openMic = new OpenMic
+            {
+                DeviceId = Settings.MicDevice,
+                UseUkrainianFallback = Settings.Language == "uk",
+                HardwareAecEnabled = Settings.HardwareAec,
+                Biometrics = Biometrics,
+            };
             openMic.VoiceChanged += speaking =>
             {
                 if (activeListening && voiceOut?.IsSpeaking != true)
@@ -212,6 +226,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 Voice = Settings.TtsVoice,
                 UkrainianVoice = Settings.TtsUkrainianVoice,
                 LanguageMode = Settings.Language,
+                KokoroEnabled = Settings.KokoroEnabled,
+                KokoroVoice = Settings.KokoroVoice,
             };
             voiceOut.SpeechStarted += text => selfEcho.Record(text, DateTimeOffset.UtcNow);
             voiceOut.SpeakingChanged += speaking =>
@@ -245,7 +261,19 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         {
             subtitleOverlay = new SubtitleOverlay(SetSubtitleTranslateMode, () => { AudioHub?.SetSubtitles(false); subtitleOverlay?.Hide(); window?.Refresh(); });
             subtitleOverlay.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
-            AudioHub = new AudioCaptureHub(speech, Settings);
+            AudioHub = new AudioCaptureHub(speech, Settings)
+            {
+                Biometrics = Biometrics,
+                IsJarvisSpeaking = () => voiceOut?.IsSpeaking == true,
+            };
+            if (openMic is not null)
+            {
+                openMic.LoopbackAudioReceived += (samples, rate) =>
+                {
+                    if (AudioHub is { UseExternalLoopback: true } hub)
+                        hub.FeedLoopbackSamples(samples, rate);
+                };
+            }
             AudioHub.Changed += () => ui.BeginInvoke(() => window?.Refresh());
             AudioHub.CaptionProduced += OnCaptionProduced;
             snipOverlay = new SnipOverlay();
@@ -253,13 +281,13 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         });
         Try("timeline", () =>
         {
-            Timeline = new TimelineStore(Settings);
+            Timeline = new TimelineStore(Settings) { Embedder = Embedder };
             Timeline.Changed += () => ui.BeginInvoke(() => window?.Refresh());
             if (Settings.TimelineEnabled) Timeline.SetEnabled(true);
         });
         Try("engine", () =>
         {
-            Engine = new Engine(Settings, Secrets);
+            Engine = new Engine(Settings, Secrets) { Embedder = Embedder };
             Engine.JarvisAppHandler = HandleJarvisAppToolAsync;
             Engine.BrowserHandler = (act, args, ct) => Browser is not null
                 ? Browser.RunToolAsync(act, args, ct)
@@ -279,18 +307,29 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 : Task.FromException<string>(new Miss("Live subtitles are unavailable."));
             Engine.SystemHandler = (act, args, ct) => SystemDiagnosticsBridge.RunToolAsync(act, args, ct);
             Automations = new AutomationEngine(
-                directive => ui.BeginInvoke(() => Engine.Handle(directive)),
+                directive => ui.BeginInvoke(() => Engine.Handle(directive, fromAutomation: true)),
                 announce => ui.BeginInvoke(() => { Engine.Finish(announce, longer: true); voiceOut?.Speak(announce); }),
                 mute => ui.BeginInvoke(() => { if (audioFocus is not null && audioFocus.IsMutingOthers != mute) audioFocus.ToggleMute(); UpdateTray(); window?.Refresh(); }),
                 () => ui.BeginInvoke(ReindexKnowledge));
+            Automations.SafetyGatedDirectiveHandler = (dir, fromAuto) => ui.BeginInvoke(() => Engine.Handle(dir, fromAutomation: fromAuto));
             Automations.Changed += () => ui.BeginInvoke(() => window?.Refresh());
             Engine.AutomationHandler = (act, args, ct) => Automations.RunToolAsync(act, args, ct);
             Engine.ClipboardHandler = (act, args, ct) => clipboardMonitor is not null
                 ? clipboardMonitor.RunToolAsync(act, args, ct)
                 : Task.FromException<string>(new Miss("Clipboard history is unavailable."));
-            Engine.Changed += () => { overlay?.Show(Engine); window?.Refresh(); };
+            Engine.Changed += () =>
+            {
+                var phase = Engine.Phase;
+                if (phase == Phase.Thinking && lastEnginePhase != Phase.Thinking && Settings.TtsMode == "cloud")
+                    _ = EdgeTts.WarmConnectAsync();
+                lastEnginePhase = phase;
+                overlay?.Show(Engine);
+                window?.Refresh();
+            };
             Engine.Halted += () => { CancelTalk(); speech.Stop(); voiceOut?.Stop(); annotations?.ClearAll(); };
             Engine.Spoken += text => voiceOut?.Speak(text);
+            Engine.ClauseSpoken += clause => voiceOut?.EnqueueClause(clause);
+            Engine.TurnSpeechReset += () => voiceOut?.ResetClauseDedupe();
             Engine.HighlightBoxRequested += (rect, label, color) => annotations?.AddBox(rect, label, color);
             Engine.AnnotateRequested += (shape, p1, p2, radius, label, color) =>
             {
@@ -388,6 +427,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                     status = Engine.Status,
                     pendingQuestion = Engine.Question,
                     latestAnswer = Engine.LatestAnswer,
+                    lang = Settings.UiLanguage,
                     telemetry = SystemTelemetryRules.FormatCompactHudBar(SystemDiagnosticsBridge.TakeSnapshot()),
                     missions = Engine.Missions.SnapshotActive().Select(m => $"{(m.Lane == MissionLane.Foreground ? "FG" : "BG")}: {m.Title}").ToList(),
                     workflows = Engine.Workflows.Snapshot().Select(w => w.Name).ToList(),
@@ -403,6 +443,9 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 () => ui.BeginInvoke(StopResponse),
                 wf => ui.BeginInvoke(() => Engine.Handle($"run saved workflow \"{wf}\"")),
                 CaptureRemoteScreenshotJpeg);
+            RemoteWeb.GetUiLanguage = () => Settings.UiLanguage;
+            RemoteWeb.FileDropped += path => ui.BeginInvoke(() => HandleRemoteFileDropped(path));
+            RemoteWeb.QuickActionHandler = HandleRemoteQuickAction;
             RemoteWeb.StateChanged += () => ui.BeginInvoke(() => window?.Refresh());
             if (Settings.RemoteWebEnabled) RemoteWeb.Start(Settings.RemoteWebPort);
 
@@ -427,6 +470,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 () => ui.BeginInvoke(StopResponse),
                 CaptureRemoteScreenshotJpeg,
                 () => ui.BeginInvoke(() => window?.Refresh()));
+            TelegramBridge.TryConsumePin = RemoteWeb.TryConsumePairingPin;
             TelegramBridge.StateChanged += () => ui.BeginInvoke(() => window?.Refresh());
             if (Settings.TelegramRemoteEnabled) TelegramBridge.Start();
         });
@@ -474,16 +518,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private void OnSpeechSetupChanged()
     {
         if (!SpeechSetup.Status.Ready || SpeechSetup.Status.Installing is not null) return;
-        ui.BeginInvoke(() =>
-        {
-            if (Settings.VoiceMode == "toggle" && Settings.WakeOnWord && !ContinuousActive && !StandbyActive)
-                StartStandby(quiet: true);
-        });
+        _ = ArmMicOnLaunchAsync(autostart: false);
+    }
+
+    private void SyncSharedLoopback()
+    {
+        if (AudioHub is not null)
+            AudioHub.UseExternalLoopback = openMic?.HasActiveLoopback == true;
     }
 
     private async Task ArmMicOnLaunchAsync(bool autostart)
     {
-        if (Settings.VoiceMode != "toggle") return;
+        if (Settings.VoiceMode != "toggle" || openMic is null) return;
         var wantsActive = autostart && Settings.AutoMicOnBoot;
         var wantsStandby = Settings.WakeOnWord;
         if (!wantsActive && !wantsStandby) return;
@@ -492,10 +538,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         foreach (var sec in delays)
         {
             if (sec > 0) await Task.Delay(TimeSpan.FromSeconds(sec));
+            if (!SpeechSetup.Status.Ready) continue;
+            if (ContinuousActive || StandbyActive) return;
+
+            // Non-blocking async WASAPI/VAD/KWS startup so the WPF UI thread never freezes on boot.
+            var micReady = openMic.Active || await openMic.StartAsync();
+            if (!micReady) continue;
+
             var started = false;
             await ui.InvokeAsync(() =>
             {
-                if (!SpeechSetup.Status.Ready) return;
+                if (!SpeechSetup.Status.Ready || openMic is null || !openMic.Active) return;
+                SyncSharedLoopback();
                 if (ContinuousActive || StandbyActive) { started = true; return; }
                 started = wantsActive
                     ? StartContinuousVoice(quiet: true)
@@ -669,12 +723,16 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 RestartOpenMicForNewModels();
             }
         }
+        if (Biometrics is not null)
+            Biometrics.Enabled = Settings.VoiceLockEnabled;
         if (voiceOut is not null)
         {
             voiceOut.Mode = Settings.TtsMode;
             voiceOut.Voice = Settings.TtsVoice;
             voiceOut.UkrainianVoice = Settings.TtsUkrainianVoice;
             voiceOut.LanguageMode = Settings.Language;
+            voiceOut.KokoroEnabled = Settings.KokoroEnabled;
+            voiceOut.KokoroVoice = Settings.KokoroVoice;
             if (Settings.TtsMode == "off") voiceOut.Stop();
         }
         if (Settings.VoiceMode == "hold") StopContinuousVoice(null, forceOff: true);
@@ -705,6 +763,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Settings.Save();
         overlay?.RefreshLocale();
         ask?.RefreshLocale();
+        Browser?.RefreshLocale();
         UpdateTray();
         if (window is not null)
         {
@@ -735,10 +794,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (openMic is null || !openMic.Active) return;
         var wasActive = activeListening;
         openMic.Stop();
-        if (openMic.Start())
-            openMic.SetStandbyMode(!wasActive);
-        UpdateTray();
-        window?.Refresh();
+        SyncSharedLoopback();
+        _ = Task.Run(async () =>
+        {
+            var ok = await openMic.StartAsync().ConfigureAwait(false);
+            _ = ui.BeginInvoke(() =>
+            {
+                if (ok) openMic?.SetStandbyMode(!wasActive);
+                SyncSharedLoopback();
+                UpdateTray();
+                window?.Refresh();
+            });
+        });
     }
 
     public void SetSubtitleTranslateMode(string mode)
@@ -843,6 +910,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private void OnCaptionProduced(string speaker, string text)
     {
         if (AudioHub?.SubtitlesActive != true || subtitleOverlay is null) return;
+        var mySeq = Interlocked.Increment(ref captionSeq);
         subtitleOverlay.ShowCaption(speaker, text);
         var mode = Settings.SubtitleTranslate;
         if (mode is "to_uk" or "to_en" && Engine is not null && ScreenTranslation.NeedsTranslation(text, mode))
@@ -851,16 +919,58 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             {
                 try
                 {
+                    await captionTranslateGate.WaitAsync().ConfigureAwait(false);
+                }
+                catch (ObjectDisposedException) { return; }
+                try
+                {
+                    // Latest-wins coalescing: skip stale captions so translations never render out of order.
+                    if (Volatile.Read(ref captionSeq) != mySeq || AudioHub?.SubtitlesActive != true)
+                        return;
                     var targetName = mode == "to_uk" ? "uk" : "en";
                     var prompt = ScreenTranslation.BuildTranslationPrompt(new[] { new OcrTextBlock(1, text, RectD.Zero) }, targetName);
-                    var reply = await Engine.QuickTextPromptAsync(prompt, CancellationToken.None).ConfigureAwait(false);
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                    var reply = await Engine.QuickTextPromptAsync(prompt, cts.Token).ConfigureAwait(false);
+                    if (Volatile.Read(ref captionSeq) != mySeq || AudioHub?.SubtitlesActive != true)
+                        return;
                     var parsed = ScreenTranslation.ParseTranslationLines(reply, new[] { new OcrTextBlock(1, text, RectD.Zero) });
-                    if (parsed.Count > 0 && AudioHub?.SubtitlesActive == true)
+                    if (parsed.Count > 0)
                         subtitleOverlay.ShowCaption(speaker, text, parsed[0].Translated);
                 }
                 catch { }
+                finally
+                {
+                    try { captionTranslateGate.Release(); } catch (ObjectDisposedException) { }
+                }
             });
         }
+    }
+
+    private void HandleRemoteFileDropped(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        var fileName = Path.GetFileName(path);
+        var msg = L.T($"Phone dropped: {fileName}", $"З телефону отримано: {fileName}");
+        Engine?.Finish(msg, longer: true);
+        Chime.Play(subtle: true);
+        window?.Refresh();
+    }
+
+    private string? HandleRemoteQuickAction(string action)
+    {
+        var act = (action ?? "").Trim().ToLowerInvariant();
+        var lang = Settings.UiLanguage == "uk" ? "uk" : "en";
+        return act switch
+        {
+            "vol_down" => SystemControls.Run("volume down", lang, Engine?.LastApp ?? 0),
+            "vol_up" => SystemControls.Run("volume up", lang, Engine?.LastApp ?? 0),
+            "vol_mute" => SystemControls.Run("mute", lang, Engine?.LastApp ?? 0),
+            "media_toggle" => SystemControls.Run("media play", lang, Engine?.LastApp ?? 0),
+            "undo_last" => UndoBridge.Revert().Summary,
+            "subtitles_toggle" => ui.Invoke(() => { ToggleSubtitles(); return AudioHub?.SubtitlesActive == true ? L.T("Subtitles on", "Субтитри увімкнено") : L.T("Subtitles off", "Субтитри вимкнено"); }),
+            "meeting_toggle" => ui.Invoke(() => { ToggleMeetingNotes(); return AudioHub?.MeetingActive == true ? L.T("Meeting started", "Запис зустрічі розпочато") : L.T("Meeting stopped", "Запис зустрічі зупинено"); }),
+            _ => null,
+        };
     }
 
     public void SyncRemoteServices()
@@ -888,7 +998,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         {
             var front = Front.Current() ?? (Engine.LastApp != 0 ? Front.Of(Engine.LastApp) : null);
             if (front is null || front.Hwnd == 0) return null;
-            if (ScreenLook.Secret(front.Exe)) return null;
+            if (ScreenLook.Secret(front.Exe) || TimelinePrivacy.IsSensitiveWindow(front.Exe, front.Title)) return null;
             var glimpse = ScreenLook.Take(front, whole: false, grid: false, marks: null, highRes: false);
             return Convert.FromBase64String(glimpse.Base64);
         }
@@ -1067,10 +1177,12 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                         Settings.UiLanguage = lang == "uk" ? "en" : "uk"; // ensure SetUiLanguage detects transition
                         SetUiLanguage(lang);
                     }
-                    else if (res.GeneralSaveNeeded)
+                    if (res.GeneralSaveNeeded)
                     {
                         Save();
                     }
+                    Timeline?.SetEnabled(Settings.TimelineEnabled);
+                    SyncRemoteServices();
                     if (res.ModelChanged) ReloadModel();
                     window?.Refresh();
 
@@ -1186,6 +1298,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         voiceOut.Voice = Settings.TtsVoice;
         voiceOut.UkrainianVoice = Settings.TtsUkrainianVoice;
         voiceOut.LanguageMode = Settings.Language;
+        voiceOut.KokoroEnabled = Settings.KokoroEnabled;
+        voiceOut.KokoroVoice = Settings.KokoroVoice;
         var sample = Settings.Language == "uk"
             ? "Усі системи в нормі. Джарвіс готовий до роботи."
             : "All systems online. Jarvis ready at your service.";
@@ -1399,6 +1513,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         }
         activeListening = false;
         openMic?.SetStandbyMode(true);
+        SyncSharedLoopback();
         audioFocus?.SetVoiceMute(false);
         Engine?.SetContinuous(false);
         if (!quiet) Engine?.Finish(L.T("Standby — say \"Hey Jarvis\" to wake", "Очікування — скажіть «Привіт Джарвіс»"));
@@ -1411,6 +1526,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     {
         activeListening = false;
         openMic?.SetStandbyMode(true);
+        SyncSharedLoopback();
         audioFocus?.SetVoiceMute(false);
         Engine?.SetContinuous(false);
         if (message is not null) Engine?.Finish(message);
@@ -1444,6 +1560,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         }
         activeListening = true;
         openMic?.SetStandbyMode(false);
+        SyncSharedLoopback();
         if (Settings.AutoMuteMedia) audioFocus?.SetVoiceMute(true);
         Engine.SetContinuous(true, Settings.HotkeyName);
         UpdateTray();
@@ -1462,6 +1579,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         openMic?.SetStandbyMode(false);
         audioFocus?.SetVoiceMute(false);
         openMic?.Stop();
+        SyncSharedLoopback();
         Engine?.SetContinuous(false);
         if (message is not null) Engine?.Finish(message);
         UpdateTray();
@@ -1488,6 +1606,45 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 return;
             }
             AudioHub?.RecordUserSpoken(text);
+
+            // Route spoken confirmation replies through OpenTalk.MatchConfirmation (EN+UA + ambient-audio safety guard)
+            // BEFORE OpenTalk.Kind discards bare "yes"/"no"/"так"/"ні" as fillers!
+            if (Engine.Question is not null)
+            {
+                bool ownerVerified = true;
+                try
+                {
+                    if (openMic?.LastVerificationTask is { } verTask)
+                    {
+                        var ver = await verTask;
+                        ownerVerified = ver.IsOwner;
+                    }
+                }
+                catch { }
+
+                bool ambientActive = openMic?.MediaPlaying == true || ActiveCallApp is not null;
+                var confirm = OpenTalk.MatchConfirmation(text, ambientAudioActive: ambientActive, ownerVerified: ownerVerified);
+                if (confirm == ConfirmationAnswer.Approve)
+                {
+                    voiceOut?.Stop();
+                    Engine.Reply(true);
+                    return;
+                }
+                if (confirm == ConfirmationAnswer.Deny)
+                {
+                    voiceOut?.Stop();
+                    Engine.Reply(false);
+                    return;
+                }
+                if (confirm == ConfirmationAnswer.NeedExplicit)
+                {
+                    var hint = EdgeTts.HasCyrillic(text) || Settings.Language == "uk"
+                        ? "Скажіть «Джарвіс так» або «підтверджую»."
+                        : "Say \"Jarvis yes\" or \"confirm\" to approve.";
+                    voiceOut?.Speak(hint);
+                    return;
+                }
+            }
 
             var direct = OpenTalk.Direct(text);
             var called = OpenTalk.Calls(text);
@@ -1683,6 +1840,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         SpeechSetup.Cancel();
         Updater?.Dispose();
         Screen.RestoreAppAccessibility();
+        try { WebViewFetcher.Shutdown(); } catch { }
         try { Browser?.Dispose(); } catch (Exception e) { Log("browser dispose", e); }
         try { Automations?.Dispose(); } catch (Exception e) { Log("automations dispose", e); }
         try { RemoteWeb?.Dispose(); } catch (Exception e) { Log("remoteweb dispose", e); }
@@ -1692,11 +1850,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         try { subtitleOverlay?.Close(); } catch { }
         try { snipOverlay?.Close(); } catch { }
         try { radialWheel?.Close(); } catch { }
+        try { widgetOverlay?.Close(); } catch { }
+        try { overlay?.Close(); } catch { }
+        try { ask?.Close(); } catch { }
+        try { window?.Close(); } catch { }
         try { LiveStream?.Dispose(); } catch (Exception e) { Log("live dispose", e); }
         try { Engine?.Shutdown(); } catch (Exception e) { Log("shutdown", e); }
         hooks?.Dispose();
         openMic?.Dispose();
         voiceOut?.Dispose();
+        try { Biometrics?.Dispose(); } catch { }
+        try { Embedder?.Dispose(); } catch { }
+        try { captionTranslateGate.Dispose(); } catch { }
         audioFocus?.Dispose();
         annotations?.Close();
         speech?.Dispose();

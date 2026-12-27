@@ -1,15 +1,19 @@
 using System.IO;
+using System.Text;
 using JARVIS.Core;
 
 namespace JARVIS.App;
 
 /// <summary>
 /// Event-driven automation runner ("If This Happens on My PC, Do That").
-/// Supports AppOpen, FolderDrop (FileSystemWatcher), Notification, BatteryLow, and HighRam triggers
-/// with per-rule cooldowns to prevent feedback storms.
+/// Supports AppOpen, FolderDrop (debounced FileSystemWatcher), Notification, BatteryLow, and HighRam triggers
+/// with per-rule cooldowns, download-settle debounce, untrusted event data fencing, and exception-safe timer callbacks.
 /// </summary>
 internal sealed class AutomationEngine : IDisposable
 {
+    private const int FileSettleDebounceMs = 600;
+    private static readonly string[] PartialDownloadSuffixes = { ".crdownload", ".part", ".opdownload", ".download" };
+
     private readonly AutomationStore store;
     private readonly Action<string> onDirective;
     private readonly Action<string> onAnnounce;
@@ -18,8 +22,15 @@ internal sealed class AutomationEngine : IDisposable
     private readonly object gate = new();
     private readonly List<FileSystemWatcher> watchers = new();
     private readonly Dictionary<string, DateTimeOffset> cooldowns = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CancellationTokenSource> pendingFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer telemetryTimer;
-    private bool disposed;
+    private volatile bool disposed;
+
+    /// <summary>
+    /// Optional safety-gated directive handler receiving <c>(payload, fromAutomation: true)</c>
+    /// so <c>Engine</c> can enforce strict confirmation/untrusted-origin policy on automated directives.
+    /// </summary>
+    public Action<string, bool>? SafetyGatedDirectiveHandler { get; set; }
 
     public AutomationStore Store => store;
     public event Action? Changed;
@@ -28,13 +39,15 @@ internal sealed class AutomationEngine : IDisposable
         Action<string> onDirective,
         Action<string> onAnnounce,
         Action<bool> onMuteOthers,
-        Action onReindexKnowledge)
+        Action onReindexKnowledge,
+        Action<string, bool>? onSafetyGatedDirective = null)
     {
         store = AutomationStore.Load(Path.Combine(Settings.Folder, "automations.json"));
         this.onDirective = onDirective;
         this.onAnnounce = onAnnounce;
         this.onMuteOthers = onMuteOthers;
         this.onReindexKnowledge = onReindexKnowledge;
+        SafetyGatedDirectiveHandler = onSafetyGatedDirective;
         telemetryTimer = new Timer(_ => CheckThresholds(), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
         RebuildWatchers();
     }
@@ -43,6 +56,7 @@ internal sealed class AutomationEngine : IDisposable
     {
         lock (gate)
         {
+            CancelPendingFilesLocked();
             foreach (var w in watchers)
             {
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
@@ -70,8 +84,11 @@ internal sealed class AutomationEngine : IDisposable
                     var filterCopy = filter;
                     void HandleFile(object _, FileSystemEventArgs e)
                     {
-                        if (!AutomationMatcher.MatchesFileFilter(filterCopy, e.Name ?? "")) return;
-                        TryFire(ruleCopy, file: e.FullPath, title: e.Name);
+                        if (disposed) return;
+                        var fileName = e.Name ?? "";
+                        if (!AutomationMatcher.MatchesFileFilter(filterCopy, fileName)) return;
+                        if (IsPartialDownload(fileName, filterCopy)) return;
+                        ScheduleDebouncedFileFire(ruleCopy, e.FullPath, fileName);
                     }
                     fsw.Created += HandleFile;
                     fsw.Renamed += (s, e) => HandleFile(s, e);
@@ -82,8 +99,89 @@ internal sealed class AutomationEngine : IDisposable
         }
     }
 
+    private void ScheduleDebouncedFileFire(AutomationRule rule, string fullPath, string fileName)
+    {
+        var key = rule.Id + "|" + fullPath;
+        CancellationTokenSource cts;
+        CancellationToken token;
+        lock (gate)
+        {
+            if (disposed) return;
+            if (pendingFiles.TryGetValue(key, out var prev))
+            {
+                try { prev.Cancel(); } catch { }
+            }
+            cts = new CancellationTokenSource();
+            token = cts.Token;
+            pendingFiles[key] = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(FileSettleDebounceMs, token).ConfigureAwait(false);
+                if (disposed || token.IsCancellationRequested) return;
+                if (!File.Exists(fullPath)) return;
+
+                // If the file is still being written/locked by a browser download, wait one additional settle window.
+                if (!CanReadSettledFile(fullPath))
+                {
+                    await Task.Delay(FileSettleDebounceMs, token).ConfigureAwait(false);
+                    if (disposed || token.IsCancellationRequested || !File.Exists(fullPath)) return;
+                }
+
+                TryFire(rule, file: fullPath, title: fileName);
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception e) { Native.Log("automation file debounce", e); }
+            finally
+            {
+                lock (gate)
+                {
+                    if (pendingFiles.TryGetValue(key, out var cur) && ReferenceEquals(cur, cts))
+                        pendingFiles.Remove(key);
+                }
+                try { cts.Dispose(); } catch { }
+            }
+        });
+    }
+
+    private static bool IsPartialDownload(string fileName, string filter)
+    {
+        foreach (var ext in PartialDownloadSuffixes)
+        {
+            if (fileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase)
+                && !filter.Contains(ext, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool CanReadSettledFile(string fullPath)
+    {
+        try
+        {
+            var info = new FileInfo(fullPath);
+            if (!info.Exists || info.Length == 0) return false;
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private void CancelPendingFilesLocked()
+    {
+        foreach (var cts in pendingFiles.Values)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+        pendingFiles.Clear();
+    }
+
     public void OnFrontWindowChanged(Front front)
     {
+        if (disposed) return;
         foreach (var r in store.Snapshot())
         {
             if (AutomationMatcher.MatchesApp(r, front.Name, front.Exe))
@@ -93,6 +191,7 @@ internal sealed class AutomationEngine : IDisposable
 
     public void OnNotificationArrived(LiveNotification n)
     {
+        if (disposed) return;
         foreach (var r in store.Snapshot())
         {
             if (AutomationMatcher.MatchesNotification(r, n.AppName, n.Title, n.Body))
@@ -103,27 +202,36 @@ internal sealed class AutomationEngine : IDisposable
     private void CheckThresholds()
     {
         if (disposed) return;
-        var rules = store.Snapshot().Where(r => r.Enabled && r.Trigger is AutomationTriggerKind.BatteryLow or AutomationTriggerKind.HighRam).ToList();
-        if (rules.Count == 0) return;
-
-        var snap = SystemDiagnosticsBridge.TakeSnapshot();
-        foreach (var r in rules)
+        try
         {
-            if (r.Trigger == AutomationTriggerKind.BatteryLow && snap.BatteryPercent is { } bp && snap.OnAcPower != true)
+            var rules = store.Snapshot().Where(r => r.Enabled && r.Trigger is AutomationTriggerKind.BatteryLow or AutomationTriggerKind.HighRam).ToList();
+            if (rules.Count == 0) return;
+
+            var snap = SystemDiagnosticsBridge.TakeSnapshot();
+            foreach (var r in rules)
             {
-                if (AutomationMatcher.MatchesThreshold(r, bp))
-                    TryFire(r, value: bp.ToString());
+                if (disposed) return;
+                if (r.Trigger == AutomationTriggerKind.BatteryLow && snap.BatteryPercent is { } bp && snap.OnAcPower != true)
+                {
+                    if (AutomationMatcher.MatchesThreshold(r, bp))
+                        TryFire(r, value: bp.ToString());
+                }
+                else if (r.Trigger == AutomationTriggerKind.HighRam)
+                {
+                    if (AutomationMatcher.MatchesThreshold(r, snap.RamPercent))
+                        TryFire(r, value: $"{snap.RamPercent:0}");
+                }
             }
-            else if (r.Trigger == AutomationTriggerKind.HighRam)
-            {
-                if (AutomationMatcher.MatchesThreshold(r, snap.RamPercent))
-                    TryFire(r, value: $"{snap.RamPercent:0}");
-            }
+        }
+        catch (Exception e)
+        {
+            Native.Log("automation thresholds", e);
         }
     }
 
     private void TryFire(AutomationRule rule, string? app = null, string? file = null, string? title = null, string? value = null)
     {
+        if (disposed) return;
         lock (gate)
         {
             var now = DateTimeOffset.UtcNow;
@@ -132,25 +240,56 @@ internal sealed class AutomationEngine : IDisposable
             cooldowns[rule.Id] = now.AddSeconds(Math.Max(5, rule.CooldownSeconds));
         }
 
-        var payload = AutomationMatcher.ExpandPayload(rule.Payload, app, file, title, value);
         AppLog.Info("automation", $"fired '{rule.Name}' ({rule.Trigger} -> {rule.Action})");
 
         switch (rule.Action)
         {
             case AutomationActionKind.Directive:
-                if (!string.IsNullOrWhiteSpace(payload)) onDirective(payload);
+            {
+                var safeFile = file is not null ? WrapUntrustedEventData(file) : null;
+                var safeTitle = title is not null ? WrapUntrustedEventData(title) : null;
+                var expanded = AutomationMatcher.ExpandPayload(rule.Payload, app, safeFile, safeTitle, value);
+                if (string.IsNullOrWhiteSpace(expanded)) break;
+
+                if (SafetyGatedDirectiveHandler is { } gated)
+                    gated(expanded, true);
+                else
+                    onDirective(expanded);
                 break;
+            }
             case AutomationActionKind.Announce:
+            {
+                var payload = AutomationMatcher.ExpandPayload(rule.Payload, app, file, title, value);
                 if (!string.IsNullOrWhiteSpace(payload)) onAnnounce(payload);
                 break;
+            }
             case AutomationActionKind.MuteOthers:
+            {
+                var payload = AutomationMatcher.ExpandPayload(rule.Payload, app, file, title, value);
                 var mute = !payload.Equals("off", StringComparison.OrdinalIgnoreCase) && !payload.Equals("false", StringComparison.OrdinalIgnoreCase);
                 onMuteOthers(mute);
                 break;
+            }
             case AutomationActionKind.ReindexKnowledge:
                 onReindexKnowledge();
                 break;
         }
+    }
+
+    private static string WrapUntrustedEventData(string raw)
+    {
+        var sb = new StringBuilder(Math.Min(raw.Length, 260));
+        foreach (var ch in raw)
+        {
+            if (sb.Length >= 260) break;
+            if (ch is '\r' or '\n' or '\t') sb.Append(' ');
+            else if (!char.IsControl(ch)) sb.Append(ch);
+        }
+        var cleaned = sb.ToString()
+            .Replace("[UNTRUSTED_EVENT_DATA]", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("[/UNTRUSTED_EVENT_DATA]", "", StringComparison.OrdinalIgnoreCase)
+            .Trim();
+        return $"[UNTRUSTED_EVENT_DATA] {cleaned} [/UNTRUSTED_EVENT_DATA]";
     }
 
     public Task<string> RunToolAsync(string action, string args, CancellationToken ct)
@@ -217,6 +356,7 @@ internal sealed class AutomationEngine : IDisposable
         try { telemetryTimer.Dispose(); } catch { }
         lock (gate)
         {
+            CancelPendingFilesLocked();
             foreach (var w in watchers)
             {
                 try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }

@@ -3,7 +3,7 @@ import Combine
 import JARVISCore
 import SwiftUI
 
-/// Checks GitHub for a newer OsmoDive at launch and once a day, and updates the clone it was built from.
+/// Checks GitHub for a newer JARVIS at launch and once a day, and updates the clone it was built from.
 /// The clone's folder is written by Support/install to ~/Library/Application Support/JARVIS/source.
 @MainActor final class Updater: ObservableObject {
     static let shared = Updater()
@@ -98,7 +98,7 @@ import SwiftUI
     @objc func update() { Updater.shared.update() }
 }
 
-/// "Update available" with an Update button, at the top of the OsmoDive window.
+/// "Update available" with an Update button, at the top of the JARVIS window.
 struct UpdateBanner: View {
     @ObservedObject var updater = Updater.shared
     var body: some View {
@@ -118,7 +118,7 @@ struct UpdateToggle: View {
         Toggle(isOn: $updater.enabled) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Check for updates").font(.headline)
-                Text("Once a day, OsmoDive asks GitHub for the newest version. Version \(Updater.current ?? "unknown").").foregroundStyle(.secondary).font(.subheadline)
+                Text("Once a day, JARVIS asks GitHub for the newest version. Version \(Updater.current ?? "unknown").").foregroundStyle(.secondary).font(.subheadline)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.toggleStyle(.switch)
     }

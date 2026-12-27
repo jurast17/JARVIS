@@ -192,7 +192,7 @@ struct ModelPicker: View {
             try script.write(to: file, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
             NSWorkspace.shared.open(file)
-            message = "Finish the steps in Terminal. OsmoDive switches over when you are signed in."
+            message = "Finish the steps in Terminal. JARVIS switches over when you are signed in."
         } catch { message = "Setup could not start: \(error.localizedDescription)" }
     }
 
@@ -200,7 +200,7 @@ struct ModelPicker: View {
     private func arrive(_ c: Connections, setUpNow: Bool) {
         if draft.kind == .local, let found = c.local, draft.model.isEmpty { draft.address = found.address; draft.model = found.model }
         if draft.kind == .chatgpt, found.isEmpty { load() }
-        if setUpNow, draft != engine.ai { use(); if message.isEmpty { message = "Connected. OsmoDive now uses this AI." } }
+        if setUpNow, draft != engine.ai { use(); if message.isEmpty { message = "Connected. JARVIS now uses this AI." } }
     }
 
     /// The models the chosen plan or server offers. Pick one for normal requests, or set it as the stronger one.

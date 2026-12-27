@@ -30,7 +30,7 @@ enum Look {
 
     /// One picture of a window with its app's open menus, or of the whole screen that window is on.
     static func take(_ pid: pid_t, _ window: CGRect, whole: Bool) async throws -> Glimpse {
-        guard allowed else { throw Miss("macOS does not allow pictures yet. The owner must switch on OsmoDive under Screen & System Audio Recording in System Settings, then reopen it.") }
+        guard allowed else { throw Miss("macOS does not allow pictures yet. The owner must switch on JARVIS under Screen & System Audio Recording in System Settings, then reopen it.") }
         let content: SCShareableContent
         do { content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) } catch { throw Miss("macOS did not give me a picture.") }
         let known = !window.isInfinite && !window.isEmpty

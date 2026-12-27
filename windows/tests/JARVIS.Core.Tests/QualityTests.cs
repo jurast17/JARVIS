@@ -138,8 +138,8 @@ public class QualityTests
         var text = Prompt.Instructions(names);
         var listed = text[(text.LastIndexOf(": ", StringComparison.Ordinal) + 2)..].Split(", ");
         Assert.Equal(Prompt.MostApps, listed.Length);
-        // The first 150 given are App399 down to App250, shown sorted.
-        Assert.Equal("App250", listed[0]);
+        // The first 60 given are App399 down to App340, shown sorted.
+        Assert.Equal("App340", listed[0]);
         Assert.Equal("App399", listed[^1]);
     }
 

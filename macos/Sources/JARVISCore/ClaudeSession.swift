@@ -123,7 +123,7 @@ public final class ClaudeSession: Brain, @unchecked Sendable {
 
     private func start() throws {
         if process?.isRunning == true { return }
-        guard let path = Self.executable() else { throw BrainError("Claude Code is not installed. Install it and sign in, or choose another AI model in the OsmoDive window.") }
+        guard let path = Self.executable() else { throw BrainError("Claude Code is not installed. Install it and sign in, or choose another AI model in the JARVIS window.") }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let p = Process(), stdin = Pipe(), stdout = Pipe()
         p.executableURL = URL(fileURLWithPath: path)

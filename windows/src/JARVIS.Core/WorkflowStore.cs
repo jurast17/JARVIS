@@ -10,7 +10,8 @@ public sealed record WorkflowAction(
     string TargetLabel,
     string Keys,
     string Text,
-    int DelayMs);
+    int DelayMs,
+    UiAnchor? Anchor = null);
 
 public sealed record SavedWorkflow(
     string Id,

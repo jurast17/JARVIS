@@ -106,17 +106,17 @@ public struct Connections: Equatable, Sendable {
         case .claude:
             return """
             #!/bin/zsh
-            echo "OsmoDive: setting up Claude Code"
+            echo "JARVIS: setting up Claude Code"
             export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
             command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
             export PATH="$HOME/.local/bin:$PATH"
             claude auth login
-            echo; echo "Done. Go back to OsmoDive. You can close this window."
+            echo; echo "Done. Go back to JARVIS. You can close this window."
             """
         case .chatgpt:
             return """
             #!/bin/zsh
-            echo "OsmoDive: setting up Codex for your ChatGPT plan"
+            echo "JARVIS: setting up Codex for your ChatGPT plan"
             export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
             if ! command -v codex >/dev/null; then
               if command -v brew >/dev/null; then brew install codex
@@ -124,7 +124,7 @@ public struct Connections: Equatable, Sendable {
               else echo "Install Homebrew from https://brew.sh first, then press Set up again."; exit 1; fi
             fi
             codex login
-            echo; echo "Done. Go back to OsmoDive. You can close this window."
+            echo; echo "Done. Go back to JARVIS. You can close this window."
             """
         case .local, .api: return nil
         }
