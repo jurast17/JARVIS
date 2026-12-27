@@ -110,6 +110,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private Phase lastEnginePhase = Phase.Idle;
     private long captionSeq;
     private readonly SemaphoreSlim captionTranslateGate = new(1, 1);
+    private string? lastUndoToastTxId;
+    private readonly HashSet<int> shownBgApprovalIds = new();
+    private bool tailscaleServeActive;
+    private int tailscaleServePort;
     private HwndSource? messages;
     private Desktop.Combo? typeCombo, muteCombo, stopCombo, snipCombo, radialCombo;
     private string? typeComboTaken, registeredTypeHotkeyId, muteComboTaken, registeredMuteHotkeyId, stopComboTaken, registeredStopHotkeyId, snipComboTaken, registeredSnipHotkeyId, radialComboTaken, registeredRadialHotkeyId;
@@ -192,7 +196,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             SpeechSetup.Language = Settings.Language;
             Biometrics = new VoiceBiometrics { Enabled = Settings.VoiceLockEnabled };
             Embedder = new OnnxEmbedder(autoLoad: false);
-            _ = Task.Run(() => Embedder.TryInitialize());
+            if (Settings.SemanticSearchEnabled)
+                _ = Task.Run(() => Embedder.TryInitialize());
             speech = new Speech { DeviceId = Settings.MicDevice };
             openMic = new OpenMic
             {
@@ -244,7 +249,27 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             audioFocus.Changed += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
         });
         // The tray comes first: whatever fails after it, the owner can still open settings, read the log or quit.
-        Try("tray", () => tray = new Tray(() => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle), () => ui.BeginInvoke(ToggleContinuousVoice), () => ui.BeginInvoke(ToggleLiveStream), () => ui.BeginInvoke(ToggleMuteOtherApps), () => ui.BeginInvoke(StopResponse), () => ui.BeginInvoke(StopWatch), () => ui.BeginInvoke(ToggleHudWidget), OpenSettings, OpenLogs, () => { RestoreAudio(); Application.Current.Shutdown(); }));
+        Try("tray", () =>
+        {
+            tray = new Tray(
+                () => ui.BeginInvoke(OpenAsk, DispatcherPriority.ApplicationIdle),
+                () => ui.BeginInvoke(ToggleContinuousVoice),
+                () => ui.BeginInvoke(ToggleLiveStream),
+                () => ui.BeginInvoke(ToggleMuteOtherApps),
+                () => ui.BeginInvoke(StopResponse),
+                () => ui.BeginInvoke(StopWatch),
+                () => ui.BeginInvoke(ToggleHudWidget),
+                OpenSettings,
+                OpenLogs,
+                () => { RestoreAudio(); Application.Current.Shutdown(); });
+            tray.OnSnip = () => ui.BeginInvoke(OpenSnipLasso);
+            tray.OnRadial = () => ui.BeginInvoke(OpenRadialWheel);
+            tray.OnTranslate = () => ui.BeginInvoke(() => _ = TranslateFrontWindowAsync(null, Settings.Language == "uk" ? "uk" : "en"));
+            tray.OnToggleSubtitles = () => ui.BeginInvoke(ToggleSubtitles);
+            tray.OnToggleMeeting = () => ui.BeginInvoke(() => ToggleMeetingNotes());
+            tray.OnToggleBrowser = () => ui.BeginInvoke(ToggleInvisibleBrowser);
+            tray.OnUndoLast = () => ui.BeginInvoke(UndoLastAction);
+        });
         Try("annotations", () => annotations = new AnnotationOverlay { AnimationsEnabled = Settings.UiAnimations });
         Try("clipboard", () =>
         {
@@ -254,13 +279,28 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Try("browser", () =>
         {
             Browser = new AutonomousBrowser(ui);
-            Browser.StateChanged += () => ui.BeginInvoke(() => window?.Refresh());
-            UndoBridge.Changed += () => ui.BeginInvoke(() => window?.Refresh());
+            Browser.StateChanged += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
+            UndoBridge.Changed += () => ui.BeginInvoke(OnUndoBridgeChanged);
         });
         Try("audio hub", () =>
         {
-            subtitleOverlay = new SubtitleOverlay(SetSubtitleTranslateMode, () => { AudioHub?.SetSubtitles(false); subtitleOverlay?.Hide(); window?.Refresh(); });
+            subtitleOverlay = new SubtitleOverlay(SetSubtitleTranslateMode, () => { AudioHub?.SetSubtitles(false); subtitleOverlay?.Hide(); UpdateTray(); window?.Refresh(); });
             subtitleOverlay.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+            subtitleOverlay.RestorePosition(Settings.SubtitleLeft, Settings.SubtitleTop);
+            subtitleOverlay.PositionSaved = (left, top) =>
+            {
+                Settings.SubtitleLeft = left;
+                Settings.SubtitleTop = top;
+                Settings.Save();
+            };
+            subtitleOverlay.SetClickThrough(Settings.SubtitleClickThrough, notify: false);
+            subtitleOverlay.ClickThroughChanged += locked =>
+            {
+                Settings.SubtitleClickThrough = locked;
+                Settings.Save();
+                window?.Refresh();
+            };
+            subtitleOverlay.SetActiveMode(Settings.SubtitleTranslate);
             AudioHub = new AudioCaptureHub(speech, Settings)
             {
                 Biometrics = Biometrics,
@@ -274,20 +314,23 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                         hub.FeedLoopbackSamples(samples, rate);
                 };
             }
-            AudioHub.Changed += () => ui.BeginInvoke(() => window?.Refresh());
+            AudioHub.Changed += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
             AudioHub.CaptionProduced += OnCaptionProduced;
             snipOverlay = new SnipOverlay();
+            snipOverlay.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
             radialWheel = new RadialWheelOverlay();
+            radialWheel.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         });
         Try("timeline", () =>
         {
-            Timeline = new TimelineStore(Settings) { Embedder = Embedder };
+            Timeline = new TimelineStore(Settings) { Embedder = Settings.SemanticSearchEnabled ? Embedder : null };
             Timeline.Changed += () => ui.BeginInvoke(() => window?.Refresh());
             if (Settings.TimelineEnabled) Timeline.SetEnabled(true);
         });
         Try("engine", () =>
         {
-            Engine = new Engine(Settings, Secrets) { Embedder = Embedder };
+            SystemActions.AppFeatureHandler = HandleAppFeatureCommand;
+            Engine = new Engine(Settings, Secrets) { Embedder = Settings.SemanticSearchEnabled ? Embedder : null };
             Engine.JarvisAppHandler = HandleJarvisAppToolAsync;
             Engine.BrowserHandler = (act, args, ct) => Browser is not null
                 ? Browser.RunToolAsync(act, args, ct)
@@ -323,10 +366,29 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 if (phase == Phase.Thinking && lastEnginePhase != Phase.Thinking && Settings.TtsMode == "cloud")
                     _ = EdgeTts.WarmConnectAsync();
                 lastEnginePhase = phase;
+                SyncPendingBackgroundApprovals();
+                SyncOverlayMissionProgress();
                 overlay?.Show(Engine);
                 window?.Refresh();
             };
-            Engine.Halted += () => { CancelTalk(); speech.Stop(); voiceOut?.Stop(); annotations?.ClearAll(); };
+            Engine.BackgroundApprovalRequested += pa => ui.BeginInvoke(() =>
+            {
+                shownBgApprovalIds.Add(pa.MissionId);
+                overlay?.ShowBackgroundApproval(
+                    pa.MissionId,
+                    pa.Title,
+                    pa.PromptText,
+                    ok => Engine.ReplyBackgroundApproval(pa.MissionId, ok));
+                window?.Refresh();
+            });
+            Engine.Halted += () =>
+            {
+                CancelTalk();
+                speech.Stop();
+                voiceOut?.Stop();
+                annotations?.ClearAll();
+                DismissAllShownBackgroundApprovals();
+            };
             Engine.Spoken += text => voiceOut?.Speak(text);
             Engine.ClauseSpoken += clause => voiceOut?.EnqueueClause(clause);
             Engine.TurnSpeechReset += () => voiceOut?.ResetClauseDedupe();
@@ -355,7 +417,12 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 window?.Refresh();
             });
             Engine.WidgetVisibilityRequested += show => ui.BeginInvoke(() => SetHudWidgetVisible(show));
-            Engine.WidgetDataChanged += () => ui.BeginInvoke(() => widgetOverlay?.RefreshData());
+            Engine.WidgetDataChanged += () => ui.BeginInvoke(() =>
+            {
+                widgetOverlay?.RefreshData();
+                SyncPendingBackgroundApprovals();
+                SyncOverlayMissionProgress();
+            });
             Engine.LiveNotificationArrived += n => ui.BeginInvoke(() =>
             {
                 Automations?.OnNotificationArrived(n);
@@ -402,14 +469,20 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         {
             overlay = new Overlay();
             overlay.ApplyAppearance(Settings.UiTransparency, Settings.UiAnimations, Settings.HudTheme);
+            overlay.SetStopHotkey(Desktop.StopCombo(Settings.StopHotkey).Name);
             overlay.Answered += yes => Engine.Reply(yes);
         });
         Try("typed box", () =>
         {
             ask = new AskBox();
             ask.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+            ask.WorkflowsProvider = () => Engine.Workflows.Snapshot();
+            ask.ClipboardPreviewProvider = () => clipboardMonitor?.RecentPreviews(5) ?? Array.Empty<string>();
+            ask.SlashCommandInvoked += HandleAskSlashCommand;
             ask.SentWithFile += (text, filePath, app) =>
             {
+                if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath) && TutorialImporter.IsImage(filePath))
+                    PainterBridge.LastAttachedImagePath = filePath;
                 // Give the request back to its app before the box goes, so the request never lands on JARVIS.
                 if (app != 0) Raise(app);
                 ask.Hide();
@@ -446,8 +519,17 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             RemoteWeb.GetUiLanguage = () => Settings.UiLanguage;
             RemoteWeb.FileDropped += path => ui.BeginInvoke(() => HandleRemoteFileDropped(path));
             RemoteWeb.QuickActionHandler = HandleRemoteQuickAction;
+            RemoteWeb.WebSocketUpgradeHandler = (stream, subProto, ct) => StarkIntercom.HandleWebSocketAsync(
+                stream,
+                subProto,
+                pcm => speech.Transcribe(pcm, Settings.Speech, ct),
+                (text, tct) => Engine.QuickTextPromptAsync(text, tct),
+                (reply, tct) => voiceOut is not null ? voiceOut.SynthesizeAudioBytesAsync(reply, tct) : Task.FromResult<byte[]?>(null),
+                () => ui.BeginInvoke(StopResponse),
+                ct);
             RemoteWeb.StateChanged += () => ui.BeginInvoke(() => window?.Refresh());
             if (Settings.RemoteWebEnabled) RemoteWeb.Start(Settings.RemoteWebPort);
+            SyncTailscaleServe();
 
             TelegramBridge = new TelegramRemoteBridge(
                 Settings,
@@ -617,6 +699,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         var wanted = Desktop.StopCombo(Settings.StopHotkey);
         registeredStopHotkeyId = wanted.Id;
         if (stopCombo is not null && stopCombo != wanted) stopComboTaken = wanted.Name;
+        overlay?.SetStopHotkey(stopCombo?.Name ?? wanted.Name);
         UpdateTray();
     }
 
@@ -633,6 +716,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         var wanted = Desktop.SnipCombo(Settings.SnipHotkey);
         registeredSnipHotkeyId = wanted.Id;
         if (snipCombo is not null && snipCombo != wanted) snipComboTaken = wanted.Name;
+        UpdateTray();
     }
 
     private void RegisterRadialHotkey()
@@ -648,9 +732,26 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         var wanted = Desktop.RadialCombo(Settings.RadialHotkey);
         registeredRadialHotkeyId = wanted.Id;
         if (radialCombo is not null && radialCombo != wanted) radialComboTaken = wanted.Name;
+        UpdateTray();
     }
 
-    private void UpdateTray() => tray?.SetText(Settings.HotkeyName, typeCombo?.Name, muteCombo?.Name, stopCombo?.Name, hooks?.Problem, Settings.VoiceMode == "toggle", ContinuousActive, StandbyActive, Engine?.Watching == true, MutingOthers, LiveStreamActive);
+    private void UpdateTray() => tray?.SetText(
+        Settings.HotkeyName,
+        typeCombo?.Name,
+        muteCombo?.Name,
+        stopCombo?.Name,
+        hooks?.Problem,
+        Settings.VoiceMode == "toggle",
+        ContinuousActive,
+        StandbyActive,
+        Engine?.Watching == true,
+        MutingOthers,
+        LiveStreamActive,
+        snipCombo?.Name,
+        radialCombo?.Name,
+        AudioHub?.SubtitlesActive == true,
+        AudioHub?.MeetingActive == true,
+        Browser?.IsVisibleToUser == true);
 
     private nint OnMessage(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
@@ -745,12 +846,29 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (registeredTypeHotkeyId != Settings.TypeHotkey) RegisterTypeHotkey();
         if (registeredMuteHotkeyId != Settings.MuteOthersHotkey) RegisterMuteOthersHotkey();
         if (registeredStopHotkeyId != Settings.StopHotkey) RegisterStopHotkey();
+        overlay?.SetStopHotkey(stopCombo?.Name ?? Desktop.StopCombo(Settings.StopHotkey).Name);
         if (registeredSnipHotkeyId != Settings.SnipHotkey) RegisterSnipHotkey();
         if (registeredRadialHotkeyId != Settings.RadialHotkey) RegisterRadialHotkey();
+        SyncSemanticSearch();
         Timeline?.SetEnabled(Settings.TimelineEnabled);
         SyncRemoteServices();
         UpdateTray();
         window?.Refresh();
+    }
+
+    private void SyncSemanticSearch()
+    {
+        var active = Settings.SemanticSearchEnabled ? Embedder : null;
+        if (Timeline is not null) Timeline.Embedder = active;
+        if (Engine is not null) Engine.Embedder = active;
+        if (Settings.SemanticSearchEnabled && Embedder is { IsReady: false } && OnnxEmbedder.IsModelInstalled())
+        {
+            _ = Task.Run(() =>
+            {
+                Embedder.TryInitialize();
+                _ = ui.BeginInvoke(() => window?.Refresh());
+            });
+        }
     }
 
     /// <summary>Switches the entire application UI between English ("en") and Ukrainian ("uk") instantly.</summary>
@@ -763,7 +881,12 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Settings.Save();
         overlay?.RefreshLocale();
         ask?.RefreshLocale();
+        radialWheel?.RefreshLocale();
+        snipOverlay?.RefreshLocale();
+        subtitleOverlay?.RefreshLocale();
+        widgetOverlay?.RefreshLocale();
         Browser?.RefreshLocale();
+        tray?.RefreshLocale();
         UpdateTray();
         if (window is not null)
         {
@@ -814,7 +937,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (m is not ("off" or "to_uk" or "to_en")) m = "off";
         Settings.SubtitleTranslate = m;
         Settings.Save();
-        ui.BeginInvoke(() => window?.Refresh());
+        ui.BeginInvoke(() =>
+        {
+            subtitleOverlay?.SetActiveMode(m);
+            window?.Refresh();
+        });
     }
 
     public void ToggleMeetingNotes(bool forceStart = false, bool forceStop = false)
@@ -822,6 +949,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (AudioHub is null) return;
         if (forceStop || (!forceStart && AudioHub.MeetingActive)) AudioHub.StopMeeting();
         else AudioHub.StartMeeting();
+        UpdateTray();
         window?.Refresh();
     }
 
@@ -830,9 +958,309 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (AudioHub is null) return;
         var next = !AudioHub.SubtitlesActive;
         AudioHub.SetSubtitles(next);
-        if (next) subtitleOverlay?.Show();
+        if (next)
+        {
+            subtitleOverlay?.SetActiveMode(Settings.SubtitleTranslate);
+            subtitleOverlay?.Show();
+        }
         else subtitleOverlay?.Hide();
+        UpdateTray();
         window?.Refresh();
+    }
+
+    public void SetSubtitlesEnabled(bool enabled)
+    {
+        if (AudioHub is null) return;
+        if (AudioHub.SubtitlesActive == enabled) return;
+        ToggleSubtitles();
+    }
+
+    public void UndoLastAction()
+    {
+        var res = UndoBridge.Revert();
+        Engine?.Finish(res.Summary, longer: true);
+        window?.Refresh();
+    }
+
+    public void ToggleWorkflowRecording(bool forceStart = false, bool forceStop = false)
+    {
+        var rec = Engine?.Recorder;
+        if (rec is null || Engine is null) return;
+        if (forceStop || (!forceStart && rec.IsRecording))
+        {
+            var saved = rec.StopAndSave("");
+            Engine.Finish(saved is null
+                ? L.T("Workflow recording stopped (no steps captured).", "Запис сценарію зупинено (дій не зафіксовано).")
+                : L.T($"Saved workflow '{saved.Name}' ({saved.Actions.Count} steps).", $"Збережено сценарій «{saved.Name}» ({saved.Actions.Count} кроків)."),
+                longer: true);
+        }
+        else if (!rec.IsRecording)
+        {
+            rec.Start("");
+            Engine.Finish(L.T("Recording workflow steps...", "Записую кроки сценарію..."));
+        }
+        window?.Refresh();
+    }
+
+    public void ExportMeetingNotesAsync()
+    {
+        if (AudioHub is null || Engine is null) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var summary = await AudioHub.ExportNotesAsync("md", null, Engine.TodosStore, addTodos: true).ConfigureAwait(false);
+                _ = ui.BeginInvoke(() =>
+                {
+                    Engine.Finish(summary, longer: true);
+                    window?.Refresh();
+                });
+            }
+            catch (Exception ex)
+            {
+                Native.Log("meeting export", ex);
+                _ = ui.BeginInvoke(() => Engine.Finish(ex.Message));
+            }
+        });
+    }
+
+    private string? HandleAppFeatureCommand(string command, bool uk)
+    {
+        switch (command)
+        {
+            case "snip":
+                _ = ui.BeginInvoke(OpenSnipLasso);
+                return uk ? "Відкриваю виділення області." : "Opening Snip & Ask.";
+            case "radial":
+                _ = ui.BeginInvoke(OpenRadialWheel);
+                return uk ? "Відкриваю радіальне меню." : "Opening Radial Wheel.";
+            case "translate_screen":
+                _ = TranslateFrontWindowAsync(null, uk ? "uk" : "en");
+                return uk ? "Перекладаю екран." : "Translating screen.";
+            case "subtitles_toggle":
+            {
+                var active = ui.Invoke(() => { ToggleSubtitles(); return AudioHub?.SubtitlesActive == true; });
+                return active
+                    ? (uk ? "Живі субтитри увімкнено." : "Live subtitles on.")
+                    : (uk ? "Живі субтитри вимкнено." : "Live subtitles off.");
+            }
+            case "subtitles_on":
+                _ = ui.BeginInvoke(() => SetSubtitlesEnabled(true));
+                return uk ? "Живі субтитри увімкнено." : "Live subtitles on.";
+            case "subtitles_off":
+                _ = ui.BeginInvoke(() => SetSubtitlesEnabled(false));
+                return uk ? "Живі субтитри вимкнено." : "Live subtitles off.";
+            case "meeting_start":
+                _ = ui.BeginInvoke(() => ToggleMeetingNotes(forceStart: true));
+                return uk ? "Запис зустрічі розпочато." : "Meeting notes started.";
+            case "meeting_stop":
+                _ = ui.BeginInvoke(() => ToggleMeetingNotes(forceStop: true));
+                return uk ? "Запис зустрічі зупинено." : "Meeting notes stopped.";
+            case "meeting_export":
+                _ = ui.BeginInvoke(ExportMeetingNotesAsync);
+                return uk ? "Експортую нотатки зустрічі." : "Exporting meeting notes.";
+            case "meeting_toggle":
+            {
+                var active = ui.Invoke(() => { ToggleMeetingNotes(); return AudioHub?.MeetingActive == true; });
+                return active
+                    ? (uk ? "Запис зустрічі розпочато." : "Meeting notes started.")
+                    : (uk ? "Запис зустрічі зупинено." : "Meeting notes stopped.");
+            }
+            case "undo_jarvis":
+                return UndoBridge.Revert().Summary;
+            case "browser_show":
+                _ = ui.BeginInvoke(() => { Browser?.ShowWindow(); UpdateTray(); window?.Refresh(); });
+                return uk ? "Показую автономний браузер." : "Showing autonomous browser.";
+            case "browser_hide":
+                _ = ui.BeginInvoke(() => { Browser?.HideWindow(); UpdateTray(); window?.Refresh(); });
+                return uk ? "Ховаю автономний браузер." : "Hiding autonomous browser.";
+            case "workflow_record":
+                _ = ui.BeginInvoke(() => ToggleWorkflowRecording(forceStart: true));
+                return uk ? "Починаю запис сценарію." : "Started workflow recording.";
+            case "workflow_stop":
+                _ = ui.BeginInvoke(() => ToggleWorkflowRecording(forceStop: true));
+                return uk ? "Зупиняю запис сценарію." : "Stopped workflow recording.";
+            default:
+                return null;
+        }
+    }
+
+    private void HandleAskSlashCommand(string raw)
+    {
+        if (Engine is null) return;
+        var trimmed = (raw ?? "").Trim();
+        if (trimmed.Length == 0) return;
+
+        var spaceIdx = trimmed.IndexOf(' ');
+        var cmd = (spaceIdx < 0 ? trimmed : trimmed[..spaceIdx]).ToLowerInvariant();
+        var arg = spaceIdx < 0 ? "" : trimmed[(spaceIdx + 1)..].Trim();
+
+        switch (cmd)
+        {
+            case "/snip":
+                OpenSnipLasso();
+                break;
+            case "/translate":
+                _ = TranslateFrontWindowAsync(null, string.IsNullOrWhiteSpace(arg) ? (Settings.Language == "uk" ? "uk" : "en") : arg);
+                break;
+            case "/undo":
+                UndoLastAction();
+                break;
+            case "/meeting":
+                if (arg.Equals("export", StringComparison.OrdinalIgnoreCase)) ExportMeetingNotesAsync();
+                else if (arg.Equals("start", StringComparison.OrdinalIgnoreCase)) ToggleMeetingNotes(forceStart: true);
+                else if (arg.Equals("stop", StringComparison.OrdinalIgnoreCase)) ToggleMeetingNotes(forceStop: true);
+                else ToggleMeetingNotes();
+                break;
+            case "/subtitles":
+                if (arg.Equals("on", StringComparison.OrdinalIgnoreCase)) SetSubtitlesEnabled(true);
+                else if (arg.Equals("off", StringComparison.OrdinalIgnoreCase)) SetSubtitlesEnabled(false);
+                else ToggleSubtitles();
+                break;
+            case "/browser":
+                if (arg.Equals("show", StringComparison.OrdinalIgnoreCase)) { Browser?.ShowWindow(); UpdateTray(); window?.Refresh(); }
+                else if (arg.Equals("hide", StringComparison.OrdinalIgnoreCase)) { Browser?.HideWindow(); UpdateTray(); window?.Refresh(); }
+                else ToggleInvisibleBrowser();
+                break;
+            case "/mute":
+                ToggleMuteOtherApps();
+                break;
+            case "/bg":
+                if (!string.IsNullOrWhiteSpace(arg))
+                    Engine.Handle($"in background: {arg}");
+                break;
+            case "/wf":
+                if (!string.IsNullOrWhiteSpace(arg))
+                    Engine.Handle($"run saved workflow \"{arg}\"");
+                else
+                    OpenSettingsTab(4);
+                break;
+            case "/clip":
+                if (string.IsNullOrWhiteSpace(arg))
+                    Engine.Handle("list my clipboard history");
+                else if (int.TryParse(arg.TrimStart('#'), out var clipIdx))
+                    Engine.Handle($"paste clipboard item #{clipIdx}");
+                else
+                    Engine.Handle($"search clipboard history for {arg}");
+                break;
+            case "/settings":
+                OpenSettingsTab(JarvisControlBridge.TabIndex(string.IsNullOrWhiteSpace(arg) ? "core" : arg));
+                break;
+            default:
+                Engine.Handle(trimmed);
+                break;
+        }
+    }
+
+    private void OnUndoBridgeChanged()
+    {
+        window?.Refresh();
+        var latest = UndoBridge.Journal.Snapshot(1).FirstOrDefault();
+        if (latest is not null && !latest.Reverted && !string.Equals(latest.Id, lastUndoToastTxId, StringComparison.Ordinal))
+        {
+            lastUndoToastTxId = latest.Id;
+            var txId = latest.Id;
+            overlay?.ShowUndoToast(latest.Description, () =>
+            {
+                var res = UndoBridge.Revert(txId);
+                Engine?.Finish(res.Summary, longer: true);
+                window?.Refresh();
+            });
+        }
+    }
+
+    private void SyncPendingBackgroundApprovals()
+    {
+        if (Engine is null || overlay is null || shownBgApprovalIds.Count == 0) return;
+        var activeIds = Engine.PendingBackgroundApprovals.Select(p => p.MissionId).ToHashSet();
+        var stale = shownBgApprovalIds.Where(id => !activeIds.Contains(id)).ToList();
+        foreach (var id in stale)
+        {
+            shownBgApprovalIds.Remove(id);
+            overlay.DismissBackgroundApproval(id);
+        }
+    }
+
+    private void DismissAllShownBackgroundApprovals()
+    {
+        if (overlay is null || shownBgApprovalIds.Count == 0) return;
+        foreach (var id in shownBgApprovalIds.ToList())
+            overlay.DismissBackgroundApproval(id);
+        shownBgApprovalIds.Clear();
+    }
+
+    private void SyncOverlayMissionProgress()
+    {
+        if (Engine is null || overlay is null) return;
+        var activeMissions = Engine.Missions.SnapshotActive();
+        int bgCount = Engine.BackgroundActiveCount;
+        var primary = activeMissions.FirstOrDefault(m => m.Lane == MissionLane.Foreground) ?? activeMissions.FirstOrDefault();
+        string? line = null;
+        if (primary is not null)
+        {
+            var done = primary.Checklist.Count(s => s.State == MissionStepState.Done);
+            var prog = primary.Checklist.Count > 0 ? $"[{done}/{primary.Checklist.Count}] " : "";
+            line = $"{prog}{primary.Title} — {primary.StatusLine}";
+        }
+        overlay.UpdateMissionStatus(line, bgCount);
+    }
+
+    private void CopyActiveWindowOcrAsync()
+    {
+        if (Engine is null) return;
+        var front = Front.Current() ?? (Engine.LastApp != 0 ? Front.Of(Engine.LastApp) : null);
+        if (front is null || front.Hwnd == 0)
+        {
+            Engine.Finish(L.T("No active window to extract OCR text from.", "Немає активного вікна для розпізнавання тексту."));
+            return;
+        }
+        if (ScreenLook.Secret(front.Exe) || TimelinePrivacy.IsSensitiveWindow(front.Exe, front.Title))
+        {
+            Engine.Finish(L.T("Skipped OCR on a private/password window.", "OCR пропущено для приватного вікна."));
+            return;
+        }
+        var rect = Native.Rect(front.Hwnd);
+        int w = rect.Right - rect.Left;
+        int h = rect.Bottom - rect.Top;
+        if (w < 16 || h < 16)
+        {
+            Engine.Finish(L.T("Active window bounds unavailable for OCR.", "Межі активного вікна недоступні для OCR."));
+            return;
+        }
+        var phys = new RectD(rect.Left, rect.Top, w, h);
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                using var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                    g.CopyFromScreen(rect.Left, rect.Top, 0, 0, new System.Drawing.Size(w, h), System.Drawing.CopyPixelOperation.SourceCopy);
+                var text = string.Join("\n", OcrFallback.RecognizeBitmap(bmp, phys).Select(it => it.Text));
+                _ = ui.BeginInvoke(() =>
+                {
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        Engine.Finish(L.T("No readable text detected in the active window.", "У активному вікні текст не знайдено."));
+                        return;
+                    }
+                    try
+                    {
+                        Clipboard.SetText(text);
+                        Engine.Finish(L.T($"Copied {text.Length} OCR chars to clipboard.", $"Скопійовано OCR-символів: {text.Length}."));
+                    }
+                    catch (Exception ex)
+                    {
+                        Native.Log("copy_ocr clipboard", ex);
+                        Engine.Finish(L.T("Clipboard busy — try again.", "Буфер обміну зайнятий — спробуйте ще раз."));
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Native.Log("copy_ocr", ex);
+                _ = ui.BeginInvoke(() => Engine.Finish(ex.Message));
+            }
+        });
     }
 
     public void OpenSnipLasso()
@@ -849,20 +1277,34 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     public void OpenRadialWheel()
     {
         if (radialWheel is null || Engine is null) return;
-        radialWheel.OpenAtCursor(cmd =>
+        var front = Front.Current() ?? (Engine.LastApp != 0 ? Front.Of(Engine.LastApp) : null);
+        var state = new RadialLiveState(
+            SubtitlesActive: AudioHub?.SubtitlesActive == true,
+            MeetingActive: AudioHub?.MeetingActive == true,
+            MicLive: ContinuousActive || LiveStreamActive,
+            MuteOthersActive: MutingOthers,
+            BrowserVisible: Browser?.IsVisibleToUser == true,
+            WorkflowRecording: Engine.Recorder?.IsRecording == true,
+            ActiveWindowTitle: front?.Title);
+
+        radialWheel.ShowAtCursor(cmd =>
         {
             switch (cmd)
             {
                 case "snip": OpenSnipLasso(); break;
                 case "translate": _ = TranslateFrontWindowAsync(null, Settings.Language == "uk" ? "uk" : "en"); break;
+                case "directive": OpenAsk(); break;
+                case "undo": UndoLastAction(); break;
                 case "meeting": ToggleMeetingNotes(); break;
                 case "subtitles": ToggleSubtitles(); break;
                 case "clipboard": Engine.Handle("list my clipboard history"); break;
                 case "timeline": OpenSettingsTab(4); break;
                 case "browser": ToggleInvisibleBrowser(); break;
-                case "directive": OpenAsk(); break;
+                case "workflow": ToggleWorkflowRecording(); break;
+                case "mute_others": ToggleMuteOtherApps(); break;
+                case "copy_ocr": CopyActiveWindowOcrAsync(); break;
             }
-        });
+        }, front?.Exe, state);
     }
 
     private async Task<string> HandleTranslateToolAsync(string action, string args, CancellationToken ct)
@@ -989,7 +1431,40 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             else if ((!Settings.TelegramRemoteEnabled || !Secrets.Has(TelegramRemoteBridge.TokenSecretKey)) && TelegramBridge.Running)
                 TelegramBridge.Stop();
         }
+        SyncTailscaleServe();
         window?.Refresh();
+    }
+
+    private void SyncTailscaleServe()
+    {
+        var wantHttps = Settings.RemoteWebEnabled && Settings.TailscaleHttpsEnabled;
+        if (wantHttps)
+        {
+            var port = Settings.RemoteWebPort;
+            if ((!tailscaleServeActive || tailscaleServePort != port) && StarkIntercom.IsTailscaleInstalled())
+            {
+                tailscaleServeActive = true;
+                tailscaleServePort = port;
+                _ = Task.Run(async () =>
+                {
+                    try { await StarkIntercom.EnableTailscaleServeAsync(port).ConfigureAwait(false); }
+                    catch (Exception ex) { Log("tailscale serve sync", ex); }
+                });
+            }
+        }
+        else if (tailscaleServeActive)
+        {
+            tailscaleServeActive = false;
+            tailscaleServePort = 0;
+            if (StarkIntercom.IsTailscaleInstalled())
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await StarkIntercom.DisableTailscaleServeAsync().ConfigureAwait(false); }
+                    catch (Exception ex) { Log("tailscale serve disable", ex); }
+                });
+            }
+        }
     }
 
     private byte[]? CaptureRemoteScreenshotJpeg()
@@ -1010,6 +1485,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (Browser is null) return;
         if (Browser.IsVisibleToUser) Browser.HideWindow();
         else Browser.ShowWindow();
+        UpdateTray();
         window?.Refresh();
     }
 
@@ -1248,6 +1724,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         ask?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         widgetOverlay?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         subtitleOverlay?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+        radialWheel?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+        snipOverlay?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         if (annotations is not null) annotations.AnimationsEnabled = Settings.UiAnimations;
     }
 
@@ -1834,6 +2312,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     public void Dispose()
     {
+        SystemActions.AppFeatureHandler = null;
         Input.ReleaseAllHeld();
         RestoreAudio();
         SpeechSetup.Changed -= OnSpeechSetupChanged;

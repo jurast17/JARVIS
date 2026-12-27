@@ -54,20 +54,69 @@ internal readonly record struct HologramPalette(
 
     public static Color Alpha(Color c, double a) =>
         Color.FromArgb((byte)Math.Clamp((int)Math.Round(a * 255), 0, 255), c.R, c.G, c.B);
+
+    internal static SolidColorBrush FrozenBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
+    internal static Pen FrozenPen(Brush brush, double thickness, bool roundCaps = false, DashStyle? dash = null)
+    {
+        var p = new Pen(brush, thickness);
+        if (roundCaps)
+        {
+            p.StartLineCap = PenLineCap.Round;
+            p.EndLineCap = PenLineCap.Round;
+            p.LineJoin = PenLineJoin.Round;
+        }
+        if (dash is not null) p.DashStyle = dash;
+        p.Freeze();
+        return p;
+    }
 }
 
 /// <summary>
 /// Tony Stark's multi-ring holographic J.A.R.V.I.S. AI core.
 /// Draws precision rotating telemetry arcs, counter-rotating gyroscope ring, orbital micro-nodes,
-/// a 24-ray audio-reactive radial corona, and a breathing plasma nucleus.
+/// a 24-ray audio-reactive radial corona, and a breathing plasma nucleus with zero per-frame allocations.
 /// </summary>
 internal sealed class HologramOrb : FrameworkElement
 {
     private const int RayCount = 24;
     private const int TickCount = 24;
+    private const int EnergyBuckets = 16;
+    private const int AngleSteps = 720; // 0.5° step table — sub-pixel smooth, shared process-wide
+
+    private static readonly RotateTransform[] SharedRotations = BuildRotations();
+    private static readonly DashStyle InnerDash = BuildInnerDash();
+    private static readonly (double Cos, double Sin)[] RayDirs = BuildDirections(RayCount, -90.0);
+    private static readonly (double Cos, double Sin)[] NodeDirs = BuildDirections(3, 0.0);
+
+    private sealed class OrbRenderCache
+    {
+        public required HologramMode Mode { get; init; }
+        public required string ThemeId { get; init; }
+        public required int WidthKey { get; init; }
+        public required int HeightKey { get; init; }
+        public required TranslateTransform CenterTranslate { get; init; }
+        public required RadialGradientBrush[] HaloBrushes { get; init; }
+        public required Pen[] OuterPens { get; init; }
+        public required Pen TickPen { get; init; }
+        public required Pen[] InnerPens { get; init; }
+        public required SolidColorBrush NodeBrush { get; init; }
+        public required Pen[] RayPens { get; init; }
+        public required Pen[] RayHotPens { get; init; }
+        public required RadialGradientBrush CoreGrad { get; init; }
+        public required Pen[] SpecularRingPens { get; init; }
+        public required StreamGeometry OuterArcsGeometry { get; init; }
+        public required StreamGeometry? TicksGeometry { get; init; }
+    }
 
     private readonly double[] smoothBands = new double[RayCount];
     private readonly DispatcherTimer? selfTimer;
+    private OrbRenderCache? renderCache;
     private HologramMode mode = HologramMode.Idle;
     private string themeId = "stark";
     private bool animationsEnabled = true;
@@ -105,10 +154,13 @@ internal sealed class HologramOrb : FrameworkElement
 
     public void SetState(HologramMode nextMode, string nextTheme, bool nextAnimations)
     {
-        var changed = mode != nextMode || themeId != nextTheme || animationsEnabled != nextAnimations;
+        var normalizedTheme = string.IsNullOrWhiteSpace(nextTheme) ? "stark" : nextTheme;
+        var paletteChanged = mode != nextMode || !string.Equals(themeId, normalizedTheme, StringComparison.Ordinal);
+        var changed = paletteChanged || animationsEnabled != nextAnimations;
         mode = nextMode;
-        themeId = string.IsNullOrWhiteSpace(nextTheme) ? "stark" : nextTheme;
+        themeId = normalizedTheme;
         animationsEnabled = nextAnimations;
+        if (paletteChanged) renderCache = null;
         if (!animationsEnabled)
         {
             liveLevel = 0;
@@ -213,97 +265,148 @@ internal sealed class HologramOrb : FrameworkElement
 
     protected override void OnRender(DrawingContext dc)
     {
-        var size = Math.Min(ActualWidth, ActualHeight);
+        var w = ActualWidth;
+        var h = ActualHeight;
+        var size = Math.Min(w, h);
         if (size < 10) return;
 
-        var cx = ActualWidth * 0.5;
-        var cy = ActualHeight * 0.5;
-        var center = new Point(cx, cy);
+        var cache = EnsureRenderCache(w, h, size);
         var r = size * 0.46;
-        var pal = HologramPalette.For(themeId, mode);
         var breathe = animationsEnabled ? 0.5 + 0.5 * Math.Sin(phase * (mode == HologramMode.Idle ? 1.8 : 4.2)) : 0.6;
         var energy = Math.Clamp(liveLevel + (mode == HologramMode.Idle ? 0.05 * breathe : 0.14 * breathe), 0, 1);
+        var eb = Math.Clamp((int)Math.Round(energy * (EnergyBuckets - 1)), 0, EnergyBuckets - 1);
+
+        dc.PushTransform(cache.CenterTranslate);
 
         // 1. Soft radial bloom halo (expands smoothly with speech energy)
         var haloR = r * (1.05 + energy * 0.28);
-        var haloBrush = new RadialGradientBrush(
-            HologramPalette.Alpha(pal.Glow, 0.34 + energy * 0.36),
-            HologramPalette.Alpha(pal.Glow, 0.0));
-        dc.DrawEllipse(haloBrush, null, center, haloR, haloR);
+        dc.DrawEllipse(cache.HaloBrushes[eb], null, default, haloR, haloR);
 
-        // 2. Outer rotating segmented telemetry ring + micro ticks
-        var outerPen = new Pen(new SolidColorBrush(HologramPalette.Alpha(pal.Primary, 0.55 + energy * 0.30)), Math.Max(1.0, size * 0.025))
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round,
-        };
-        for (int s = 0; s < 3; s++)
-        {
-            var a0 = outerAngle + s * 120.0;
-            DrawArc(dc, outerPen, center, r * 0.96, a0, a0 + 78.0);
-        }
+        // 2. Outer rotating segmented telemetry ring + micro ticks (cached frozen geometries)
+        dc.PushTransform(SharedRotations[AngleIndex(outerAngle)]);
+        dc.DrawGeometry(null, cache.OuterPens[eb], cache.OuterArcsGeometry);
+        dc.Pop();
 
-        if (size >= 28)
+        if (cache.TicksGeometry is not null)
         {
-            var tickPen = new Pen(new SolidColorBrush(HologramPalette.Alpha(pal.Primary, 0.42)), Math.Max(0.7, size * 0.015));
-            for (int i = 0; i < TickCount; i++)
-            {
-                var rad = (outerAngle * 0.35 + i * (360.0 / TickCount)) * Math.PI / 180.0;
-                var major = i % 3 == 0;
-                var rIn = r * (major ? 0.80 : 0.84);
-                var rOut = r * 0.91;
-                dc.DrawLine(tickPen,
-                    new Point(cx + Math.Cos(rad) * rIn, cy + Math.Sin(rad) * rIn),
-                    new Point(cx + Math.Cos(rad) * rOut, cy + Math.Sin(rad) * rOut));
-            }
+            dc.PushTransform(SharedRotations[AngleIndex(outerAngle * 0.35)]);
+            dc.DrawGeometry(null, cache.TickPen, cache.TicksGeometry);
+            dc.Pop();
         }
 
         // 3. Counter-rotating inner dashed gyroscope ring + 3 orbital nodes
-        var innerPen = new Pen(new SolidColorBrush(HologramPalette.Alpha(pal.Secondary, 0.58 + energy * 0.30)), Math.Max(0.9, size * 0.022))
-        {
-            DashStyle = new DashStyle(new[] { 3.5, 2.5 }, 0),
-        };
         var innerR = r * 0.72;
-        dc.PushTransform(new RotateTransform(innerAngle, cx, cy));
-        dc.DrawEllipse(null, innerPen, center, innerR, innerR);
-        var nodeBrush = new SolidColorBrush(HologramPalette.Alpha(pal.Hot, 0.90));
-        for (int k = 0; k < 3; k++)
+        var nodeR = Math.Max(1.3, size * 0.028);
+        dc.PushTransform(SharedRotations[AngleIndex(innerAngle)]);
+        dc.DrawEllipse(null, cache.InnerPens[eb], default, innerR, innerR);
+        for (int k = 0; k < NodeDirs.Length; k++)
         {
-            var rad = k * 2.0 * Math.PI / 3.0;
-            dc.DrawEllipse(nodeBrush, null,
-                new Point(cx + Math.Cos(rad) * innerR, cy + Math.Sin(rad) * innerR),
-                Math.Max(1.3, size * 0.028),
-                Math.Max(1.3, size * 0.028));
+            var (cos, sin) = NodeDirs[k];
+            dc.DrawEllipse(cache.NodeBrush, null, new Point(cos * innerR, sin * innerR), nodeR, nodeR);
         }
         dc.Pop();
 
         // 4. 24-ray audio-reactive radial corona (Tony Stark vocal core petals)
         var rayBase = r * 0.39;
+        var rayInner = rayBase - 1.2;
         var rayMax = r * 0.34;
-        var rayPen = new Pen(new SolidColorBrush(HologramPalette.Alpha(pal.Primary, 0.72 + energy * 0.25)), Math.Max(1.0, size * 0.024))
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round,
-        };
-        var rayHotPen = new Pen(new SolidColorBrush(HologramPalette.Alpha(pal.Hot, 0.55 + energy * 0.40)), Math.Max(0.7, size * 0.013))
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round,
-        };
+        var rayPen = cache.RayPens[eb];
+        var rayHotPen = cache.RayHotPens[eb];
+        var drawHot = size >= 30;
         for (int i = 0; i < RayCount; i++)
         {
             var val = animationsEnabled ? smoothBands[i] : 0.14;
-            var ang = (i * (360.0 / RayCount) - 90.0) * Math.PI / 180.0;
+            var (cos, sin) = RayDirs[i];
             var len = rayBase + val * rayMax;
-            var p0 = new Point(cx + Math.Cos(ang) * (rayBase - 1.2), cy + Math.Sin(ang) * (rayBase - 1.2));
-            var p1 = new Point(cx + Math.Cos(ang) * len, cy + Math.Sin(ang) * len);
+            var p0 = new Point(cos * rayInner, sin * rayInner);
+            var p1 = new Point(cos * len, sin * len);
             dc.DrawLine(rayPen, p0, p1);
-            if (val > 0.38 && size >= 30)
+            if (drawHot && val > 0.38)
                 dc.DrawLine(rayHotPen, p0, p1);
         }
 
-        // 5. Living plasma nucleus
+        // 5. Living plasma nucleus + specular containment ring
         var coreR = r * (0.28 + energy * 0.11);
+        dc.DrawEllipse(cache.CoreGrad, null, default, coreR, coreR);
+        dc.DrawEllipse(null, cache.SpecularRingPens[eb], default, r * 0.38, r * 0.38);
+
+        dc.Pop();
+    }
+
+    private OrbRenderCache EnsureRenderCache(double w, double h, double size)
+    {
+        int wk = (int)Math.Round(w * 2.0);
+        int hk = (int)Math.Round(h * 2.0);
+        if (renderCache is { } existing
+            && existing.Mode == mode
+            && string.Equals(existing.ThemeId, themeId, StringComparison.Ordinal)
+            && existing.WidthKey == wk
+            && existing.HeightKey == hk)
+        {
+            return existing;
+        }
+
+        var pal = HologramPalette.For(themeId, mode);
+        var r = size * 0.46;
+
+        var centerTranslate = new TranslateTransform(w * 0.5, h * 0.5);
+        centerTranslate.Freeze();
+
+        var haloBrushes = new RadialGradientBrush[EnergyBuckets];
+        var outerPens = new Pen[EnergyBuckets];
+        var innerPens = new Pen[EnergyBuckets];
+        var rayPens = new Pen[EnergyBuckets];
+        var rayHotPens = new Pen[EnergyBuckets];
+        var specPens = new Pen[EnergyBuckets];
+
+        var outerThickness = Math.Max(1.0, size * 0.025);
+        var innerThickness = Math.Max(0.9, size * 0.022);
+        var rayThickness = Math.Max(1.0, size * 0.024);
+        var rayHotThickness = Math.Max(0.7, size * 0.013);
+        var specThickness = Math.Max(0.8, size * 0.016);
+
+        for (int b = 0; b < EnergyBuckets; b++)
+        {
+            var e = b / (double)(EnergyBuckets - 1);
+
+            var halo = new RadialGradientBrush(
+                HologramPalette.Alpha(pal.Glow, 0.34 + e * 0.36),
+                HologramPalette.Alpha(pal.Glow, 0.0));
+            halo.Freeze();
+            haloBrushes[b] = halo;
+
+            outerPens[b] = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Primary, 0.55 + e * 0.30)),
+                outerThickness,
+                roundCaps: true);
+
+            innerPens[b] = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Secondary, 0.58 + e * 0.30)),
+                innerThickness,
+                roundCaps: false,
+                dash: InnerDash);
+
+            rayPens[b] = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Primary, 0.72 + e * 0.25)),
+                rayThickness,
+                roundCaps: true);
+
+            rayHotPens[b] = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Hot, 0.55 + e * 0.40)),
+                rayHotThickness,
+                roundCaps: true);
+
+            specPens[b] = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Hot, 0.50 + e * 0.45)),
+                specThickness);
+        }
+
+        var tickPen = HologramPalette.FrozenPen(
+            HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Primary, 0.42)),
+            Math.Max(0.7, size * 0.015));
+
+        var nodeBrush = HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Hot, 0.90));
+
         var coreGrad = new RadialGradientBrush
         {
             GradientOrigin = new Point(0.42, 0.38),
@@ -315,41 +418,139 @@ internal sealed class HologramOrb : FrameworkElement
         coreGrad.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Hot, 0.92), 0.35));
         coreGrad.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.85), 0.72));
         coreGrad.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.10), 1.0));
-        dc.DrawEllipse(coreGrad, null, center, coreR, coreR);
+        coreGrad.Freeze();
 
-        // Specular containment ring around nucleus
-        dc.DrawEllipse(null, new Pen(new SolidColorBrush(HologramPalette.Alpha(pal.Hot, 0.50 + energy * 0.45)), Math.Max(0.8, size * 0.016)),
-            center, r * 0.38, r * 0.38);
+        var outerArcs = BuildOuterArcsGeometry(r * 0.96);
+        var ticksGeom = size >= 28 ? BuildTicksGeometry(r) : null;
+
+        renderCache = new OrbRenderCache
+        {
+            Mode = mode,
+            ThemeId = themeId,
+            WidthKey = wk,
+            HeightKey = hk,
+            CenterTranslate = centerTranslate,
+            HaloBrushes = haloBrushes,
+            OuterPens = outerPens,
+            TickPen = tickPen,
+            InnerPens = innerPens,
+            NodeBrush = nodeBrush,
+            RayPens = rayPens,
+            RayHotPens = rayHotPens,
+            CoreGrad = coreGrad,
+            SpecularRingPens = specPens,
+            OuterArcsGeometry = outerArcs,
+            TicksGeometry = ticksGeom,
+        };
+        return renderCache;
     }
 
-    private static void DrawArc(DrawingContext dc, Pen pen, Point center, double radius, double startDeg, double endDeg)
+    private static StreamGeometry BuildOuterArcsGeometry(double radius)
     {
-        var s = startDeg * Math.PI / 180.0;
-        var e = endDeg * Math.PI / 180.0;
-        var p0 = new Point(center.X + Math.Cos(s) * radius, center.Y + Math.Sin(s) * radius);
-        var p1 = new Point(center.X + Math.Cos(e) * radius, center.Y + Math.Sin(e) * radius);
-        var large = (endDeg - startDeg) > 180.0;
-
         var geom = new StreamGeometry();
         using (var ctx = geom.Open())
         {
-            ctx.BeginFigure(p0, isFilled: false, isClosed: false);
-            ctx.ArcTo(p1, new Size(radius, radius), 0, large, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: false);
+            var arcSize = new Size(radius, radius);
+            for (int s = 0; s < 3; s++)
+            {
+                var startRad = (s * 120.0) * Math.PI / 180.0;
+                var endRad = (s * 120.0 + 78.0) * Math.PI / 180.0;
+                var p0 = new Point(Math.Cos(startRad) * radius, Math.Sin(startRad) * radius);
+                var p1 = new Point(Math.Cos(endRad) * radius, Math.Sin(endRad) * radius);
+                ctx.BeginFigure(p0, isFilled: false, isClosed: false);
+                ctx.ArcTo(p1, arcSize, 0, isLargeArc: false, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: false);
+            }
         }
         geom.Freeze();
-        dc.DrawGeometry(null, pen, geom);
+        return geom;
+    }
+
+    private static StreamGeometry BuildTicksGeometry(double r)
+    {
+        var geom = new StreamGeometry();
+        using (var ctx = geom.Open())
+        {
+            for (int i = 0; i < TickCount; i++)
+            {
+                var rad = (i * (360.0 / TickCount)) * Math.PI / 180.0;
+                var cos = Math.Cos(rad);
+                var sin = Math.Sin(rad);
+                var rIn = r * (i % 3 == 0 ? 0.80 : 0.84);
+                var rOut = r * 0.91;
+                ctx.BeginFigure(new Point(cos * rIn, sin * rIn), isFilled: false, isClosed: false);
+                ctx.LineTo(new Point(cos * rOut, sin * rOut), isStroked: true, isSmoothJoin: false);
+            }
+        }
+        geom.Freeze();
+        return geom;
+    }
+
+    private static RotateTransform[] BuildRotations()
+    {
+        var arr = new RotateTransform[AngleSteps];
+        for (int i = 0; i < AngleSteps; i++)
+        {
+            var rt = new RotateTransform(i * (360.0 / AngleSteps));
+            rt.Freeze();
+            arr[i] = rt;
+        }
+        return arr;
+    }
+
+    private static DashStyle BuildInnerDash()
+    {
+        var ds = new DashStyle(new[] { 3.5, 2.5 }, 0);
+        ds.Freeze();
+        return ds;
+    }
+
+    private static (double Cos, double Sin)[] BuildDirections(int count, double offsetDeg)
+    {
+        var arr = new (double, double)[count];
+        for (int i = 0; i < count; i++)
+        {
+            var rad = (i * (360.0 / count) + offsetDeg) * Math.PI / 180.0;
+            arr[i] = (Math.Cos(rad), Math.Sin(rad));
+        }
+        return arr;
+    }
+
+    private static int AngleIndex(double deg)
+    {
+        var norm = deg % 360.0;
+        if (norm < 0) norm += 360.0;
+        var idx = (int)Math.Round(norm * (AngleSteps / 360.0));
+        return idx >= AngleSteps ? 0 : idx;
     }
 }
 
 /// <summary>
 /// Interactive holographic vocal spectrum &amp; glowing dual-phase waveform ribbon.
-/// Renders 28 symmetrical mirrored capsule bars with peak-hold sparks + smooth wave ribbon.
+/// Renders 28 symmetrical mirrored capsule bars with peak-hold sparks + smooth wave ribbon
+/// using pre-frozen quantized brushes and pens (zero per-frame Brush/Pen allocation).
 /// </summary>
 internal sealed class VoiceWaveCanvas : FrameworkElement
 {
     private const int BarCount = 28;
+    private const int LevelBuckets = 16;
+
+    private static readonly SolidColorBrush SparkBrush =
+        HologramPalette.FrozenBrush(HologramPalette.Alpha(Colors.White, 0.78));
+
+    private sealed class WaveRenderCache
+    {
+        public required HologramMode Mode { get; init; }
+        public required string ThemeId { get; init; }
+        public required Pen[] HorizonPens { get; init; }
+        public required SolidColorBrush[] BarBrushes { get; init; }
+        public required SolidColorBrush HotBrush { get; init; }
+        public required Pen PrimaryRibbonPen { get; init; }
+        public required Pen SecondaryRibbonPen { get; init; }
+    }
+
     private readonly double[] bars = new double[BarCount];
     private readonly double[] peaks = new double[BarCount];
+    private WaveRenderCache? renderCache;
     private HologramMode mode = HologramMode.Idle;
     private string themeId = "stark";
     private bool animationsEnabled = true;
@@ -364,10 +565,13 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
 
     public void SetState(HologramMode nextMode, string nextTheme, bool nextAnimations)
     {
-        var changed = mode != nextMode || themeId != nextTheme || animationsEnabled != nextAnimations;
+        var normalizedTheme = string.IsNullOrWhiteSpace(nextTheme) ? "stark" : nextTheme;
+        var paletteChanged = mode != nextMode || !string.Equals(themeId, normalizedTheme, StringComparison.Ordinal);
+        var changed = paletteChanged || animationsEnabled != nextAnimations;
         mode = nextMode;
-        themeId = string.IsNullOrWhiteSpace(nextTheme) ? "stark" : nextTheme;
+        themeId = normalizedTheme;
         animationsEnabled = nextAnimations;
+        if (paletteChanged) renderCache = null;
         if (!animationsEnabled)
         {
             liveLevel = 0;
@@ -433,30 +637,20 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
         var h = ActualHeight;
         if (w < 40 || h < 8) return;
 
+        var cache = EnsureRenderCache();
         var midY = h * 0.5;
         var maxHalf = h * 0.44;
-        var pal = HologramPalette.For(themeId, mode);
+        var lb = Math.Clamp((int)Math.Round(liveLevel * (LevelBuckets - 1)), 0, LevelBuckets - 1);
 
         // Glowing holographic horizon baseline
-        var horizonBrush = new LinearGradientBrush
-        {
-            StartPoint = new Point(0, 0),
-            EndPoint = new Point(1, 0),
-        };
-        horizonBrush.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.0), 0.0));
-        horizonBrush.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.40), 0.2));
-        horizonBrush.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Hot, 0.55 + liveLevel * 0.35), 0.5));
-        horizonBrush.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.40), 0.8));
-        horizonBrush.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.0), 1.0));
-        dc.DrawLine(new Pen(horizonBrush, 1.0), new Point(0, midY), new Point(w, midY));
+        dc.DrawLine(cache.HorizonPens[lb], new Point(0, midY), new Point(w, midY));
 
         // 28 symmetrical mirrored capsule bars + hot peak sparks
         var step = w / BarCount;
         var barW = Math.Max(2.0, step * 0.46);
         var coreW = Math.Max(1.0, barW * 0.42);
-        var barBrush = new SolidColorBrush(HologramPalette.Alpha(pal.Primary, 0.55 + liveLevel * 0.35));
-        var hotBrush = new SolidColorBrush(HologramPalette.Alpha(pal.Hot, 0.82));
-        var sparkBrush = new SolidColorBrush(HologramPalette.Alpha(Colors.White, 0.78));
+        var barBrush = cache.BarBrushes[lb];
+        var hotBrush = cache.HotBrush;
 
         for (int i = 0; i < BarCount; i++)
         {
@@ -477,24 +671,76 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
             {
                 var pyTop = midY - peaks[i] * maxHalf - 1.5;
                 var pyBot = midY + peaks[i] * maxHalf + 1.5;
-                dc.DrawEllipse(sparkBrush, null, new Point(cx, Math.Max(1.5, pyTop)), 1.2, 1.2);
-                dc.DrawEllipse(sparkBrush, null, new Point(cx, Math.Min(h - 1.5, pyBot)), 1.2, 1.2);
+                dc.DrawEllipse(SparkBrush, null, new Point(cx, Math.Max(1.5, pyTop)), 1.2, 1.2);
+                dc.DrawEllipse(SparkBrush, null, new Point(cx, Math.Min(h - 1.5, pyBot)), 1.2, 1.2);
             }
         }
 
-        // Smooth glowing harmonic wave ribbon across the bars
+        // Smooth glowing harmonic wave ribbon across the bars (using pre-frozen pens)
         var ribbonAmp = animationsEnabled
             ? (mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveSkyDive
                 ? maxHalf * (0.20 + liveLevel * 0.72)
                 : mode is HologramMode.Thinking or HologramMode.Acting ? maxHalf * 0.42 : maxHalf * 0.15)
             : maxHalf * 0.10;
 
-        DrawWaveRibbon(dc, w, midY, ribbonAmp, phase, 2.2, pal.Secondary, 1.4, 0.75);
+        DrawWaveRibbon(dc, w, midY, ribbonAmp, phase, 2.2, cache.PrimaryRibbonPen);
         if (mode is HologramMode.Speaking or HologramMode.LiveSkyDive)
-            DrawWaveRibbon(dc, w, midY, ribbonAmp * 0.72, -phase * 1.25 + 1.1, 3.1, pal.Hot, 1.0, 0.60);
+            DrawWaveRibbon(dc, w, midY, ribbonAmp * 0.72, -phase * 1.25 + 1.1, 3.1, cache.SecondaryRibbonPen);
     }
 
-    private static void DrawWaveRibbon(DrawingContext dc, double w, double midY, double amp, double ph, double freq, Color color, double thickness, double alpha)
+    private WaveRenderCache EnsureRenderCache()
+    {
+        if (renderCache is { } existing
+            && existing.Mode == mode
+            && string.Equals(existing.ThemeId, themeId, StringComparison.Ordinal))
+        {
+            return existing;
+        }
+
+        var pal = HologramPalette.For(themeId, mode);
+        var horizonPens = new Pen[LevelBuckets];
+        var barBrushes = new SolidColorBrush[LevelBuckets];
+
+        for (int b = 0; b < LevelBuckets; b++)
+        {
+            var lvl = b / (double)(LevelBuckets - 1);
+
+            var hb = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(1, 0),
+            };
+            hb.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.0), 0.0));
+            hb.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.40), 0.2));
+            hb.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Hot, 0.55 + lvl * 0.35), 0.5));
+            hb.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.40), 0.8));
+            hb.GradientStops.Add(new GradientStop(HologramPalette.Alpha(pal.Primary, 0.0), 1.0));
+            hb.Freeze();
+            horizonPens[b] = HologramPalette.FrozenPen(hb, 1.0);
+
+            barBrushes[b] = HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Primary, 0.55 + lvl * 0.35));
+        }
+
+        renderCache = new WaveRenderCache
+        {
+            Mode = mode,
+            ThemeId = themeId,
+            HorizonPens = horizonPens,
+            BarBrushes = barBrushes,
+            HotBrush = HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Hot, 0.82)),
+            PrimaryRibbonPen = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Secondary, 0.75)),
+                1.4,
+                roundCaps: true),
+            SecondaryRibbonPen = HologramPalette.FrozenPen(
+                HologramPalette.FrozenBrush(HologramPalette.Alpha(pal.Hot, 0.60)),
+                1.0,
+                roundCaps: true),
+        };
+        return renderCache;
+    }
+
+    private static void DrawWaveRibbon(DrawingContext dc, double w, double midY, double amp, double ph, double freq, Pen pen)
     {
         const int segs = 40;
         var geom = new StreamGeometry();
@@ -511,27 +757,43 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
             }
         }
         geom.Freeze();
-        var pen = new Pen(new SolidColorBrush(HologramPalette.Alpha(color, alpha)), thickness)
-        {
-            StartLineCap = PenLineCap.Round,
-            EndLineCap = PenLineCap.Round,
-        };
         dc.DrawGeometry(null, pen, geom);
     }
 }
 
-/// <summary>Border subclass that draws crisp Tony Stark L-shaped corner reticles and a top specular rim with zero extra visual-tree nesting.</summary>
+/// <summary>
+/// Border subclass that draws crisp Tony Stark contour-matched L-shaped corner reticles
+/// (seamlessly wrapping rounded borders with zero sharp corner protrusion) and a top specular rim.
+/// </summary>
 internal sealed class HudGlassCard : Border
 {
     private double reticleLength = 10;
     private Color reticleColor = Color.FromRgb(0x1A, 0xEB, 0xFF);
     private double reticleAlpha = 0.70;
 
+    private Pen? cachedSpecPen;
+    private Pen? cachedReticlePen;
+    private Pen? cachedReticleCorePen;
+    private Color cachedColor;
+    private double cachedAlpha = -1;
+
+    private StreamGeometry? cachedReticleGeom;
+    private double cachedW = -1, cachedH = -1, cachedLen = -1;
+    private CornerRadius cachedRadius;
+
     public void SetReticleStyle(Color color, double alpha = 0.70, double length = 10)
     {
+        var clampedAlpha = Math.Clamp(alpha, 0.0, 1.0);
+        var clampedLen = Math.Clamp(length, 0.0, 48.0);
+        if (reticleColor == color
+            && Math.Abs(reticleAlpha - clampedAlpha) < 0.001
+            && Math.Abs(reticleLength - clampedLen) < 0.01)
+        {
+            return;
+        }
         reticleColor = color;
-        reticleAlpha = alpha;
-        reticleLength = length;
+        reticleAlpha = clampedAlpha;
+        reticleLength = clampedLen;
         InvalidateVisual();
     }
 
@@ -542,14 +804,164 @@ internal sealed class HudGlassCard : Border
         var h = ActualHeight;
         if (w < 32 || h < 24) return;
 
-        // Top specular liquid-glass highlight hairline
+        EnsurePens();
+
+        // Top specular liquid-glass highlight hairline cleanly inset inside the rounded top corners
+        var specLeft = Math.Max(12.0, CornerRadius.TopLeft + 2.0);
+        var specRight = w - Math.Max(12.0, CornerRadius.TopRight + 2.0);
+        if (specRight > specLeft + 8.0 && cachedSpecPen is not null)
+            dc.DrawLine(cachedSpecPen, new Point(specLeft, 0.8), new Point(specRight, 0.8));
+
+        // Contour-matched Stark L-shaped corner reticles hugging the card's CornerRadius
+        if (reticleLength > 0.5 && reticleAlpha > 0.01 && cachedReticlePen is not null)
+        {
+            var geom = EnsureReticleGeometry(w, h);
+            dc.DrawGeometry(null, cachedReticlePen, geom);
+            if (cachedReticleCorePen is not null)
+                dc.DrawGeometry(null, cachedReticleCorePen, geom);
+        }
+    }
+
+    private void EnsurePens()
+    {
+        if (cachedSpecPen is not null
+            && cachedColor == reticleColor
+            && Math.Abs(cachedAlpha - reticleAlpha) < 0.001)
+        {
+            return;
+        }
+
+        cachedColor = reticleColor;
+        cachedAlpha = reticleAlpha;
+
         var spec = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
         spec.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0xE6, 0xFD, 0xFF), 0.0));
         spec.GradientStops.Add(new GradientStop(HologramPalette.Alpha(reticleColor, 0.55), 0.25));
         spec.GradientStops.Add(new GradientStop(Color.FromArgb(0x99, 0xFF, 0xFF, 0xFF), 0.50));
         spec.GradientStops.Add(new GradientStop(HologramPalette.Alpha(reticleColor, 0.55), 0.75));
         spec.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0xE6, 0xFD, 0xFF), 1.0));
-        dc.DrawLine(new Pen(spec, 1.0), new Point(12, 0.8), new Point(w - 12, 0.8));
+        spec.Freeze();
+        cachedSpecPen = HologramPalette.FrozenPen(spec, 1.0);
+
+        cachedReticlePen = HologramPalette.FrozenPen(
+            HologramPalette.FrozenBrush(HologramPalette.Alpha(reticleColor, reticleAlpha)),
+            1.55,
+            roundCaps: true);
+
+        cachedReticleCorePen = HologramPalette.FrozenPen(
+            HologramPalette.FrozenBrush(HologramPalette.Alpha(Colors.White, reticleAlpha * 0.42)),
+            0.65,
+            roundCaps: true);
+    }
+
+    private StreamGeometry EnsureReticleGeometry(double w, double h)
+    {
+        var rad = CornerRadius;
+        if (cachedReticleGeom is not null
+            && Math.Abs(cachedW - w) < 0.25
+            && Math.Abs(cachedH - h) < 0.25
+            && Math.Abs(cachedLen - reticleLength) < 0.05
+            && cachedRadius == rad)
+        {
+            return cachedReticleGeom;
+        }
+
+        cachedW = w;
+        cachedH = h;
+        cachedLen = reticleLength;
+        cachedRadius = rad;
+
+        const double inset = 0.85;
+        var innerW = Math.Max(4.0, w - inset * 2.0);
+        var innerH = Math.Max(4.0, h - inset * 2.0);
+        var maxR = Math.Min(innerW, innerH) * 0.42;
+
+        double CornerR(double raw) => Math.Clamp(Math.Max(0.0, raw - inset * 0.6), 0.0, maxR);
+        double Wing(double cr, double span) => Math.Clamp(reticleLength * 0.72, 2.0, Math.Max(2.0, span * 0.34 - cr));
+
+        var rTL = CornerR(rad.TopLeft);
+        var rTR = CornerR(rad.TopRight);
+        var rBR = CornerR(rad.BottomRight);
+        var rBL = CornerR(rad.BottomLeft);
+
+        var geom = new StreamGeometry();
+        using (var ctx = geom.Open())
+        {
+            // Top-Left corner bracket
+            {
+                var wx = Wing(rTL, innerW);
+                var wy = Wing(rTL, innerH);
+                ctx.BeginFigure(new Point(inset, inset + rTL + wy), isFilled: false, isClosed: false);
+                if (rTL > 0.5)
+                {
+                    ctx.LineTo(new Point(inset, inset + rTL), isStroked: true, isSmoothJoin: true);
+                    ctx.ArcTo(new Point(inset + rTL, inset), new Size(rTL, rTL), 0, false, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: true);
+                }
+                else
+                {
+                    ctx.LineTo(new Point(inset, inset), isStroked: true, isSmoothJoin: true);
+                }
+                ctx.LineTo(new Point(inset + rTL + wx, inset), isStroked: true, isSmoothJoin: true);
+            }
+
+            // Top-Right corner bracket
+            {
+                var wx = Wing(rTR, innerW);
+                var wy = Wing(rTR, innerH);
+                var rx = w - inset;
+                ctx.BeginFigure(new Point(rx - rTR - wx, inset), isFilled: false, isClosed: false);
+                if (rTR > 0.5)
+                {
+                    ctx.LineTo(new Point(rx - rTR, inset), isStroked: true, isSmoothJoin: true);
+                    ctx.ArcTo(new Point(rx, inset + rTR), new Size(rTR, rTR), 0, false, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: true);
+                }
+                else
+                {
+                    ctx.LineTo(new Point(rx, inset), isStroked: true, isSmoothJoin: true);
+                }
+                ctx.LineTo(new Point(rx, inset + rTR + wy), isStroked: true, isSmoothJoin: true);
+            }
+
+            // Bottom-Right corner bracket
+            {
+                var wx = Wing(rBR, innerW);
+                var wy = Wing(rBR, innerH);
+                var rx = w - inset;
+                var by = h - inset;
+                ctx.BeginFigure(new Point(rx, by - rBR - wy), isFilled: false, isClosed: false);
+                if (rBR > 0.5)
+                {
+                    ctx.LineTo(new Point(rx, by - rBR), isStroked: true, isSmoothJoin: true);
+                    ctx.ArcTo(new Point(rx - rBR, by), new Size(rBR, rBR), 0, false, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: true);
+                }
+                else
+                {
+                    ctx.LineTo(new Point(rx, by), isStroked: true, isSmoothJoin: true);
+                }
+                ctx.LineTo(new Point(rx - rBR - wx, by), isStroked: true, isSmoothJoin: true);
+            }
+
+            // Bottom-Left corner bracket
+            {
+                var wx = Wing(rBL, innerW);
+                var wy = Wing(rBL, innerH);
+                var by = h - inset;
+                ctx.BeginFigure(new Point(inset + rBL + wx, by), isFilled: false, isClosed: false);
+                if (rBL > 0.5)
+                {
+                    ctx.LineTo(new Point(inset + rBL, by), isStroked: true, isSmoothJoin: true);
+                    ctx.ArcTo(new Point(inset, by - rBL), new Size(rBL, rBL), 0, false, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: true);
+                }
+                else
+                {
+                    ctx.LineTo(new Point(inset, by), isStroked: true, isSmoothJoin: true);
+                }
+                ctx.LineTo(new Point(inset, by - rBL - wy), isStroked: true, isSmoothJoin: true);
+            }
+        }
+        geom.Freeze();
+        cachedReticleGeom = geom;
+        return geom;
     }
 }
 

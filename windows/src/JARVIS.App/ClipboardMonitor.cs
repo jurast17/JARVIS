@@ -32,6 +32,9 @@ internal sealed class ClipboardMonitor
     public int Count => ring.Count;
     public event Action? Changed;
 
+    public IReadOnlyList<string> RecentPreviews(int max = 6) =>
+        ring.List(Math.Clamp(max, 1, 30)).Select(e => e.Preview).ToList();
+
     public ClipboardMonitor(Settings settings, Dispatcher ui)
     {
         this.settings = settings;

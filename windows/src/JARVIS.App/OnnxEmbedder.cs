@@ -224,15 +224,15 @@ internal sealed class OnnxEmbedder : IEmbeddingProvider, IDisposable
             if (IsReady) return true;
 
             LastError = null;
-            if (!TryLoadOrtApi())
-                return false;
-
             var modelPath = FindModelFile(modelDir);
             if (modelPath is null)
             {
                 LastError = $"Embedding model not installed in {modelDir}";
                 return false;
             }
+
+            if (!TryLoadOrtApi())
+                return false;
 
             try
             {
@@ -594,16 +594,19 @@ internal sealed class OnnxEmbedder : IEmbeddingProvider, IDisposable
         {
             if (dllHandle == 0)
             {
+                // CRITICAL: NEVER pass bare "onnxruntime.dll" to NativeLibrary.TryLoad!
+                // Windows 11 24H2+ ships an older C:\Windows\System32\onnxruntime.dll (1.17) which
+                // would poison the process DLL table and crash sherpa-onnx-c-api.dll (0xC0000005).
+                // Always resolve explicitly from the app-bundled directory / runtimes/<rid>/native.
                 var rid = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "win-arm64" : "win-x64";
                 var candidates = new[]
                 {
-                    "onnxruntime.dll",
                     Path.Combine(AppContext.BaseDirectory, "onnxruntime.dll"),
                     Path.Combine(AppContext.BaseDirectory, "runtimes", rid, "native", "onnxruntime.dll"),
                 };
                 foreach (var c in candidates)
                 {
-                    if (NativeLibrary.TryLoad(c, out dllHandle))
+                    if (File.Exists(c) && NativeLibrary.TryLoad(c, out dllHandle))
                     {
                         ownsDllHandle = true;
                         break;

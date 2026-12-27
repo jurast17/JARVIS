@@ -60,8 +60,8 @@ internal sealed class Settings
     [JsonPropertyName("liveAlertsMode")] public string LiveAlertsMode { get; set; } = "messages";
     /// <summary>True: show the draggable Liquid-Glass desktop HUD status widget.</summary>
     [JsonPropertyName("showHudWidget")] public bool ShowHudWidget { get; set; } = false;
-    [JsonPropertyName("widgetX")] public double WidgetX { get; set; } = -1;
-    [JsonPropertyName("widgetY")] public double WidgetY { get; set; } = -1;
+    [JsonPropertyName("widgetX")] public double WidgetX { get; set; } = double.NaN;
+    [JsonPropertyName("widgetY")] public double WidgetY { get; set; } = double.NaN;
     /// <summary>True: launch JARVIS automatically when Windows starts.</summary>
     [JsonPropertyName("bootWithPc")] public bool BootWithPc { get; set; } = false;
     /// <summary>True: keep mic in quiet low-noise Standby listening for "Hey Jarvis" / "Привіт Джарвіс".</summary>
@@ -102,10 +102,20 @@ internal sealed class Settings
     [JsonPropertyName("timelineRetention")] public string TimelineRetention { get; set; } = "24h";
     /// <summary>Live floating subtitle translation mode: "off", "to_uk", or "to_en".</summary>
     [JsonPropertyName("subtitleTranslate")] public string SubtitleTranslate { get; set; } = "off";
+    /// <summary>Persisted floating subtitle bar horizontal position (null = default center-bottom; supports negative multi-monitor DIPs).</summary>
+    [JsonPropertyName("subtitleLeft")] public double? SubtitleLeft { get; set; }
+    /// <summary>Persisted floating subtitle bar vertical position (null = default center-bottom; supports negative multi-monitor DIPs).</summary>
+    [JsonPropertyName("subtitleTop")] public double? SubtitleTop { get; set; }
+    /// <summary>True: floating live subtitles stay click-through (mouse passes through to videos/games).</summary>
+    [JsonPropertyName("subtitleClickThrough")] public bool SubtitleClickThrough { get; set; } = false;
     /// <summary>Opt-in LAN/Tailscale Stark Mobile Web PWA companion server. Off by default.</summary>
     [JsonPropertyName("remoteWebEnabled")] public bool RemoteWebEnabled { get; set; } = false;
     /// <summary>Port for the Stark Mobile Web PWA companion server.</summary>
     [JsonPropertyName("remoteWebPort")] public int RemoteWebPort { get; set; } = 8787;
+    /// <summary>True: expose Stark Mobile Companion over Tailscale Serve HTTPS for live 2-way Stark Intercom phone calls.</summary>
+    [JsonPropertyName("tailscaleHttpsEnabled")] public bool TailscaleHttpsEnabled { get; set; } = false;
+    /// <summary>True: use local bilingual EN&lt;-&gt;UA ONNX semantic embeddings for memory, timeline, and PC knowledge search.</summary>
+    [JsonPropertyName("semanticSearchEnabled")] public bool SemanticSearchEnabled { get; set; } = true;
     /// <summary>Opt-in Telegram Bot remote control bridge (token stored in DPAPI). Off by default.</summary>
     [JsonPropertyName("telegramRemoteEnabled")] public bool TelegramRemoteEnabled { get; set; } = false;
     /// <summary>Single authorized Telegram owner Chat ID (0 = unpaired).</summary>
@@ -132,7 +142,11 @@ internal sealed class Settings
     public static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "JARVIS");
     public static string LocalFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JARVIS");
     private static string File => Path.Combine(Folder, "settings.json");
-    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        WriteIndented = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+    };
 
     [JsonIgnore] public string HotkeyName => Desktop.Talk(Hotkey).Name;
 
@@ -150,6 +164,9 @@ internal sealed class Settings
                 if (!Desktop.RadialCombos.Any(c => c.Id == s.RadialHotkey)) s.RadialHotkey = Desktop.RadialCombos[0].Id;
                 if (s.TimelineRetention is not ("24h" or "72h" or "7d")) s.TimelineRetention = "24h";
                 if (s.SubtitleTranslate is not ("off" or "to_uk" or "to_en")) s.SubtitleTranslate = "off";
+                if (s.SubtitleLeft is { } sl && !double.IsFinite(sl)) s.SubtitleLeft = null;
+                if (s.SubtitleTop is { } st && !double.IsFinite(st)) s.SubtitleTop = null;
+                if (s.WidgetX == -1 && s.WidgetY == -1) { s.WidgetX = double.NaN; s.WidgetY = double.NaN; }
                 s.RemoteWebPort = Math.Clamp(s.RemoteWebPort, 1024, 65535);
                 if (s.Engine is not ("parakeet-v3" or "parakeet" or "whisper")) s.Engine = "parakeet-v3";
                 if (s.Speech is not ("base.en" or "small.en" or "base" or "small")) s.Speech = "base";

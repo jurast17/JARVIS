@@ -2,6 +2,7 @@ using System.Collections;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using JARVIS.Core;
 using Windows.Media.Control;
 
 namespace JARVIS.App;
@@ -18,6 +19,20 @@ internal static class SystemActions
     private const uint SWP_NOZORDER = 0x0004;
     private const int BrightnessStep = 15;
     private const int ClipboardMaxChars = 120;
+    private static bool sysinfoWarmed;
+
+    /// <summary>
+    /// Hook wired by <c>Program.cs</c> to execute v3.0/v4.0 instant 0-LLM app commands
+    /// (<c>snip</c>, <c>radial</c>, <c>translate_screen</c>, <c>subtitles_*</c>, <c>meeting_*</c>,
+    /// <c>undo_jarvis</c>, <c>browser_*</c>, <c>workflow_*</c>) cleanly in one switch block.
+    /// </summary>
+    public static Action<string>? OnAppFeatureCommand { get; set; }
+
+    /// <summary>
+    /// Optional richer handler <c>(command, isUkrainian) =&gt; spokenConfirmation</c> that takes precedence
+    /// over <see cref="OnAppFeatureCommand"/> when it returns a non-null confirmation string.
+    /// </summary>
+    public static Func<string, bool, string?>? AppFeatureHandler { get; set; }
 
     // ---- Private Win32 / DDC-CI P/Invokes (kept local so Native.cs is untouched) ------------------------------
 
@@ -46,37 +61,6 @@ internal static class SystemActions
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
         public string szPhysicalMonitorDescription;
     }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SYSTEM_POWER_STATUS
-    {
-        public byte ACLineStatus;
-        public byte BatteryFlag;
-        public byte BatteryLifePercent;
-        public byte SystemStatusFlag;
-        public uint BatteryLifeTime;
-        public uint BatteryFullLifeTime;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MEMORYSTATUSEX
-    {
-        public uint dwLength;
-        public uint dwMemoryLoad;
-        public ulong ullTotalPhys;
-        public ulong ullAvailPhys;
-        public ulong ullTotalPageFile;
-        public ulong ullAvailPageFile;
-        public ulong ullTotalVirtual;
-        public ulong ullAvailVirtual;
-        public ulong ullAvailExtendedVirtual;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
     // ---- Public Entry Points -----------------------------------------------------------------------------------
 
@@ -116,10 +100,55 @@ internal static class SystemActions
             case "unmute others":
                 return uk ? "Звук інших програм повернено." : "Other apps unmuted.";
             default:
+                if (Router.IsAppFeatureCommand(command))
+                    return RunAppFeatureCommand(command, uk);
                 if (command.StartsWith("brightness ", StringComparison.Ordinal) && int.TryParse(command[11..], out var pct))
                     return AdjustBrightness(0, Math.Clamp(pct, 0, 100), uk, lastAppHwnd);
                 return null;
         }
+    }
+
+    private static string RunAppFeatureCommand(string command, bool uk)
+    {
+        if (AppFeatureHandler is { } rich)
+        {
+            try
+            {
+                var custom = rich(command, uk);
+                if (!string.IsNullOrWhiteSpace(custom)) return custom;
+            }
+            catch (Exception e) { Native.Log("sys-feature-handler", e); }
+        }
+
+        if (OnAppFeatureCommand is { } hook)
+        {
+            try { hook(command); }
+            catch (Exception e) { Native.Log("sys-feature-hook", e); }
+        }
+        else if (command == "undo_jarvis")
+        {
+            return UndoBridge.Revert().Summary;
+        }
+
+        return command switch
+        {
+            "snip" => uk ? "Відкриваю виділення області." : "Opening Snip and Ask.",
+            "radial" => uk ? "Відкриваю радіальне меню." : "Opening radial command wheel.",
+            "translate_screen" => uk ? "Перекладаю екран." : "Translating screen.",
+            "subtitles_toggle" => uk ? "Перемикаю живі субтитри." : "Toggling live subtitles.",
+            "subtitles_on" => uk ? "Живі субтитри увімкнено." : "Live subtitles enabled.",
+            "subtitles_off" => uk ? "Живі субтитри вимкнено." : "Live subtitles disabled.",
+            "meeting_start" => uk ? "Починаю запис зустрічі." : "Started meeting notes.",
+            "meeting_stop" => uk ? "Зупиняю запис зустрічі." : "Stopped meeting notes.",
+            "meeting_export" => uk ? "Експортую нотатки зустрічі." : "Exporting meeting notes.",
+            "meeting_toggle" => uk ? "Перемикаю запис зустрічі." : "Toggling meeting notes.",
+            "undo_jarvis" => uk ? "Скасовую останню дію Джарвіса." : "Reverting last JARVIS action.",
+            "browser_show" => uk ? "Показую браузер Джарвіса." : "Showing JARVIS browser.",
+            "browser_hide" => uk ? "Ховаю браузер Джарвіса." : "Hiding JARVIS browser.",
+            "workflow_record" => uk ? "Записую сценарій ваших дій." : "Recording workflow.",
+            "workflow_stop" => uk ? "Зупиняю запис сценарію." : "Stopped workflow recording.",
+            _ => uk ? "Команду виконано." : "Command executed.",
+        };
     }
 
     /// <summary>
@@ -481,52 +510,61 @@ internal static class SystemActions
         return false;
     }
 
-    // ---- System Status (0ms Win32 RAM + Power) -----------------------------------------------------------------
+    // ---- System Status (Live CPU + RAM + Disk Free + Battery via SystemDiagnosticsBridge) ---------------------
 
     private static string GetSystemStatus(bool uk)
     {
-        var parts = new List<string>(2);
-
-        var mem = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
-        if (GlobalMemoryStatusEx(ref mem) && mem.ullTotalPhys > 0)
+        var snap = SystemDiagnosticsBridge.TakeSnapshot();
+        if (!sysinfoWarmed)
         {
-            var totalGb = mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
-            var usedGb = (mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
-            parts.Add(uk
-                ? $"Оперативна пам'ять {mem.dwMemoryLoad}% ({usedGb:F1} із {totalGb:F1} ГБ)"
-                : $"RAM usage is {mem.dwMemoryLoad}% ({usedGb:F1} of {totalGb:F1} GB)");
+            sysinfoWarmed = true;
+            if (snap.CpuPercent == 0)
+            {
+                Thread.Sleep(60);
+                snap = SystemDiagnosticsBridge.TakeSnapshot();
+            }
         }
 
-        if (GetSystemPowerStatus(out var pwr))
+        var parts = new List<string>(4)
         {
-            var noBattery = (pwr.BatteryFlag & 128) != 0 || pwr.BatteryLifePercent == 255;
-            if (noBattery)
+            uk ? $"Процесор {snap.CpuPercent:0}%" : $"CPU {snap.CpuPercent:0}%",
+        };
+
+        if (snap.RamTotalGb > 0)
+        {
+            parts.Add(uk
+                ? $"оперативна пам'ять {snap.RamPercent:0}% ({snap.RamUsedGb:F1} із {snap.RamTotalGb:F1} ГБ)"
+                : $"RAM {snap.RamPercent:0}% ({snap.RamUsedGb:F1} of {snap.RamTotalGb:F1} GB)");
+        }
+
+        if (snap.DiskTotalGb > 0)
+        {
+            parts.Add(uk
+                ? $"диск {snap.SystemDrive} вільно {snap.DiskFreeGb:F0} із {snap.DiskTotalGb:F0} ГБ"
+                : $"disk {snap.SystemDrive} {snap.DiskFreeGb:F0} GB free of {snap.DiskTotalGb:F0} GB");
+        }
+
+        if (snap.BatteryPercent is { } bat)
+        {
+            if (uk)
             {
-                if (pwr.ACLineStatus == 1)
-                    parts.Add(uk ? "живлення від мережі" : "on AC power");
-                else
-                    parts.Add(uk ? "батарея відсутня" : "no battery detected");
+                var state = snap.OnAcPower == true ? ", від мережі" : "";
+                parts.Add($"батарея {bat}%{state}");
             }
             else
             {
-                var pct = Math.Clamp((int)pwr.BatteryLifePercent, 0, 100);
-                var charging = (pwr.BatteryFlag & 8) != 0;
-                var plugged = pwr.ACLineStatus == 1;
-                if (uk)
-                {
-                    var state = charging ? ", заряджається" : plugged ? ", від мережі" : "";
-                    parts.Add($"батарея {pct}%{state}");
-                }
-                else
-                {
-                    var state = charging ? ", charging" : plugged ? ", plugged in" : "";
-                    parts.Add($"battery {pct}%{state}");
-                }
+                var state = snap.OnAcPower == true ? ", plugged in" : "";
+                parts.Add($"battery {bat}%{state}");
             }
         }
-
-        if (parts.Count == 0)
-            return uk ? "Не вдалося отримати стан системи." : "Could not read system status.";
+        else if (snap.OnAcPower == true)
+        {
+            parts.Add(uk ? "живлення від мережі" : "on AC power");
+        }
+        else
+        {
+            parts.Add(uk ? "батарея відсутня" : "no battery detected");
+        }
 
         return string.Join(", ", parts) + ".";
     }

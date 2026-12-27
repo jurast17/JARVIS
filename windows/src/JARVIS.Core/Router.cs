@@ -35,6 +35,29 @@ public sealed class Router
     private static bool Tasky(string s) =>
         Hit(s, @"(?i)\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]");
 
+    private static readonly HashSet<string> AppFeatureCommands = new(StringComparer.Ordinal)
+    {
+        "snip",
+        "radial",
+        "translate_screen",
+        "subtitles_toggle",
+        "subtitles_on",
+        "subtitles_off",
+        "meeting_start",
+        "meeting_stop",
+        "meeting_export",
+        "meeting_toggle",
+        "undo_jarvis",
+        "browser_show",
+        "browser_hide",
+        "workflow_record",
+        "workflow_stop",
+    };
+
+    /// <summary>Returns true when <paramref name="command"/> is a canonical v3.0/v4.0 instant 0-LLM app command.</summary>
+    public static bool IsAppFeatureCommand(string? command) =>
+        !string.IsNullOrEmpty(command) && AppFeatureCommands.Contains(command);
+
     // Mac original: cmd shortcuts. Windows uses ctrl, and redo is ctrl+y.
     private static readonly Dictionary<string, string[]> Fixed = new()
     {

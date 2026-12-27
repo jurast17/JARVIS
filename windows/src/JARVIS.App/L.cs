@@ -1,15 +1,27 @@
+using JARVIS.Core;
+
 namespace JARVIS.App;
 
 /// <summary>
 /// Instant English / Ukrainian UI localization helper.
-/// Keeps every label, button, tab, tray item, and status toast bilingual with zero resource-file overhead.
+/// Keeps every label, button, tab, tray item, and status toast bilingual with zero resource-file overhead,
+/// backed by <see cref="Localization"/> so Core and App always stay in sync.
 /// </summary>
 internal static class L
 {
-    public static string Lang { get; set; } = "en";
-    public static bool IsUk => string.Equals(Lang, "uk", StringComparison.OrdinalIgnoreCase);
+    public static string Lang
+    {
+        get => Localization.Lang;
+        set => Localization.Lang = value;
+    }
 
-    public static string T(string en, string uk) => IsUk ? uk : en;
+    public static bool IsUk => Localization.IsUk;
+
+    public static string T(string en, string uk) => Localization.Pick(en, uk);
+
+    public static string T(string key) => Localization.T(key);
+
+    public static string Pick(string en, string uk) => Localization.Pick(en, uk);
 
     public static string TransparencyLabel(int pct) => pct switch
     {

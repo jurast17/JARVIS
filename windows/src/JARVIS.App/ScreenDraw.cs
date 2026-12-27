@@ -13,13 +13,15 @@ namespace JARVIS.App;
 
 /// <summary>
 /// Transparent, click-through, capture-excluded overlay for SkyDive-style freehand sketching,
-/// translucent marker highlighting, multi-color shapes, and floating callout notes directly on screen
-/// without opening MS Paint or disturbing the user's apps.
+/// translucent marker highlighting, multi-color shapes, translation pills, and floating callout notes
+/// directly on screen across mixed-DPI multi-monitor desktops via <see cref="DpiSpace"/>.
 /// </summary>
 internal sealed class AnnotationOverlay : Window
 {
     public const int DefaultTtlMs = 90_000;
     private static readonly Color DefaultCyan = Color.FromRgb(0x00, 0xE5, 0xFF);
+    private static readonly Brush TranslationPillBg = HologramPalette.FrozenBrush(Color.FromArgb(0xE8, 0x07, 0x13, 0x22));
+    private static readonly Brush TranslationPillBorder = HologramPalette.FrozenBrush(Color.FromArgb(0xB8, 0x00, 0xE5, 0xFF));
 
     private sealed record Entry(UIElement Element, DateTimeOffset ExpiresAt)
     {
@@ -125,41 +127,46 @@ internal sealed class AnnotationOverlay : Window
 
     private void EnsureVisible()
     {
-        Left = SystemParameters.VirtualScreenLeft;
-        Top = SystemParameters.VirtualScreenTop;
-        Width = Math.Max(1, SystemParameters.VirtualScreenWidth);
-        Height = Math.Max(1, SystemParameters.VirtualScreenHeight);
-        if (!IsVisible) Show();
-        if (hwnd != 0) SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = Math.Max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        int vh = Math.Max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+        if (!IsVisible)
+        {
+            var dipBounds = DpiSpace.PhysicalRectToDip(vx, vy, vw, vh);
+            Left = dipBounds.X;
+            Top = dipBounds.Y;
+            Width = Math.Max(1, dipBounds.Width);
+            Height = Math.Max(1, dipBounds.Height);
+            Show();
+        }
+        if (hwnd == 0) hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != 0) SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE);
         if (!timer.IsEnabled) timer.Start();
     }
 
-    private (double Mx, double My) DeviceToDipScale()
+    private (double Width, double Height) CanvasBounds()
     {
-        var source = PresentationSource.FromVisual(this);
-        if (source?.CompositionTarget is { } ct)
-            return (ct.TransformFromDevice.M11, ct.TransformFromDevice.M22);
-        try
-        {
-            var pt = new POINT { X = (int)Math.Round(Left), Y = (int)Math.Round(Top) };
-            var mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-            if (GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, out var dx, out var dy) == 0 && dx > 0 && dy > 0)
-                return (96.0 / dx, 96.0 / dy);
-        }
-        catch { }
-        return (1.0, 1.0);
+        var w = canvas.ActualWidth > 1 ? canvas.ActualWidth : (ActualWidth > 1 ? ActualWidth : Math.Max(1, Width));
+        var h = canvas.ActualHeight > 1 ? canvas.ActualHeight : (ActualHeight > 1 ? ActualHeight : Math.Max(1, Height));
+        return (w, h);
     }
 
     private Point ToDip(double physX, double physY)
     {
-        var source = PresentationSource.FromVisual(this);
-        if (source?.CompositionTarget is { } ct)
+        try
         {
-            var pt = ct.TransformFromDevice.Transform(new Point(physX, physY));
-            return new Point(pt.X - Left, pt.Y - Top);
+            if (PresentationSource.FromVisual(canvas) is not null)
+                return canvas.PointFromScreen(new Point(physX, physY));
         }
-        var (mx, my) = DeviceToDipScale();
-        return new Point(physX * mx - Left, physY * my - Top);
+        catch { }
+
+        var dipPt = DpiSpace.PhysicalToDip(physX, physY);
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        var origin = DpiSpace.PhysicalToDip(vx, vy);
+        return new Point(dipPt.X - origin.X, dipPt.Y - origin.Y);
     }
 
     /// <summary>
@@ -238,6 +245,7 @@ internal sealed class AnnotationOverlay : Window
         {
             EnsureVisible();
             var pt = ToDip(physicalPos.X, physicalPos.Y);
+            var (cw, ch) = CanvasBounds();
             var col = ParseColor(colorName, DefaultCyan);
             var accentBrush = new SolidColorBrush(col);
             accentBrush.Freeze();
@@ -270,8 +278,8 @@ internal sealed class AnnotationOverlay : Window
                 },
             };
 
-            var clampedX = Math.Clamp(pt.X, 6, Math.Max(6, Width - 220));
-            var clampedY = Math.Clamp(pt.Y, 6, Math.Max(6, Height - 60));
+            var clampedX = Math.Clamp(pt.X, 6, Math.Max(6, cw - 220));
+            var clampedY = Math.Clamp(pt.Y, 6, Math.Max(6, ch - 60));
             Canvas.SetLeft(card, clampedX);
             Canvas.SetTop(card, clampedY);
             AddEntry(card, ttlMs);
@@ -284,9 +292,10 @@ internal sealed class AnnotationOverlay : Window
         {
             EnsureVisible();
             var tl = ToDip(physicalRect.MinX, physicalRect.MinY);
-            var (sx, sy) = DeviceToDipScale();
-            var w = Math.Max(12, physicalRect.Width * sx);
-            var h = Math.Max(12, physicalRect.Height * sy);
+            var br = ToDip(physicalRect.MaxX, physicalRect.MaxY);
+            var dipRect = DpiSpace.PhysicalRectToDip(physicalRect);
+            var w = Math.Max(12, br.X > tl.X ? br.X - tl.X : dipRect.Width);
+            var h = Math.Max(12, br.Y > tl.Y ? br.Y - tl.Y : dipRect.Height);
             var col = ParseColor(colorName, DefaultCyan);
             var strokeBrush = new SolidColorBrush(col);
             strokeBrush.Freeze();
@@ -396,8 +405,8 @@ internal sealed class AnnotationOverlay : Window
         {
             EnsureVisible();
             var c = ToDip(center.X, center.Y);
-            var (sx, _) = DeviceToDipScale();
-            var r = Math.Max(14, radiusPx * sx);
+            var (sx, _) = DpiSpace.GetScaleForVisual(canvas);
+            var r = Math.Max(14, radiusPx / Math.Max(0.1, sx));
             var hasCustomColor = !string.IsNullOrWhiteSpace(colorName);
             var col = ParseColor(colorName, DefaultCyan);
             var strokeBrush = new SolidColorBrush(col);
@@ -455,26 +464,32 @@ internal sealed class AnnotationOverlay : Window
         });
     }
 
-    /// <summary>Renders a sleek translucent Liquid-Glass translated text pill directly over an OCR bounding box.</summary>
+    /// <summary>
+    /// Renders a sleek translucent Liquid-Glass translated text pill directly over an OCR bounding box.
+    /// Uses <see cref="DpiSpace.PhysicalRectToDip(RectD)"/> and local canvas projection so pills align
+    /// pixel-accurately across mixed-DPI multi-monitor setups (including negative left/top monitors).
+    /// </summary>
     public void AddTranslationPill(RectD physRect, string translatedText, int ttlMs = 35_000)
     {
         if (string.IsNullOrWhiteSpace(translatedText)) return;
         Dispatcher.BeginInvoke(() =>
         {
             EnsureVisible();
-            var (mx, my) = DeviceToDipScale();
-            var x = (physRect.X - SystemParameters.VirtualScreenLeft) * mx;
-            var y = (physRect.Y - SystemParameters.VirtualScreenTop) * my;
-            var w = Math.Max(40, physRect.Width * mx);
+            var dipRect = DpiSpace.PhysicalRectToDip(physRect);
+            var tl = ToDip(physRect.MinX, physRect.MinY);
+            var br = ToDip(physRect.MaxX, physRect.MaxY);
+            var w = Math.Max(40, br.X > tl.X ? br.X - tl.X : dipRect.Width);
+            var (cw, ch) = CanvasBounds();
 
+            var maxW = Math.Clamp(Math.Max(w + 60, 260), 120, Math.Max(120, cw - 12));
             var pill = new Border
             {
-                Background = new SolidColorBrush(Color.FromArgb(0xE8, 0x07, 0x13, 0x22)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(0xB8, 0x00, 0xE5, 0xFF)),
+                Background = TranslationPillBg,
+                BorderBrush = TranslationPillBorder,
                 BorderThickness = new Thickness(0.9),
                 CornerRadius = new CornerRadius(5),
                 Padding = new Thickness(5, 2, 5, 2),
-                MaxWidth = Math.Max(w + 60, 260),
+                MaxWidth = maxW,
                 Effect = InkContrastShadow(),
                 Child = new TextBlock
                 {
@@ -486,8 +501,8 @@ internal sealed class AnnotationOverlay : Window
                     TextWrapping = TextWrapping.Wrap,
                 },
             };
-            Canvas.SetLeft(pill, Math.Max(4, x - 3));
-            Canvas.SetTop(pill, Math.Max(4, y - 2));
+            Canvas.SetLeft(pill, Math.Clamp(tl.X - 3, 4, Math.Max(4, cw - 64)));
+            Canvas.SetTop(pill, Math.Clamp(tl.Y - 2, 4, Math.Max(4, ch - 28)));
             AddEntry(pill, ttlMs);
         });
     }

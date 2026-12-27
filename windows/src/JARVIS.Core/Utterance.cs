@@ -13,7 +13,7 @@ public static class Utterance
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex TailRx = new(
-        @"(?i)(?:[\s,]+(?:please|for me|right now|now|real quick|thanks|thank you|if you can|okay|ok|jarvis|будь ласка|зараз|дякую|окей|ок|джарвіс|джарвісе))*[\s.!?]*$",
+        @"(?i)(?:[\s,]+(?:please|for me|right now|now|real quick|thanks|thank you|if you can|okay|ok|(?<!\b(?:undo|revert)\s+)jarvis|будь ласка|зараз|дякую|окей|ок|джарвіс|джарвісе))*[\s.!?]*$",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private const string Sound = @"(?:the |my )?(?:volume|sound|audio)";
@@ -47,7 +47,7 @@ public static class Utterance
         (Rx(@"^(?:(?:snap|tile|move)(?: (?:the |this )?window)?(?: to(?: the)?)? right|(?:перемісти |прикріпи )?вікно (?:праворуч|вправо))$"), "tile right"),
         (Rx(@"^(?:maximize(?: (?:the |this )?window)?|розгорни(?: це)? вікно)$"), "tile max"),
         (Rx(@"^(?:minimize(?: (?:the |this )?window)?|згорни(?: це)? вікно)$"), "tile min"),
-        (Rx(@"^(?:battery(?: (?:level|status|percentage|life))?|how much battery(?: is left| do i have)?|check(?: the| my)? battery|system (?:status|info)|ram(?: usage)?|memory usage|батарея|рівень (?:заряду|батареї)|скільки (?:заряду|батареї)|заряд батареї|стан системи|використання пам'яті|оперативна пам'ять)$"), "sysinfo"),
+        (Rx(@"^(?:battery(?: (?:level|status|percentage|life))?|how much battery(?: is left| do i have)?|check(?: the| my)? battery|system (?:status|info)|ram(?: usage)?|memory usage|cpu(?: usage)?|disk(?: space| usage| free)?|батарея|рівень (?:заряду|батареї)|скільки (?:заряду|батареї)|заряд батареї|стан системи|використання пам'яті|оперативна пам'ять|завантаження процесора|вільне місце на диску)$"), "sysinfo"),
         (Rx(@"^(?:what(?:'s| is) in (?:my |the )?clipboard|read(?: my| the)? clipboard|show(?: my| the)? clipboard|що в буфері(?: обміну)?|прочитай буфер(?: обміну)?)$"), "clipboard"),
         (Rx(@"^(?:repeat(?: (?:that|the last answer|last answer|what you said))?|say that again|what did you say|повтори(?: останню відповідь| відповідь| це)?|що ти сказав)$"), "repeat answer"),
         (Rx(@"^(?:copy(?: (?:that|the))?(?: last)? answer|copy what you said|скопіюй(?: останню)? відповідь)$"), "copy answer"),
@@ -57,6 +57,23 @@ public static class Utterance
         (Rx(@"^(?:dark mode(?: on)?|(?:enable|turn on|switch to|use|go to) (?:the )?dark mode|темна тема|(?:увімкни|ввімкни) темну тему)$"), "dark mode on"),
         (Rx(@"^(?:light mode(?: on)?|dark mode off|(?:disable|turn off) (?:the )?dark mode|(?:enable|turn on|switch to|use|go to) (?:the )?light mode|світла тема|(?:увімкни|ввімкни) світлу тему)$"), "dark mode off"),
         (Rx(@"^toggle (?:the )?(?:dark mode|light mode|appearance|theme)$"), "toggle dark mode"),
+
+        // v3.0 / v4.0 instant 0-LLM EN + Ukrainian feature commands (<20 ms, zero cloud call)
+        (Rx(@"^(?:snip(?: (?:the |my )?screen| and ask| & ask| region| area)?|screen snip|take a snip|зроби сніп|сніп(?: екрана| екрану)?|виріж екран|виділи область)$"), "snip"),
+        (Rx(@"^(?:(?:open |show )?(?:the )?(?:radial(?: (?:menu|wheel))?|command wheel)|(?:відкрий |покажи )?(?:радіальне меню|колесо команд))$"), "radial"),
+        (Rx(@"^(?:translate (?:this |the )?(?:screen|window|page)|translate this|переклади (?:цей )?(?:екран|вікно)|переклади це)$"), "translate_screen"),
+        (Rx(@"^(?:(?:turn on|enable|show|start) (?:the )?(?:live )?subtitles|(?:live )?subtitles on|(?:увімкни|ввімкни|покажи) (?:живі )?субтитри)$"), "subtitles_on"),
+        (Rx(@"^(?:(?:turn off|disable|hide|stop) (?:the )?(?:live )?subtitles|(?:live )?subtitles off|(?:вимкни|сховай|прибери) (?:живі )?субтитри)$"), "subtitles_off"),
+        (Rx(@"^(?:(?:toggle )?(?:live )?subtitles|(?:перемкни )?(?:живі )?субтитри)$"), "subtitles_toggle"),
+        (Rx(@"^(?:(?:start|begin|record) (?:a |the )?meeting(?: notes)?|start recording (?:the )?meeting|(?:почни|розпочни|запиши|записуй) (?:мітинг|зустріч|нотатки зустрічі))$"), "meeting_start"),
+        (Rx(@"^(?:(?:stop|end|finish) (?:the )?meeting(?: notes)?|stop recording (?:the )?meeting|(?:зупини|заверши) (?:мітинг|зустріч|запис зустрічі|нотатки зустрічі))$"), "meeting_stop"),
+        (Rx(@"^(?:(?:export|save) (?:the )?meeting(?: notes)?|(?:експорт|експортуй|збережи) (?:мітингу|мітинг|зустрічі|зустріч|нотатки зустрічі))$"), "meeting_export"),
+        (Rx(@"^(?:toggle (?:the )?meeting(?: notes)?|перемкни (?:мітинг|зустріч))$"), "meeting_toggle"),
+        (Rx(@"^(?:undo (?:last )?jarvis(?: action)?|revert (?:the )?(?:last )?(?:jarvis )?action|revert jarvis|(?:скасуй|відміни|відкоти) (?:останню )?(?:дію джарвіса|зміну))$"), "undo_jarvis"),
+        (Rx(@"^(?:(?:show|open) (?:the )?(?:jarvis|autonomous|hidden) browser|(?:покажи|відкрий) (?:браузер джарвіса|автономний браузер))$"), "browser_show"),
+        (Rx(@"^(?:(?:hide|close) (?:the )?(?:jarvis|autonomous|hidden) browser|(?:сховай|приховай|закрий) (?:браузер джарвіса|автономний браузер))$"), "browser_hide"),
+        (Rx(@"^(?:(?:record|start recording) (?:a |the )?(?:workflow|macro)|watch me|watch what i do|learn my actions|(?:запиши|почни запис) (?:сценарій|сценарію)|запам'ятай мої дії|слідкуй за моїми діями)$"), "workflow_record"),
+        (Rx(@"^(?:(?:stop|finish|end) (?:recording )?(?:the )?(?:workflow|macro)(?: recording)?|save (?:the )?workflow|done watching me|(?:зупини|заверши) (?:запис )?(?:сценарію|сценарій)|збережи сценарій)$"), "workflow_stop"),
     };
 
     private static readonly Regex VolumeLevel = Rx(@"^(?:(?:set|put|change|turn) )?(?:the |my )?(?:volume|sound)(?: (?:to|at))? ([0-9]{1,3})(?: ?%| percent)?$|^(?:(?:постав|зроби) )?(?:гучність|звук)(?: на)? ([0-9]{1,3})(?: ?%| відсотків)?$");
