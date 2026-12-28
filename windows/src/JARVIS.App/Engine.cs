@@ -258,6 +258,7 @@ internal sealed class Engine
     private WorkflowRecorder? workflowRecorder;
     private readonly System.Threading.Timer scheduleTimer;
     private readonly NotificationWatcher notifWatcher = new();
+    private readonly GeminiDecisionClient decisionClient = new();
     private readonly List<(string Key, string Value)> pinnedWidgets = new();
     private IReadOnlyList<ConnectorInfo> connectors = Array.Empty<ConnectorInfo>();
     private int connectorsVersion;
@@ -277,6 +278,10 @@ internal sealed class Engine
     public nint LastApp { get; set; }
     /// <summary>Callback allowing JARVIS to inspect/modify its own settings and actions via <c>apptool jarvis</c>.</summary>
     public Func<string, string, CancellationToken, Task<string>>? JarvisAppHandler { get; set; }
+    /// <summary>Optional Google AI Studio API key provider for the gemini-decision-2 sidecar (Watch Mode &amp; Visual Critic).</summary>
+    public Func<string?>? LiveApiKeyProvider { get; set; }
+    /// <summary>Optional monthly spend/call tracker shared with <see cref="LiveStreamHost"/>.</summary>
+    public LiveBudgetStore? LiveBudget { get; set; }
     /// <summary>Live Mission Control tracker for foreground &amp; parallel background workers.</summary>
     private readonly MissionTracker missions = new();
     private const int MaxBackgroundJobs = 3;
@@ -797,6 +802,25 @@ internal sealed class Engine
         if (Interlocked.Exchange(ref watchBusyFlag, 1) != 0) return;
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            if (!isInitial && settings.LiveDecisionSidecar)
+            {
+                var apiKey = LiveApiKeyProvider?.Invoke();
+                if (!string.IsNullOrWhiteSpace(apiKey) && LiveBudget?.CanStart(settings.LiveMonthlyBudgetUsd) != false)
+                {
+                    var dec = await decisionClient.EvaluateWatchChangeAsync(apiKey, pic.Jpeg, goal, watchLastReport, cts.Token).ConfigureAwait(false);
+                    if (dec is not null)
+                    {
+                        LiveBudget?.RecordDecision(dec.InputTokens);
+                        if (dec.Answers.TryGetValue("goal_changed", out var ans) && ans.IsNo(0.35, 0.70))
+                        {
+                            AppLog.Info("watch", $"decision sidecar skipped unchanged frame ({dec.ElapsedMs}ms, p={ans.Noul:F2})");
+                            return;
+                        }
+                    }
+                }
+            }
+
             var req = isInitial
                 ? $"Watch Mode just started on {front.Name}. Goal: \"{goal}\". Briefly state what you currently see relevant to the goal in one short say \"...\" line, then done."
                 : $"Watch Mode detected visual change in {front.Name}. Goal: \"{goal}\". Previous report: \"{watchLastReport ?? "none"}\". The attached picture is a 2x2 temporal filmstrip showing chronological progression: top-left T-1 BEFORE (right before change), top-right T0 CHANGE (moment of change), bottom-left T+1 (~200ms later), bottom-right T+2 (~400ms later). Read the four panels in order to accurately detect motion, hand gestures, finger-count changes, or UI/progress updates. If the state relevant to the goal genuinely changed compared to the previous report, output one short say \"...\" line stating the new state or movement, then done. If nothing relevant changed, output only done.";
@@ -811,7 +835,6 @@ internal sealed class Engine
                 now: DateTimeOffset.Now,
                 language: LanguagePromptHint(goal));
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             string? said = null;
             await foreach (var line in fast.Lines(turn, pic, cts.Token).ConfigureAwait(false))
             {
@@ -1027,6 +1050,7 @@ internal sealed class Engine
         fast?.Stop();
         if (!ReferenceEquals(spare, fast)) spare?.Stop();
         strong?.Stop();
+        try { decisionClient.Dispose(); } catch { }
         screen.Dispose();
     }
 
@@ -3411,6 +3435,26 @@ internal sealed class Engine
                 {
                     criticPasses++;
                     var cleanPic = await Task.Run(() => ScreenLook.Take(shot.Front, whole: false, grid: false, marks: null, highRes: true), token);
+                    if (settings.LiveDecisionSidecar)
+                    {
+                        var apiKey = LiveApiKeyProvider?.Invoke();
+                        if (!string.IsNullOrWhiteSpace(apiKey) && LiveBudget?.CanStart(settings.LiveMonthlyBudgetUsd) != false)
+                        {
+                            var dec = await decisionClient.EvaluateVisualVerificationAsync(apiKey, cleanPic.Jpeg, request, token).ConfigureAwait(false);
+                            if (dec is not null)
+                            {
+                                LiveBudget?.RecordDecision(dec.InputTokens);
+                                var completeOk = dec.Answers.TryGetValue("looks_complete", out var lc) && lc.IsYes(0.85, 0.75);
+                                var noError = dec.Answers.TryGetValue("has_blocking_error", out var be) && be.IsNo(0.15, 0.70);
+                                if (completeOk && noError)
+                                {
+                                    AppLog.Info("critic", $"decision sidecar fast-pass ({dec.ElapsedMs}ms, complete={lc!.Noul:F2}, err={be!.Noul:F2})");
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     j.Picture = j.PendingPicture = cleanPic;
                     j.Looks++;
                     if (agy is not null)

@@ -925,6 +925,13 @@ internal sealed partial class SettingsWindow
             main.Save();
         }));
 
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Decision sidecar (gemini-decision-2 · ~200ms · $0.10/1M in)", "Швидкі рішення (gemini-decision-2 · ~200мс · $0.10/1M вх.)"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        geminiLiveCard.Children.Add(Chips("live-decision-sidecar", new[] { L.T("On (fast gate, watch & critic)", "Увімк. (гейт, монітор, критик)"), L.T("Off", "Вимк.") }, settings.LiveDecisionSidecar ? 0 : 1, i =>
+        {
+            settings.LiveDecisionSidecar = i == 0;
+            main.Save();
+        }));
+
         geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Voice preset", "Голос"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
         var voices = GeminiLiveClient.PresetVoices;
         geminiLiveCard.Children.Add(Chips("live-voice", voices, Math.Max(0, Array.IndexOf(voices, settings.LiveVoice)), i =>
@@ -1020,9 +1027,12 @@ internal sealed partial class SettingsWindow
         var uSnap = main.LiveBudget.Snapshot();
         var totalMin = (int)((uSnap.AudioSeconds + 0.5) / 60);
         var remSec = (int)(uSnap.AudioSeconds % 60);
+        var decCalls = main.LiveBudget.DecisionCalls;
+        var decSuffixEn = decCalls > 0 ? $" · {decCalls} decisions" : "";
+        var decSuffixUk = decCalls > 0 ? $" · {decCalls} рішень" : "";
         liveBudgetText.Text = L.T(
-            $"This month ({uSnap.Month}): {totalMin}m {remSec}s · est. ${uSnap.EstimatedUsd:F2} / ${main.Settings.LiveMonthlyBudgetUsd:F2}",
-            $"Цього місяця ({uSnap.Month}): {totalMin}хв {remSec}с · ~${uSnap.EstimatedUsd:F2} / ${main.Settings.LiveMonthlyBudgetUsd:F2}");
+            $"This month ({uSnap.Month}): {totalMin}m {remSec}s{decSuffixEn} · est. ${uSnap.EstimatedUsd:F2} / ${main.Settings.LiveMonthlyBudgetUsd:F2}",
+            $"Цього місяця ({uSnap.Month}): {totalMin}хв {remSec}с{decSuffixUk} · ~${uSnap.EstimatedUsd:F2} / ${main.Settings.LiveMonthlyBudgetUsd:F2}");
         var uCap = main.LiveStream?.UserCaption ?? "";
         var mCap = main.LiveStream?.ModelCaption ?? "";
         liveCaptionsBox.Visibility = liveActive && (uCap.Length > 0 || mCap.Length > 0) ? Visibility.Visible : Visibility.Collapsed;

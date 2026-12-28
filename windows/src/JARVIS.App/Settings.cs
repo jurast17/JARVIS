@@ -130,6 +130,8 @@ internal sealed class Settings
     [JsonPropertyName("liveVoice")] public string LiveVoice { get; set; } = GeminiLiveClient.DefaultVoice;
     /// <summary>True: send pixel-diff gated 1 FPS screen frames during Gemini Live sessions.</summary>
     [JsonPropertyName("liveVideo")] public bool LiveVideoEnabled { get; set; } = true;
+    /// <summary>True: use optional gemini-decision-2 (~200ms, $0.10/1M in, $0 out) sidecar for Live safety/privacy gating, Watch Mode change filtering, and fast visual verification.</summary>
+    [JsonPropertyName("liveDecisionSidecar")] public bool LiveDecisionSidecar { get; set; } = true;
     /// <summary>Monthly spend cap in USD for optional Gemini Live API sessions.</summary>
     [JsonPropertyName("liveBudgetUsd")] public double LiveMonthlyBudgetUsd { get; set; } = 8.0;
     /// <summary>Auto-stop idle Gemini Live sessions after this many seconds (60..1800).</summary>

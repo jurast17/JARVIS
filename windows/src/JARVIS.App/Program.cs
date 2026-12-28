@@ -330,7 +330,12 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Try("engine", () =>
         {
             SystemActions.AppFeatureHandler = HandleAppFeatureCommand;
-            Engine = new Engine(Settings, Secrets) { Embedder = Settings.SemanticSearchEnabled ? Embedder : null };
+            Engine = new Engine(Settings, Secrets)
+            {
+                Embedder = Settings.SemanticSearchEnabled ? Embedder : null,
+                LiveApiKeyProvider = () => Secrets.GetGeminiLiveKey(),
+                LiveBudget = LiveBudget,
+            };
             Engine.JarvisAppHandler = HandleJarvisAppToolAsync;
             Engine.BrowserHandler = (act, args, ct) => Browser is not null
                 ? Browser.RunToolAsync(act, args, ct)

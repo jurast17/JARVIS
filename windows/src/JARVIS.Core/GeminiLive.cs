@@ -44,6 +44,7 @@ public sealed class LiveBudgetStore
         [JsonPropertyName("audioSeconds")] public double AudioSeconds { get; set; }
         [JsonPropertyName("videoSeconds")] public double VideoSeconds { get; set; }
         [JsonPropertyName("estimatedUsd")] public double EstimatedUsd { get; set; }
+        [JsonPropertyName("decisionCalls")] public int DecisionCalls { get; set; }
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -115,6 +116,29 @@ public sealed class LiveBudgetStore
                 cost = (safeAudio / 60.0) * 0.023 + (safeVideo / 60.0) * 0.015;
             }
             data.EstimatedUsd += cost;
+            if (save) SaveLocked();
+        }
+    }
+
+    public int DecisionCalls
+    {
+        get
+        {
+            lock (gate)
+            {
+                EnsureCurrentMonth(DateTimeOffset.UtcNow);
+                return data.DecisionCalls;
+            }
+        }
+    }
+
+    public void RecordDecision(int inputTokens, bool save = false)
+    {
+        lock (gate)
+        {
+            EnsureCurrentMonth(DateTimeOffset.UtcNow);
+            data.DecisionCalls++;
+            data.EstimatedUsd += (Math.Max(0, inputTokens) / 1_000_000.0) * GeminiDecisionClient.CostPerMillionInputTokensUsd;
             if (save) SaveLocked();
         }
     }

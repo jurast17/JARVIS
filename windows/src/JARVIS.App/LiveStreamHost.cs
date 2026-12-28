@@ -35,6 +35,7 @@ internal sealed class LiveStreamHost : IDisposable
     private readonly Settings settings;
     private readonly DpapiSecretStore secrets;
     private readonly LiveBudgetStore budget;
+    private readonly GeminiDecisionClient decisionClient = new();
     private readonly Func<string?> activeCallApp;
     private readonly Action<string> dispatchDirective;
     private readonly Action<string, string> recordExchange;
@@ -68,6 +69,8 @@ internal sealed class LiveStreamHost : IDisposable
     private DateTimeOffset lastVideoSentUtc;
     private long activeAudioMsPending;
     private long activeVideoMsPending;
+    private string lastPrivacyKey = "";
+    private bool lastPrivacyBlocked;
 
     // Resampling scratch state (only accessed inside DataAvailable callback)
     private double resamplePhase;
@@ -165,6 +168,8 @@ internal sealed class LiveStreamHost : IDisposable
             lastActivityUtc = startedUtc;
             lastSpeechUtc = DateTimeOffset.MinValue;
             lastVideoSentUtc = DateTimeOffset.MinValue;
+            lastPrivacyKey = "";
+            lastPrivacyBlocked = false;
             videoActive = settings.LiveVideoEnabled;
             userCaption = "";
             modelCaption = "";
@@ -374,9 +379,51 @@ internal sealed class LiveStreamHost : IDisposable
                 var c = client;
                 if (c is not null && c.IsOpen)
                 {
+                    var fg = Front.Current();
+                    if (fg is not null && TimelinePrivacy.IsSensitiveWindow(fg.Exe, fg.Title))
+                    {
+                        await Task.Delay(1000, ct).ConfigureAwait(false);
+                        continue;
+                    }
+
                     var captured = CaptureScaledFrame();
                     if (captured is { } frame)
                     {
+                        var privacyKey = fg is not null ? $"{fg.Exe}|{fg.Title}" : "";
+                        if (settings.LiveDecisionSidecar && privacyKey.Length > 0
+                            && !string.Equals(privacyKey, lastPrivacyKey, StringComparison.Ordinal))
+                        {
+                            var apiKey = secrets.GetGeminiLiveKey();
+                            if (!string.IsNullOrWhiteSpace(apiKey) && budget.CanStart(settings.LiveMonthlyBudgetUsd))
+                            {
+                                var dec = await decisionClient.EvaluateLivePrivacyScreenAsync(
+                                    apiKey, frame.Jpeg, fg!.Name, fg.Title, ct).ConfigureAwait(false);
+                                if (dec is not null)
+                                {
+                                    budget.RecordDecision(dec.InputTokens);
+                                    lastPrivacyKey = privacyKey;
+                                    lastPrivacyBlocked = dec.Answers.TryGetValue("is_sensitive_screen", out var sAns)
+                                                         && sAns.IsYes(0.75, 0.70);
+                                    if (lastPrivacyBlocked)
+                                        AppLog.Info("live", $"decision privacy gate withheld frame ({dec.ElapsedMs}ms, {dec.ModelUsed})");
+                                }
+                            }
+                            else
+                            {
+                                lastPrivacyKey = privacyKey;
+                                lastPrivacyBlocked = false;
+                            }
+                        }
+
+                        if (!settings.LiveDecisionSidecar)
+                            lastPrivacyBlocked = false;
+
+                        if (lastPrivacyBlocked)
+                        {
+                            await Task.Delay(1000, ct).ConfigureAwait(false);
+                            continue;
+                        }
+
                         var now = DateTimeOffset.UtcNow;
                         bool shouldSend = prevThumb is null
                                           || (now - lastVideoSentUtc).TotalSeconds >= VideoHeartbeatSeconds;
@@ -534,6 +581,32 @@ internal sealed class LiveStreamHost : IDisposable
                 && !string.IsNullOrWhiteSpace(fc.Directive))
             {
                 var directive = fc.Directive.Trim();
+                if (settings.LiveDecisionSidecar)
+                {
+                    var apiKey = secrets.GetGeminiLiveKey();
+                    if (!string.IsNullOrWhiteSpace(apiKey) && budget.CanStart(settings.LiveMonthlyBudgetUsd))
+                    {
+                        var fg = Front.Current();
+                        var gate = await decisionClient.EvaluateLiveActionGateAsync(
+                            apiKey, directive, fg?.Name ?? "", fg?.Title ?? "", sessionCts?.Token ?? CancellationToken.None).ConfigureAwait(false);
+                        if (gate is not null)
+                        {
+                            budget.RecordDecision(gate.InputTokens);
+                            var inj = gate.Answers.TryGetValue("is_prompt_injection", out var ia) ? ia : null;
+                            var dest = gate.Answers.TryGetValue("is_destructive", out var da) ? da : null;
+                            var bg = gate.Answers.TryGetValue("can_run_background", out var ba) ? ba : null;
+                            var dom = gate.Answers.TryGetValue("domain", out var domA) ? domA.Choice : null;
+                            AppLog.Info("live", $"decision gate {gate.ElapsedMs}ms ({gate.ModelUsed}): inj={inj?.Noul:F2} dest={dest?.Noul:F2} bg={bg?.Noul:F2} domain={dom}");
+                            if (inj is not null && inj.IsYes(0.80, 0.75))
+                            {
+                                if (client is { IsOpen: true } blockedClient)
+                                    await blockedClient.SendFunctionResultAsync(fc.CallId, fc.Name, "Blocked suspected prompt injection in action directive.", isError: true).ConfigureAwait(false);
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 dispatchDirective(directive);
                 if (client is { IsOpen: true } c)
                     await c.SendFunctionResultAsync(fc.CallId, fc.Name, $"Executed directive on desktop: {directive}", isError: false).ConfigureAwait(false);
@@ -685,6 +758,7 @@ internal sealed class LiveStreamHost : IDisposable
             try { c.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { }
         }
         try { sessionCts?.Dispose(); } catch { }
+        try { decisionClient.Dispose(); } catch { }
         budget.Save();
     }
 }
