@@ -566,11 +566,6 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             hooks = new Hooks(ui, Settings.Hotkey);
             hooks.Talk += (down, alone) => { if (down) TalkDown(); else _ = TalkUp(alone); };
             hooks.TalkJoined += TalkJoined;
-            hooks.Touched += escape =>
-            {
-                if (escape) { voiceOut?.Stop(); annotations?.ClearAll(); }
-                Engine.Touched(escape);
-            };
             hooks.Front += hwnd =>
             {
                 Engine.LastApp = hwnd;
@@ -1568,9 +1563,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     /// <summary>Immediately silences JARVIS's spoken reply and halts any running task or pending confirmation.</summary>
     public void StopResponse()
     {
+        Input.OwnerTouched();
+        annotations?.ClearAll();
         if (LiveStreamActive || LiveStreamConnecting)
         {
-            StopLiveStream(L.T("Gemini Live stopped.", "Gemini Live зупинено."));
+            StopLiveStream(L.T("Vision Live stopped.", "Vision Live зупинено."));
             return;
         }
         var wasSpeaking = voiceOut?.IsSpeaking == true || Engine?.Speaking == true;

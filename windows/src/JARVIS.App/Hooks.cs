@@ -66,8 +66,6 @@ internal sealed class Hooks : IDisposable
     public event Action<bool, bool>? Talk;
     /// <summary>Another key went down while the talk key was held: a shortcut such as right Ctrl+C, not talk.</summary>
     public event Action? TalkJoined;
-    /// <summary>A key or click by the owner. True for Escape.</summary>
-    public event Action<bool>? Touched;
     /// <summary>A window of another app came to the front. Shell surfaces such as the taskbar never count.</summary>
     public event Action<nint>? Front;
     /// <summary>The hooks failed to start, or came back. Null means they work.</summary>
@@ -290,7 +288,6 @@ internal sealed class Hooks : IDisposable
             if (holding)
             {
                 if (alone) { alone = false; Post(() => TalkJoined?.Invoke()); }
-                Input.OwnerTouched();
             }
             else if (!IsModifier(k.vkCode) && cachedFgPid != Environment.ProcessId)
             {
@@ -300,9 +297,6 @@ internal sealed class Hooks : IDisposable
                     bool c = modCtrl, a = modAlt, s = modShift;
                     Post(() => RawKey?.Invoke(vk, c, a, s));
                 }
-                Input.OwnerTouched();
-                var escape = k.vkCode == 0x1B;
-                Post(() => Touched?.Invoke(escape));
             }
         }
         return CallNextHookEx(keyboard, code, wParam, lParam);
@@ -323,14 +317,6 @@ internal sealed class Hooks : IDisposable
                     var pt = m.pt;
                     if (RecordingWorkflow && (int)wParam == WM_LBUTTONDOWN)
                         Post(() => RawClick?.Invoke(new PointD(pt.X, pt.Y)));
-
-                    Input.OwnerTouched();
-                    Post(() =>
-                    {
-                        var hit = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-                        if (hit != 0 && Pid(hit) != Environment.ProcessId && !IsShellCached(hit))
-                            Touched?.Invoke(false);
-                    });
                 }
             }
         }
