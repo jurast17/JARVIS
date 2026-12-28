@@ -153,7 +153,7 @@ public class Phase4Tests
             "Kore",
             "en-US",
             true,
-            "SkyDive",
+            "Vision",
             "minimal");
         var duplexObj = JsonNode.Parse(GeminiLiveClient.BuildCreateInteractionJson(duplexCfg))!.AsObject();
         Assert.Equal("medium", (string?)duplexObj["generation_config"]?["thinking_level"]);
@@ -207,5 +207,26 @@ public class Phase4Tests
             GeminiLiveClient.ParseServerEvent("""{"event_type":"error","error":{"code":"quota_exceeded","message":"Limit hit"}}"""));
         Assert.Equal("quota_exceeded", err.Code);
         Assert.Equal("Limit hit", err.Message);
+    }
+
+    [Fact]
+    public void GeminiLiveParseServerEventsUnwrapsBatchedEnvelopeAndCanceled()
+    {
+        var batched = GeminiLiveClient.ParseServerEvents("""
+        {
+          "events": [
+            { "event_type": "interaction.connected" },
+            { "event_type": "interaction.status_update", "status": "in_progress" },
+            { "event_type": "media.active" },
+            { "event_type": "interaction.canceled" }
+          ]
+        }
+        """);
+
+        Assert.Equal(4, batched.Count);
+        Assert.IsType<LiveServerEvent.Connected>(batched[0]);
+        Assert.Equal("in_progress", Assert.IsType<LiveServerEvent.StatusUpdate>(batched[1]).Status);
+        Assert.Equal("media.active", Assert.IsType<LiveServerEvent.StatusUpdate>(batched[2]).Status);
+        Assert.IsType<LiveServerEvent.Completed>(batched[3]);
     }
 }

@@ -181,8 +181,8 @@ internal sealed class Tray : IDisposable
         listenItem.Visible = lastToggleMode && !lastLiveActive;
 
         liveItem.Text = lastLiveActive
-            ? L.T("Stop Live Stream", "Зупинити Live Stream")
-            : L.T("Start Live Stream (SkyDive)", "Запустити Live Stream (SkyDive)");
+            ? L.T("Stop Vision Live", "Зупинити Vision Live")
+            : L.T("Start Vision Live", "Запустити Vision Live");
 
         var muteLabel = lastManualMuteOthers
             ? L.T("Unmute other apps", "Повернути звук іншим")

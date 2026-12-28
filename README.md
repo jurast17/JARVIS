@@ -1,6 +1,6 @@
 # J.A.R.V.I.S
 
-**A Cross-Platform AI Desktop Assistant (Windows 10/11 & macOS 14+)** — voice control, vision grounding, SkyDive-style on-screen sketching, multi-provider AI (**Antigravity zero-key default**, Claude Code, GPT Codex, LM Studio/Ollama, DPAPI/Keychain API Keys), optional **Gemini Live / Duplex** continuous AV, AGY MCP connector bridge, live notification tracking, bilingual **English + Ukrainian** UI & voice, and automatic updates.
+**A Cross-Platform AI Desktop Assistant (Windows 10/11 & macOS 14+)** — voice control, vision grounding, Vision-style on-screen sketching, multi-provider AI (**Antigravity zero-key default**, Claude Code, GPT Codex, LM Studio/Ollama, DPAPI/Keychain API Keys), optional **Vision Mode (Gemini Live / Duplex)** continuous AV, AGY MCP connector bridge, live notification tracking, bilingual **English + Ukrainian** UI & voice, and automatic updates.
 
 [![CI](https://github.com/jurast17/JARVIS/actions/workflows/ci.yml/badge.svg)](https://github.com/jurast17/JARVIS/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jurast17/JARVIS)](https://github.com/jurast17/JARVIS/releases/latest)
@@ -28,7 +28,7 @@
 ## Highlights
 
 - **Multi-Provider Core (Zero Keys by Default):** Powered by **Antigravity (`agy acp`)** with Gemini & Claude pools and automatic failover. Also unlocks **Claude Code**, **OpenAI GPT Codex CLI**, **Local servers (LM Studio / Ollama)**, and **DPAPI/Keychain-encrypted API Keys**.
-- **Optional Gemini Live / Duplex (SkyDive AV):** Continuous bidirectional audio & pixel-diff gated 1 FPS screen video via Google AI Studio (`gemini-live-1` with EN+UA and \$0 idle silence, or `gemini-live-duplex-1` full-duplex English), protected by a monthly USD budget guard and idle auto-stop.
+- **Optional Vision Mode (Gemini Live / Duplex AV):** Continuous bidirectional audio & pixel-diff gated 1 FPS screen video via Google AI Studio (`gemini-live-1` with EN+UA and \$0 idle silence, or `gemini-live-duplex-1` full-duplex English), protected by a monthly USD budget guard and idle auto-stop.
 - **AGY MCP Bridge & Live App Tracking (Windows):** Discovers connected `~/.gemini` MCP servers & plugins (`06 CONNECTORS & LIVE`), watches Windows notifications locally via read-only `wpndatabase.db` polling (zero API keys), and renders a pinned Liquid-Glass desktop HUD status widget (`WDA_EXCLUDEFROMCAPTURE`).
 - **Everyday Powerhouse (Windows):** `00 CONSOLE` command history with repeat/copy last answer & drag-and-drop file/image analysis, Timers/Alarms/Reminders & Cron **Task Scheduler (`05 SCHEDULER`)**, hidden `WebView2` JS fallback for silent web lookups, Weather (Open-Meteo), speculative pre-scan, Chromium active-tab awareness, **Custom Instructions**, **To-Do List**, and **Photo/Video Tutorial Importer**.
 - **Vision, Fresh-Eyes Critic & Unlimited Fast Loop:** DWM pixel-exact bounds, WinRT OCR fallback, coordinate grids, Set-of-Mark badges, 1:1 `zoom`, clean-screenshot critic verification, MS Paint freeze fix, WSA desktop-app filtering, and silent background app launch (`openbg`).

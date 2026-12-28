@@ -358,14 +358,40 @@ public sealed class GeminiLiveClient : IAsyncDisposable
     /// <summary>Parses a single JSON event emitted by the Live Interactions WebSocket.</summary>
     public static LiveServerEvent ParseServerEvent(string json)
     {
+        var list = ParseServerEvents(json);
+        return list.Count > 0 ? list[0] : new LiveServerEvent.Ignored("");
+    }
+
+    /// <summary>
+    /// Parses a Live Interactions WebSocket frame into one or more events in wire order.
+    /// Unwraps batched <c>{"events": [...]}</c> envelopes as used by the official SDKs.
+    /// </summary>
+    public static IReadOnlyList<LiveServerEvent> ParseServerEvents(string json)
+    {
         if (string.IsNullOrWhiteSpace(json))
-            return new LiveServerEvent.Ignored("");
+            return [new LiveServerEvent.Ignored("")];
 
-        JsonObject? obj;
-        try { obj = JsonNode.Parse(json) as JsonObject; }
-        catch { return new LiveServerEvent.Ignored("invalid_json"); }
-        if (obj is null) return new LiveServerEvent.Ignored("");
+        JsonObject? root;
+        try { root = JsonNode.Parse(json) as JsonObject; }
+        catch { return [new LiveServerEvent.Ignored("invalid_json")]; }
+        if (root is null) return [new LiveServerEvent.Ignored("")];
 
+        if (root["events"] is JsonArray arr)
+        {
+            var events = new List<LiveServerEvent>(arr.Count);
+            foreach (var node in arr)
+            {
+                if (node is JsonObject item)
+                    events.Add(ParseSingleServerEvent(item));
+            }
+            return events.Count > 0 ? events : [new LiveServerEvent.Ignored("empty_events")];
+        }
+
+        return [ParseSingleServerEvent(root)];
+    }
+
+    private static LiveServerEvent ParseSingleServerEvent(JsonObject obj)
+    {
         var eventType = Str(obj, "event_type") ?? "";
         switch (eventType)
         {
@@ -378,10 +404,15 @@ public sealed class GeminiLiveClient : IAsyncDisposable
 
             case "interaction.completed":
             case "interaction.cancelled":
+            case "interaction.canceled":
                 return new LiveServerEvent.Completed();
 
             case "interaction.status_update":
                 return new LiveServerEvent.StatusUpdate(Str(obj, "status") ?? "");
+
+            case "media.active":
+            case "media.standby":
+                return new LiveServerEvent.StatusUpdate(eventType);
 
             case "output.audio.append":
             {
@@ -508,11 +539,14 @@ public sealed class GeminiLiveClient : IAsyncDisposable
 
         if (waitForConnected)
         {
+            // Match official google-genai _interactions_websocket.py: some live/duplex server legs
+            // accept interaction.connect without emitting interaction.connected before audio begins.
+            // Wait up to 1.2s strictly to surface fast server errors or abnormal closes cleanly.
             using var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            hsCts.CancelAfter(TimeSpan.FromSeconds(10));
+            hsCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
             try
             {
-                using var _ = hsCts.Token.Register(() => ready.TrySetResult("Timed out waiting for Gemini Live interaction.connected handshake."));
+                using var _ = hsCts.Token.Register(() => ready.TrySetResult(null));
                 var err = await ready.Task.ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(err))
                 {
@@ -520,6 +554,13 @@ public sealed class GeminiLiveClient : IAsyncDisposable
                     try { socket.Dispose(); } catch { }
                     if (ReferenceEquals(ws, socket)) ws = null;
                     throw new BrainError($"Gemini Live handshake failed: {err}");
+                }
+                if (socket.State != WebSocketState.Open)
+                {
+                    try { receiveCts?.Cancel(); } catch { }
+                    try { socket.Dispose(); } catch { }
+                    if (ReferenceEquals(ws, socket)) ws = null;
+                    throw new BrainError($"Gemini Live handshake failed: WebSocket state {socket.State}.");
                 }
             }
             catch (BrainError) { throw; }
@@ -601,32 +642,34 @@ public sealed class GeminiLiveClient : IAsyncDisposable
                     if (res.Count > 0) ms.Write(buffer, 0, res.Count);
                 } while (!res.EndOfMessage);
 
-                if (res.MessageType != WebSocketMessageType.Text || ms.Length == 0) continue;
+                if ((res.MessageType != WebSocketMessageType.Text && res.MessageType != WebSocketMessageType.Binary) || ms.Length == 0) continue;
                 var text = Encoding.UTF8.GetString(ms.ToArray());
-                var ev = ParseServerEvent(text);
-                if (ev is LiveServerEvent.Connected)
-                    connectReady?.TrySetResult(null);
-                else if (ev is LiveServerEvent.Error errEv)
-                    connectReady?.TrySetResult($"{errEv.Code}: {errEv.Message}");
-                if (ev is LiveServerEvent.RequiresReconnection)
+                foreach (var ev in ParseServerEvents(text))
                 {
-                    if (!closing && !reconnectedOnce && activeApiKey is not null && activeInteractionId is not null)
+                    if (ev is LiveServerEvent.Connected or LiveServerEvent.StatusUpdate or LiveServerEvent.AudioChunk or LiveServerEvent.Transcript)
+                        connectReady?.TrySetResult(null);
+                    else if (ev is LiveServerEvent.Error errEv)
+                        connectReady?.TrySetResult($"{errEv.Code}: {errEv.Message}");
+                    if (ev is LiveServerEvent.RequiresReconnection)
                     {
-                        reconnectedOnce = true;
-                        try
+                        if (!closing && !reconnectedOnce && activeApiKey is not null && activeInteractionId is not null)
                         {
-                            try { socket.Dispose(); } catch { }
-                            await OpenWebSocketAsync(activeApiKey, activeInteractionId, CancellationToken.None, waitForConnected: false).ConfigureAwait(false);
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            TransportFailed?.Invoke(ex);
-                            return;
+                            reconnectedOnce = true;
+                            try
+                            {
+                                try { socket.Dispose(); } catch { }
+                                await OpenWebSocketAsync(activeApiKey, activeInteractionId, CancellationToken.None, waitForConnected: false).ConfigureAwait(false);
+                                return;
+                            }
+                            catch (Exception ex)
+                            {
+                                TransportFailed?.Invoke(ex);
+                                return;
+                            }
                         }
                     }
+                    EventReceived?.Invoke(ev);
                 }
-                EventReceived?.Invoke(ev);
             }
         }
         catch (OperationCanceledException) { }

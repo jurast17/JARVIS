@@ -58,7 +58,7 @@ struct SpeechBoundary {
     }
 
     static func stops(_ value: String) -> Bool {
-        ["stop", "stop now", "cancel", "stop openskydive", "stop open skydive", "please stop"]
+        ["stop", "stop now", "cancel", "stop jarvis", "stop vision", "please stop"]
             .contains(value.searchKey)
     }
 

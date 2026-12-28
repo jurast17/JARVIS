@@ -12,7 +12,7 @@ using static JARVIS.App.Native;
 namespace JARVIS.App;
 
 /// <summary>
-/// Transparent, click-through, capture-excluded overlay for SkyDive-style freehand sketching,
+/// Transparent, click-through, capture-excluded overlay for Vision-style freehand sketching,
 /// translucent marker highlighting, multi-color shapes, translation pills, and floating callout notes
 /// directly on screen across mixed-DPI multi-monitor desktops via <see cref="DpiSpace"/>.
 /// </summary>

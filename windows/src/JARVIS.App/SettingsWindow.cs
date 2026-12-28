@@ -591,7 +591,7 @@ internal sealed partial class SettingsWindow : Window
             return;
 
         var e = main.Engine;
-        var dMode = main.LiveStreamActive ? HologramMode.LiveSkyDive
+        var dMode = main.LiveStreamActive ? HologramMode.LiveVision
             : e.Speaking ? HologramMode.Speaking
             : e.Listening || main.ContinuousActive ? HologramMode.Listening
             : e.Phase == Phase.Thinking ? HologramMode.Thinking
@@ -608,7 +608,7 @@ internal sealed partial class SettingsWindow : Window
             lvl = micLvl;
             micBands.CopyTo(b);
         }
-        else if (dMode == HologramMode.LiveSkyDive)
+        else if (dMode == HologramMode.LiveVision)
         {
             var v = AudioMeter.Sample(true, b);
             lvl = Math.Max(v, micLvl);
@@ -899,7 +899,7 @@ internal sealed partial class SettingsWindow : Window
         listenBtn.Content = main.ContinuousActive ? L.T("Stop Mic", "Стоп мікр.") : main.StandbyActive ? L.T("Wake Mic", "Активувати") : L.T("Start Mic", "Мікрофон");
         listenBtn.Visibility = main.Settings.VoiceMode == "toggle" ? Visibility.Visible : Visibility.Collapsed;
 
-        var orbMode = main.LiveStreamActive ? HologramMode.LiveSkyDive
+        var orbMode = main.LiveStreamActive ? HologramMode.LiveVision
             : e.Speaking ? HologramMode.Speaking
             : e.Listening || main.ContinuousActive ? HologramMode.Listening
             : e.Phase == Phase.Thinking ? HologramMode.Thinking

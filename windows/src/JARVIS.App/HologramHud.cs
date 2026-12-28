@@ -13,7 +13,7 @@ internal enum HologramMode
     Acting,
     Speaking,
     Confirm,
-    LiveSkyDive,
+    LiveVision,
 }
 
 /// <summary>Color profiles for the Tony Stark holographic AI core and vocal waveform.</summary>
@@ -45,7 +45,7 @@ internal readonly record struct HologramPalette(
             },
             HologramMode.Listening => new(Color.FromRgb(0xFF, 0x4D, 0x6D), basePrimary, Color.FromRgb(0xFF, 0xE6, 0xEB), Color.FromRgb(0xFF, 0x4D, 0x6D)),
             HologramMode.Confirm => new(Color.FromRgb(0xFF, 0xB0, 0x20), Color.FromRgb(0xFF, 0x6B, 0x00), Color.FromRgb(0xFF, 0xF4, 0xD2), Color.FromRgb(0xFF, 0xB0, 0x20)),
-            HologramMode.LiveSkyDive => new(Color.FromRgb(0xA7, 0x8B, 0xFA), Color.FromRgb(0x00, 0xE5, 0xFF), Color.FromRgb(0xF5, 0xF0, 0xFF), Color.FromRgb(0x8B, 0x5C, 0xF6)),
+            HologramMode.LiveVision => new(Color.FromRgb(0xA7, 0x8B, 0xFA), Color.FromRgb(0x00, 0xE5, 0xFF), Color.FromRgb(0xF5, 0xF0, 0xFF), Color.FromRgb(0x8B, 0x5C, 0xF6)),
             HologramMode.Thinking => new(basePrimary, Color.FromRgb(0x6C, 0xB8, 0xFF), baseHot, basePrimary),
             HologramMode.Acting => new(basePrimary, baseSecondary, baseHot, basePrimary),
             _ => new(basePrimary, baseSecondary, baseHot, basePrimary),
@@ -180,7 +180,7 @@ internal sealed class HologramOrb : FrameworkElement
         {
             HologramMode.Speaking => 2.2 + level * 1.8,
             HologramMode.Listening => 1.6 + level * 1.4,
-            HologramMode.LiveSkyDive => 2.4 + level * 1.8,
+            HologramMode.LiveVision => 2.4 + level * 1.8,
             HologramMode.Thinking => 2.8,
             HologramMode.Acting => 2.0,
             HologramMode.Confirm => 1.5,
@@ -197,7 +197,7 @@ internal sealed class HologramOrb : FrameworkElement
         for (int i = 0; i < RayCount; i++)
         {
             double target;
-            if (bands.Length > 0 && (mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveSkyDive))
+            if (bands.Length > 0 && (mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveVision))
             {
                 // Mirror across left/right for symmetrical Stark core corona
                 var mirror = i < RayCount / 2 ? i : RayCount - 1 - i;
@@ -252,7 +252,7 @@ internal sealed class HologramOrb : FrameworkElement
         double lvl = 0;
         if (mode == HologramMode.Speaking) lvl = AudioMeter.Sample(true, tmp);
         else if (mode == HologramMode.Listening) lvl = AudioMeter.Sample(false, tmp);
-        else if (mode == HologramMode.LiveSkyDive)
+        else if (mode == HologramMode.LiveVision)
         {
             Span<double> mic = stackalloc double[AudioMeter.BandCount];
             var v = AudioMeter.Sample(true, tmp);
@@ -585,7 +585,7 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
     {
         if (!animationsEnabled) return;
         dt = Math.Clamp(dt, 0.001, 0.1);
-        phase += dt * (mode is HologramMode.Speaking or HologramMode.LiveSkyDive ? 6.5 : mode == HologramMode.Thinking ? 5.2 : 3.2);
+        phase += dt * (mode is HologramMode.Speaking or HologramMode.LiveVision ? 6.5 : mode == HologramMode.Thinking ? 5.2 : 3.2);
         liveLevel = level > liveLevel
             ? liveLevel * 0.22 + level * 0.78
             : liveLevel * 0.76 + level * 0.24;
@@ -597,7 +597,7 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
             var window = Math.Max(0.18, Math.Cos(distCenter * Math.PI * 0.46)); // smooth bell envelope
 
             double target;
-            if (bands.Length > 0 && mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveSkyDive)
+            if (bands.Length > 0 && mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveVision)
             {
                 var bandIdx = Math.Min(bands.Length - 1, (int)(distCenter * (bands.Length - 1)));
                 var shimmer = 0.06 + 0.05 * Math.Sin(phase * 1.4 + i * 0.65);
@@ -678,13 +678,13 @@ internal sealed class VoiceWaveCanvas : FrameworkElement
 
         // Smooth glowing harmonic wave ribbon across the bars (using pre-frozen pens)
         var ribbonAmp = animationsEnabled
-            ? (mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveSkyDive
+            ? (mode is HologramMode.Speaking or HologramMode.Listening or HologramMode.LiveVision
                 ? maxHalf * (0.20 + liveLevel * 0.72)
                 : mode is HologramMode.Thinking or HologramMode.Acting ? maxHalf * 0.42 : maxHalf * 0.15)
             : maxHalf * 0.10;
 
         DrawWaveRibbon(dc, w, midY, ribbonAmp, phase, 2.2, cache.PrimaryRibbonPen);
-        if (mode is HologramMode.Speaking or HologramMode.LiveSkyDive)
+        if (mode is HologramMode.Speaking or HologramMode.LiveVision)
             DrawWaveRibbon(dc, w, midY, ribbonAmp * 0.72, -phase * 1.25 + 1.1, 3.1, cache.SecondaryRibbonPen);
     }
 

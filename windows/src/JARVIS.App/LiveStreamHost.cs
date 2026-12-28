@@ -14,7 +14,7 @@ using Forms = System.Windows.Forms;
 namespace JARVIS.App;
 
 /// <summary>
-/// Manages an optional real-time bidirectional Gemini Live / Duplex AV session (SkyDive experience).
+/// Manages an optional real-time bidirectional Gemini Live / Duplex AV session (Vision Live AV experience).
 /// Bridges 16 kHz mono mic input, pixel-diff gated 1 FPS JPEG screen video, 24 kHz mono PCM playback,
 /// rolling captions, budget caps, idle auto-stop, and <c>run_jarvis_action</c> tool execution.
 /// </summary>
@@ -185,8 +185,8 @@ internal sealed class LiveStreamHost : IDisposable
                 connecting = false;
                 active = true;
                 statusText = isDuplex
-                    ? "LIVE · Gemini Duplex 1 (SkyDive)"
-                    : "LIVE · Gemini Live 1";
+                    ? "VISION · Gemini Duplex 1"
+                    : "VISION · Gemini Live 1";
             }
 
             var token = sessionCts.Token;

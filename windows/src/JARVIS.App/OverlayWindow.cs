@@ -424,7 +424,7 @@ internal sealed class Overlay : Window
         {
             level = AudioMeter.Sample(false, bands);
         }
-        else if (activeMode == HologramMode.LiveSkyDive)
+        else if (activeMode == HologramMode.LiveVision)
         {
             Span<double> mic = stackalloc double[AudioMeter.BandCount];
             var v = AudioMeter.Sample(true, bands);
@@ -850,7 +850,7 @@ internal sealed class Overlay : Window
         pillBorder.BorderBrush = rim;
         pillBorder.SetReticleStyle(pal.Primary, 0.90, 14);
         pillGlow.Color = pal.Glow;
-        pillGlow.Opacity = mode is HologramMode.Speaking or HologramMode.LiveSkyDive ? 0.65 : 0.48;
+        pillGlow.Opacity = mode is HologramMode.Speaking or HologramMode.LiveVision ? 0.65 : 0.48;
         wave.Visibility = showWave ? Visibility.Visible : Visibility.Collapsed;
         orb.SetState(mode, hudTheme, animationsEnabled);
         wave.SetState(mode, hudTheme, animationsEnabled);
@@ -1245,8 +1245,8 @@ internal sealed class Overlay : Window
         buttons.Visibility = Visibility.Collapsed;
 
         ApplyModeChrome(
-            HologramMode.LiveSkyDive,
-            L.T("SKYDIVE // LIVE AV", "SKYDIVE // LIVE AV"),
+            HologramMode.LiveVision,
+            L.T("VISION // LIVE AV", "VISION // LIVE AV"),
             live.VideoActive ? L.T($"1 FPS VIDEO · {stopHotkeyLabel}", $"1 FPS ВІДЕО · {stopHotkeyLabel}") : L.T($"LIVE AUDIO · {stopHotkeyLabel}", $"LIVE АУДІО · {stopHotkeyLabel}"),
             showWave: true);
 

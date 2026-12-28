@@ -379,7 +379,7 @@ internal sealed partial class SettingsWindow
     private readonly TextBlock liveModelCaption = new() { FontSize = 12, Foreground = Look.Ink, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) };
     private readonly TextBlock liveKeyStatus = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 0) };
     private readonly TextBlock liveBudgetText = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Accent, Margin = new Thickness(0, 8, 0, 4) };
-    private readonly Button liveStartBtn = new() { Content = L.T("Start Live Stream", "Запустити Live Stream"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
+    private readonly Button liveStartBtn = new() { Content = L.T("Start Vision Live", "Запустити Vision Live"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
 
     private readonly TextBlock lastAnswerText = new() { Foreground = Look.Ink, FontSize = 13, TextWrapping = TextWrapping.Wrap };
     private readonly StackPanel historyList = new();
@@ -874,11 +874,11 @@ internal sealed partial class SettingsWindow
             "Без API-ключів: перевіряє вікно локально й запитує Gemini лише при зміні зображення.")));
         pageCore.Children.Add(watchCard.Parent as UIElement);
 
-        // 01.4 Gemini Live / SkyDive Continuous AV (including LiveIdleTimeoutSec!)
+        // 01.4 Vision // Gemini Live Continuous AV (including LiveIdleTimeoutSec!)
         var geminiLiveCard = Card(
-            L.T("GEMINI LIVE // SKYDIVE CONTINUOUS AV (OPTIONAL)", "GEMINI LIVE // SKYDIVE АУДІО Й ВІДЕО (ОПЦІЙНО)"),
+            L.T("VISION // GEMINI LIVE CONTINUOUS AV (OPTIONAL)", "VISION // GEMINI LIVE АУДІО Й ВІДЕО (ОПЦІЙНО)"),
             1,
-            "gemini live skydive duplex idle timeout budget stream audio video тайм-аут ліміт потік");
+            "gemini live vision віжн duplex decision idle timeout budget stream audio video тайм-аут ліміт потік");
         geminiLiveCard.Children.Add(liveStatusText);
         var capStack = new StackPanel();
         capStack.Children.Add(liveUserCaption);
@@ -909,7 +909,7 @@ internal sealed partial class SettingsWindow
         var liveModelLabels = new[]
         {
             "gemini-live-1 (EN+UA · ~$0.038/min)",
-            "gemini-live-duplex-1 (EN SkyDive · ~$0.105/min)",
+            "gemini-live-duplex-1 (EN Vision Duplex · ~$0.105/min)",
         };
         geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Live model", "Модель Live"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
         geminiLiveCard.Children.Add(Chips("live-model", liveModelLabels, Math.Max(0, Array.IndexOf(liveModels, settings.LiveModel)), i =>
@@ -967,8 +967,8 @@ internal sealed partial class SettingsWindow
         liveBtns.Children.Add(liveStartBtn);
         geminiLiveCard.Children.Add(liveBtns);
         geminiLiveCard.Children.Add(Note(L.T(
-            "Optional feature for Google AI Studio credits. gemini-live-1 auto-suspends during silence ($0 idle) and supports EN+UA. gemini-live-duplex-1 provides full-duplex overlapping SkyDive AV in English and auto-pauses after inactivity.",
-            "Опційна функція для кредитів Google AI Studio. gemini-live-1 не витрачає токени в тиші (EN+UA). gemini-live-duplex-1 дає повний дуплекс SkyDive англійською з автопаузою.")));
+            "Optional feature for Google AI Studio credits. gemini-live-1 auto-suspends during silence ($0 idle) and supports EN+UA. gemini-live-duplex-1 provides full-duplex overlapping Vision AV in English and auto-pauses after inactivity.",
+            "Опційна функція для кредитів Google AI Studio. gemini-live-1 не витрачає токени в тиші (EN+UA). gemini-live-duplex-1 дає повний дуплекс Vision англійською з автопаузою.")));
         pageCore.Children.Add(geminiLiveCard.Parent as UIElement);
 
         return pageCore;
@@ -1011,12 +1011,12 @@ internal sealed partial class SettingsWindow
         var liveActive = main.LiveStreamActive;
         var liveConn = main.LiveStreamConnecting;
         var hasLiveKey = main.Secrets.HasGeminiLiveKey();
-        liveStartBtn.Content = liveActive ? L.T("Stop Live Stream", "Зупинити Live Stream") : liveConn ? L.T("Connecting...", "Підключення...") : L.T("Start Live Stream", "Запустити Live Stream");
+        liveStartBtn.Content = liveActive ? L.T("Stop Vision Live", "Зупинити Vision Live") : liveConn ? L.T("Connecting...", "Підключення...") : L.T("Start Vision Live", "Запустити Vision Live");
         liveStartBtn.IsEnabled = !liveConn && (hasLiveKey || liveActive);
         liveStartBtn.BorderBrush = liveActive ? Look.Warn : Look.Accent;
         liveStatusText.Text = liveActive || liveConn
-            ? (main.LiveStream?.StatusText ?? "LIVE")
-            : (hasLiveKey ? L.T("Ready — click Start Live Stream.", "Готово — натисніть Запустити Live Stream.") : L.T("Save an optional Google AI Studio key to enable.", "Збережіть опційний ключ Google AI Studio."));
+            ? (main.LiveStream?.StatusText ?? "VISION")
+            : (hasLiveKey ? L.T("Ready — click Start Vision Live.", "Готово — натисніть Запустити Vision Live.") : L.T("Save an optional Google AI Studio key to enable.", "Збережіть опційний ключ Google AI Studio."));
         liveStatusText.Foreground = liveActive ? Look.Good : liveConn ? Look.Accent : Look.Soft;
         liveKeyStatus.Text = main.Secrets.HasDedicatedGeminiLiveKey()
             ? L.T("Google AI Studio key saved in Windows DPAPI.", "Ключ Google AI Studio збережено в DPAPI.")
