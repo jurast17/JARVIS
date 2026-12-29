@@ -36,6 +36,8 @@ internal sealed class OpenMic : IDisposable
     public event Action<float[]>? UtteranceReady;
     /// <summary>Raised when local sherpa-onnx KeywordSpotter detects the wake word in Standby mode.</summary>
     public event Action<string>? WakeWordDetected;
+    /// <summary>Raised when the local DSP classifier hears a Double-Clap or Finger-Snap.</summary>
+    public event Action<AcousticTriggerKind>? AcousticTriggerDetected;
     /// <summary>Raised if the microphone cannot open or disconnects while active.</summary>
     public event Action<string>? Failed;
     /// <summary>Raised when audio capture devices are plugged in, removed, or change default.</summary>
@@ -76,6 +78,7 @@ internal sealed class OpenMic : IDisposable
 
     // DSP consumer state protected by dspGate (never touched by real-time WASAPI callback).
     private RoomEar ear = new();
+    private readonly AcousticTriggerDetector acousticDetector = new();
     private readonly Queue<float> preRoll = new();
     private readonly List<float> utterance = new();
     private readonly List<float> rmsBuf = new();
@@ -112,6 +115,8 @@ internal sealed class OpenMic : IDisposable
     public bool KwsHandlingStandby { get { lock (dspGate) return kws is not null && standbyFlag && !UseUkrainianFallback; } }
     /// <summary>When true (Ukrainian-only mode), Standby still routes utterances to Parakeet so "Привіт Джарвіс" works.</summary>
     public bool UseUkrainianFallback { get; set; }
+    /// <summary>When true, listens locally on the open mic for Double-Clap and Finger-Snap triggers.</summary>
+    public bool AcousticTriggersEnabled { get; set; }
     /// <summary>True to attempt Windows 11 22H2+ WASAPI Hardware Acoustic Echo Cancellation when supported.</summary>
     public bool HardwareAecEnabled { get => hardwareAecEnabled; set => hardwareAecEnabled = value; }
     /// <summary>True when Hardware Acoustic Echo Cancellation is currently active on the open capture stream.</summary>
@@ -174,6 +179,7 @@ internal sealed class OpenMic : IDisposable
                 utterance.Clear();
                 rmsBuf.Clear();
                 ear = new RoomEar();
+                acousticDetector.Reset();
                 ResetVadLocked();
             }
         }
@@ -208,6 +214,7 @@ internal sealed class OpenMic : IDisposable
                 {
                     open = false;
                     ear = new RoomEar();
+                    acousticDetector.Reset();
                     preRoll.Clear();
                     utterance.Clear();
                     rmsBuf.Clear();
@@ -824,6 +831,7 @@ internal sealed class OpenMic : IDisposable
         int readyRate = 0;
         bool? voiceEvent = null;
         string? wakeHit = null;
+        var acousticHit = AcousticTriggerKind.None;
 
         var samples = frame.Buffer.AsSpan(0, frame.Count);
         var rate = frame.SampleRate;
@@ -833,6 +841,12 @@ internal sealed class OpenMic : IDisposable
         {
             if (!activeFlag || mutedFlag || frame.SessionId != Volatile.Read(ref sessionId) || rate <= 0)
                 return;
+
+            // Hands-free Double-Clap / Finger-Snap classifier runs in BOTH active & standby modes (never during playback).
+            if (AcousticTriggersEnabled && !playbackActive && !mutedFlag)
+            {
+                acousticHit = acousticDetector.Process(samples, rate, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            }
 
             // Ultra-low-CPU local KWS Standby path: skip heavy Parakeet transcription while waiting for "Hey Jarvis".
             if (standbyFlag && kws is not null && kwsStream is not null && !playbackActive)
@@ -1006,6 +1020,11 @@ internal sealed class OpenMic : IDisposable
             }
         }
 
+        if (acousticHit != AcousticTriggerKind.None)
+        {
+            AppLog.Info("acoustic", $"trigger detected: {acousticHit}");
+            AcousticTriggerDetected?.Invoke(acousticHit);
+        }
         if (wakeHit is { Length: > 0 } hit)
         {
             AppLog.Info("kws", $"wake detected: {hit}");

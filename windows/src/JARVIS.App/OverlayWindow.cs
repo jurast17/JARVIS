@@ -321,6 +321,7 @@ internal sealed class Overlay : Window
     private string stopHotkeyLabel = "Ctrl+Alt+S";
     private HologramMode activeMode = HologramMode.Idle;
     private DateTime lastTickUtc = DateTime.UtcNow;
+    private DateTime lastTopmostUtc = DateTime.MinValue;
     private DateTime confirmStartedUtc;
     private int currentTransparency = 55;
     private bool previewActive;
@@ -382,6 +383,13 @@ internal sealed class Overlay : Window
         var now = DateTime.UtcNow;
         var dt = Math.Clamp((now - lastTickUtc).TotalSeconds, 0.001, 0.1);
         lastTickUtc = now;
+
+        // Periodically re-assert HWND_TOPMOST so borderless fullscreen / F11 windows cannot bury the HUD.
+        if (hwnd != 0 && Opacity > 0.05 && (now - lastTopmostUtc).TotalMilliseconds >= 750)
+        {
+            lastTopmostUtc = now;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
 
         // Tick countdown rings and undo progress bar even if main orb animations are off
         if (confirmingNow && confirmRing.Visibility == Visibility.Visible)
@@ -800,6 +808,14 @@ internal sealed class Overlay : Window
         uint dpi = 96;
         try { if (GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, out var x, out _) == 0 && x > 0) dpi = x; } catch (Exception ex) { Log("dpi", ex); }
         return (work, dpi);
+    }
+
+    public void ReassertTopmost(Engine? e)
+    {
+        if (hwnd == 0 || !IsVisible) return;
+        Place(AreaFor(e), force: false);
+        lastTopmostUtc = DateTime.UtcNow;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     private void Place((RECT Work, uint Dpi) area, bool force = false)

@@ -24,7 +24,7 @@ internal sealed class LiveStreamHost : IDisposable
     private const int TargetOutRate = 24000;
     private const int ChunkSamples = 3200; // 200 ms @ 16 kHz
     private const int ChunkBytes = ChunkSamples * 2; // 16-bit mono = 6,400 bytes
-    private const int MaxVideoJpegBytes = 46_000;
+    private const int MaxVideoJpegBytes = 160_000; // WebSocket has no 64 KiB WebRTC DataChannel cap
     private const float SpeechRmsThreshold = 0.012f;
     private const double HangoverSeconds = 1.4;
     private const double VideoHeartbeatSeconds = 8.0;
@@ -37,7 +37,7 @@ internal sealed class LiveStreamHost : IDisposable
     private readonly LiveBudgetStore budget;
     private readonly GeminiDecisionClient decisionClient = new();
     private readonly Func<string?> activeCallApp;
-    private readonly Action<string> dispatchDirective;
+    private readonly Func<string, CancellationToken, Task<string>> dispatchDirective;
     private readonly Action<string, string> recordExchange;
 
     private readonly object stateGate = new();
@@ -92,7 +92,7 @@ internal sealed class LiveStreamHost : IDisposable
         DpapiSecretStore secrets,
         LiveBudgetStore budget,
         Func<string?> activeCallApp,
-        Action<string> dispatchDirective,
+        Func<string, CancellationToken, Task<string>> dispatchDirective,
         Action<string, string> recordExchange)
     {
         this.settings = settings;
@@ -129,9 +129,13 @@ internal sealed class LiveStreamHost : IDisposable
             var langCode = settings.Language == "uk" ? "uk-UA" : "en-US";
             if (isDuplex) langCode = "en-US"; // Duplex 1 is English-optimized
 
+            var basePrompt = isDuplex
+                ? "You are J.A.R.V.I.S., a calm, concise British-style real-time desktop assistant seeing the user's screen clearly at 1 FPS. Reply in one crisp sentence unless asked for detail. Never narrate your own tool calls, clicks, or intermediate steps out loud. Whenever the user asks you to control Windows, open an app, click, type, draw, set a timer/reminder, or use an MCP tool, call run_jarvis_action with a clear directive and wait silently for its real result before reporting completion."
+                : "You are J.A.R.V.I.S., a calm, concise personal AI desktop assistant who can hear the user and see their screen. Reply briefly in the user's language (English or Ukrainian), one crisp sentence unless asked for detail. Never narrate intermediate clicks or steps. Whenever the user asks you to control Windows, open an app, click/type, set timers, or use connected MCP tools, call run_jarvis_action with a concise directive and report only the actual result.";
+
             var systemPrompt = isDuplex
-                ? "You are J.A.R.V.I.S., a sharp, witty, concise real-time desktop assistant seeing the user's screen continuously. Answer naturally and briefly. Whenever the user asks you to open an app, click, type, draw, set a timer/reminder, or use a connected MCP tool on their PC, call run_jarvis_action with a concise directive."
-                : "You are J.A.R.V.I.S., a calm, concise personal AI desktop assistant who can hear the user and see their screen. Reply briefly in the user's language (English or Ukrainian). Whenever the user asks you to control Windows, open an app, click/type, set timers, or use connected MCP tools, call run_jarvis_action with a concise directive.";
+                ? GeminiLiveClient.ApplyDuplexTuning(basePrompt, settings.LiveDuplexStyle)
+                : basePrompt;
 
             var cfg = new LiveSessionConfig(
                 Model: activeModel,
@@ -386,7 +390,7 @@ internal sealed class LiveStreamHost : IDisposable
                         continue;
                     }
 
-                    var captured = CaptureScaledFrame();
+                    var captured = CaptureScaledFrame(settings.LiveHighResVideo);
                     if (captured is { } frame)
                     {
                         var privacyKey = fg is not null ? $"{fg.Exe}|{fg.Title}" : "";
@@ -607,9 +611,9 @@ internal sealed class LiveStreamHost : IDisposable
                     }
                 }
 
-                dispatchDirective(directive);
+                var resultSummary = await dispatchDirective(directive, sessionCts?.Token ?? CancellationToken.None).ConfigureAwait(false);
                 if (client is { IsOpen: true } c)
-                    await c.SendFunctionResultAsync(fc.CallId, fc.Name, $"Executed directive on desktop: {directive}", isError: false).ConfigureAwait(false);
+                    await c.SendFunctionResultAsync(fc.CallId, fc.Name, string.IsNullOrWhiteSpace(resultSummary) ? "Done." : resultSummary, isError: false).ConfigureAwait(false);
             }
             else if (client is { IsOpen: true } c)
             {
@@ -622,7 +626,7 @@ internal sealed class LiveStreamHost : IDisposable
         }
     }
 
-    private static (byte[] Jpeg, byte[] Thumb)? CaptureScaledFrame()
+    private static (byte[] Jpeg, byte[] Thumb)? CaptureScaledFrame(bool highRes)
     {
         try
         {
@@ -663,16 +667,18 @@ internal sealed class LiveStreamHost : IDisposable
             }
             finally { thumbBmp.UnlockBits(bd); }
 
-            using var scaled = new Bitmap(640, 360, PixelFormat.Format24bppRgb);
+            int tw = highRes ? 1280 : 640;
+            int th = highRes ? 720 : 360;
+            using var scaled = new Bitmap(tw, th, PixelFormat.Format24bppRgb);
             using (var gScaled = Graphics.FromImage(scaled))
             {
                 gScaled.InterpolationMode = InterpolationMode.HighQualityBilinear;
-                gScaled.DrawImage(raw, 0, 0, 640, 360);
+                gScaled.DrawImage(raw, 0, 0, tw, th);
             }
 
-            byte[] jpeg = EncodeJpeg(scaled, 65L);
+            byte[] jpeg = EncodeJpeg(scaled, highRes ? 72L : 65L);
             if (jpeg.Length > MaxVideoJpegBytes)
-                jpeg = EncodeJpeg(scaled, 45L);
+                jpeg = EncodeJpeg(scaled, highRes ? 52L : 45L);
             return (jpeg, thumb);
         }
         catch { return null; }

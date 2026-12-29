@@ -268,11 +268,12 @@ public static class IntentToolSelector
 
         new DomainRule(
             "game",
-            "[game] Use apptool game <action> \"args\" alongside holdkey/keydown/keyup (all held inputs auto-release on stop/touch). " +
-            "Syntax: apptool game look \"dx=240 dy=0 ms=200\" | combo \"seq=down:shift;hold:w:500;tap:space;up:shift\" | repeat_key | sample_pixel | " +
+            "[game] Use apptool game <action> \"args\" alongside holdkey/keydown/keyup (held inputs auto-release on Stop). " +
+            "For 3D games (Minecraft mining/attacking), ALWAYS use coordinate-free apptool game mhold \"button=left ms=3500\" or combo \"seq=mhold:left:3500\" — NEVER pass X Y coordinates in cursor-locked 3D games. " +
+            "Syntax: apptool game mhold \"button=left ms=3500\" | look \"dx=240 dy=0 ms=200\" | combo \"seq=down:shift;hold:w:500;tap:space;up:shift\" | repeat_key | sample_pixel | " +
             "wait_pixel \"x=500 y=400 mode=change timeout=8000\" | save_macro | run_macro | list_macros | game_info.",
             new Regex(@"\b(game\s*macro|save\s*macro|run\s*macro|list\s*macros|combo\s*macro|camera\s*look|turn\s*camera|wait\s*pixel|sample\s*pixel|repeat\s*key|in\s+game|minecraft|valorant|cs2|dota|elden\s*ring|cyberpunk|factorio|genshin|steam\s*game)\b|макрос|комбо|в\s+грі|поверни\s+камер|піксель\s+тригер|автоклік", RxOpts),
-            new[] { "steam.exe", "robloxplayerbeta.exe", "minecraft.windows.exe", "cs2.exe", "dota2.exe", "eldenring.exe", "cyberpunk2077.exe", "gta5.exe", "factorio.exe", "terraria.exe", "genshinimpact.exe", "valorant*" },
+            new[] { "steam.exe", "robloxplayerbeta.exe", "minecraft.windows.exe", "javaw.exe", "cs2.exe", "dota2.exe", "eldenring.exe", "cyberpunk2077.exe", "gta5.exe", "factorio.exe", "terraria.exe", "genshinimpact.exe", "valorant*" },
             new Regex(@"\b(minecraft|valorant|counter-strike|dota\s*2|elden\s*ring)\b", RxOpts)),
 
         new DomainRule(
@@ -309,10 +310,11 @@ public static class IntentToolSelector
 
         new DomainRule(
             "jarvis",
-            "[jarvis] To read/change JARVIS settings or run JARVIS actions, ALWAYS use apptool jarvis <action> \"args\" instead of clicking JARVIS UI. " +
-            "Syntax: apptool jarvis status | set \"transparency=70 hud_theme=gold\" (theme, transparency, animations, language, ui_language, voice, mic, aec, watch, memory, clipboard_history, mcp, notifications, widget, model, provider, gemini_live) | " +
-            "open_settings \"tab=voice\" | action \"name=toggle_mic|toggle_mute_others|test_voice|preview_hud|auth_connector|check_update|open_logs|return_focus\".",
-            new Regex(@"\b(jarvis\s+(?:settings?|theme|transparency|voice|model|provider|logs|update|hud|mic|status|language)|hud\s+theme|change\s+(?:your|jarvis)\s+(?:theme|voice|transparency|model|language|settings)|open\s+(?:jarvis\s+)?settings\s+tab|check\s+(?:for\s+)?updates|test\s+voice|preview\s+hud|gemini\s+live|hardware\s+aec|auth\s+connector)\b|налаштуванн[яі]\s+джарвіс|тему\s+(?:джарвіс|hud|хад)|прозорість\s+(?:джарвіс|hud)|зміни\s+(?:свій\s+)?(?:голос|модель|тему|мову)|перевір\s+оновлен|логи\s+джарвіс", RxOpts),
+            "[jarvis] To read/change JARVIS settings, troubleshoot itself, or run JARVIS actions, ALWAYS use apptool jarvis <action> \"args\" instead of clicking JARVIS UI. " +
+            "Syntax: apptool jarvis status | logs \"lines=80 filter=error\" | diagnose | source \"file=LiveStreamHost.cs lines=160-220\" (or \"query=...\") | " +
+            "set \"transparency=70 hud_theme=gold\" (theme, transparency, animations, language, ui_language, voice, tts_mode=cloud|kokoro|piper|elevenlabs|windows|off, mic, aec, watch, memory, clipboard_history, mcp, notifications, widget, model, provider, live_duplex_style, live_high_res_video, spatial_os_control, spatial_eye_tracking, acoustic_triggers, double_clap_action, finger_snap_action) | " +
+            "open_settings \"tab=voice\" | action \"name=toggle_mic|toggle_mute_others|test_voice|preview_hud|auth_connector|check_update|open_logs|return_focus|toggle_spatial|open_spatial|close_spatial|spatial_compact\" | spatial_spawn \"topic=...\".",
+            new Regex(@"\b(jarvis\s+(?:settings?|theme|transparency|voice|model|provider|logs?|code|source|diagnos\w*|update|hud|mic|status|language)|hud\s+theme|change\s+(?:your|jarvis)\s+(?:theme|voice|transparency|model|language|settings)|open\s+(?:jarvis\s+)?settings\s+tab|check\s+(?:for\s+)?updates|check\s+your\s+logs|diagnose\s+yourself|inspect\s+your\s+(?:code|source)|test\s+voice|preview\s+hud|gemini\s+live|vision\s+live|eleven\s*labs|hardware\s+aec|auth\s+connector|spatial(?:\s+lab|\s+workspace|\s+hud)?|gesture(?:s|\s+hud)?|hand\s+tracking|mind\s+map|second\s+brain|hologram\s+board|double\s*clap|finger\s*snap)\b|налаштуванн[яі]\s+джарвіс|тему\s+(?:джарвіс|hud|хад)|прозорість\s+(?:джарвіс|hud)|зміни\s+(?:свій\s+)?(?:голос|модель|тему|мову)|перевір\s+(?:оновлен|свої\s+логи)|діагност\w*\s+себе|подивись\s+свій\s+код|логи\s+джарвіс|просторов\w*|жест\w*|діаграм\w*|карт[аиу]\s+думок", RxOpts),
             new[] { "jarvis.exe" },
             new Regex(@"\bJ\.?A\.?R\.?V\.?I\.?S\.?\b", RxOpts)),
 

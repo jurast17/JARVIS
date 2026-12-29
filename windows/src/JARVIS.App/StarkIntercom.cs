@@ -18,7 +18,9 @@ internal static class StarkIntercom
     /// <summary>Hard upper bound per utterance: 30 seconds of 16 kHz mono Int16 PCM (960 KB).</summary>
     public const int MaxUtterancePcmBytes = 960_000;
 
-    private const int MaxControlFrameBytes = 16 * 1024;
+    private const int MaxControlFrameBytes = 600 * 1024; // supports base64 JPEG camera frames
+    private const int MaxFrameBytes = 400 * 1024;
+    private static readonly TimeSpan FrameFreshnessWindow = TimeSpan.FromSeconds(25);
     private const int MinSpeechSamples16k = 3_200; // 200 ms @ 16 kHz
     private const int BinarySendChunkBytes = 64 * 1024;
     private const float VadSpeechRms = 0.014f;
@@ -209,11 +211,28 @@ internal static class StarkIntercom
     /// flushed on explicit <c>{"type":"end_turn"}</c> or VAD silence. Text <c>{"type":"barge_in"}</c>
     /// cancels any in-flight reply/synthesis immediately.
     /// </summary>
-    public static async Task HandleWebSocketAsync(
+    public static Task HandleWebSocketAsync(
         Stream stream,
         string subProtocol,
         Func<float[], Task<string>> transcribeAsync,
         Func<string, CancellationToken, Task<string>> askBrainAsync,
+        Func<string, CancellationToken, Task<byte[]?>> synthesizeAudioAsync,
+        Action? onBargeIn = null,
+        CancellationToken ct = default) =>
+        HandleWebSocketAsync(
+            stream,
+            subProtocol,
+            transcribeAsync,
+            (text, _, tct) => askBrainAsync(text, tct),
+            synthesizeAudioAsync,
+            onBargeIn,
+            ct);
+
+    public static async Task HandleWebSocketAsync(
+        Stream stream,
+        string subProtocol,
+        Func<float[], Task<string>> transcribeAsync,
+        Func<string, byte[]?, CancellationToken, Task<string>> askVisionBrainAsync,
         Func<string, CancellationToken, Task<byte[]?>> synthesizeAudioAsync,
         Action? onBargeIn = null,
         CancellationToken ct = default)
@@ -236,6 +255,18 @@ internal static class StarkIntercom
         int inputSampleRate = AudioMath.SpeechRate;
         bool heardSpeech = false;
         double silenceSec = 0;
+        byte[]? latestFrameJpeg = null;
+        DateTimeOffset latestFrameUtc = DateTimeOffset.MinValue;
+
+        byte[]? GetFreshFrame()
+        {
+            lock (turnGate)
+            {
+                if (latestFrameJpeg is not null && DateTimeOffset.UtcNow - latestFrameUtc <= FrameFreshnessWindow)
+                    return latestFrameJpeg;
+                return null;
+            }
+        }
 
         bool IsTurnActive()
         {
@@ -275,13 +306,44 @@ internal static class StarkIntercom
             CancelActiveTurn(notifyBargeIn: false);
             var turnCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
             lock (turnGate) activeTurnCts = turnCts;
+            var frame = GetFreshFrame();
 
             var task = Task.Run(() => ProcessTurnAsync(
                 ws,
                 sendGate,
                 pcm16k,
+                frame,
                 transcribeAsync,
-                askBrainAsync,
+                askVisionBrainAsync,
+                synthesizeAudioAsync,
+                turnCts,
+                () =>
+                {
+                    lock (turnGate)
+                    {
+                        if (ReferenceEquals(activeTurnCts, turnCts))
+                            activeTurnCts = null;
+                    }
+                    try { turnCts.Dispose(); } catch { }
+                }), CancellationToken.None);
+
+            lock (turnGate) activeTurnTask = task;
+        }
+
+        void LaunchTextVisionTurn(string prompt)
+        {
+            var frame = GetFreshFrame();
+            var text = string.IsNullOrWhiteSpace(prompt) ? "Describe what you see through my camera briefly." : prompt.Trim();
+            CancelActiveTurn(notifyBargeIn: false);
+            var turnCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+            lock (turnGate) activeTurnCts = turnCts;
+
+            var task = Task.Run(() => ProcessTextTurnAsync(
+                ws,
+                sendGate,
+                text,
+                frame,
+                askVisionBrainAsync,
                 synthesizeAudioAsync,
                 turnCts,
                 () =>
@@ -403,6 +465,34 @@ internal static class StarkIntercom
                         LaunchTurn(explicitEndTurn: true);
                         break;
 
+                    case "frame":
+                        if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.String)
+                        {
+                            var b64 = dataEl.GetString() ?? "";
+                            if (b64.Length > 0 && b64.Length <= (MaxFrameBytes * 4 / 3) + 16)
+                            {
+                                var bytes = Convert.FromBase64String(b64);
+                                if (bytes.Length > 0 && bytes.Length <= MaxFrameBytes)
+                                {
+                                    lock (turnGate)
+                                    {
+                                        latestFrameJpeg = bytes;
+                                        latestFrameUtc = DateTimeOffset.UtcNow;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+
+                    case "snap_ask":
+                    {
+                        var prompt = root.TryGetProperty("text", out var txtEl) && txtEl.ValueKind == JsonValueKind.String
+                            ? txtEl.GetString() ?? ""
+                            : "";
+                        LaunchTextVisionTurn(prompt);
+                        break;
+                    }
+
                     case "barge_in":
                         utteranceBuf.SetLength(0);
                         heardSpeech = false;
@@ -436,8 +526,9 @@ internal static class StarkIntercom
         WebSocket ws,
         SemaphoreSlim sendGate,
         float[] pcm16k,
+        byte[]? frameJpeg,
         Func<float[], Task<string>> transcribeAsync,
-        Func<string, CancellationToken, Task<string>> askBrainAsync,
+        Func<string, byte[]?, CancellationToken, Task<string>> askVisionBrainAsync,
         Func<string, CancellationToken, Task<byte[]?>> synthesizeAudioAsync,
         CancellationTokenSource turnCts,
         Action onFinished)
@@ -451,7 +542,7 @@ internal static class StarkIntercom
 
             await SendJsonAsync(ws, sendGate, new { type = "transcript", text = transcript }, token).ConfigureAwait(false);
 
-            var reply = (await askBrainAsync(transcript, token).ConfigureAwait(false) ?? "").Trim();
+            var reply = (await askVisionBrainAsync(transcript, frameJpeg, token).ConfigureAwait(false) ?? "").Trim();
             token.ThrowIfCancellationRequested();
             if (reply.Length == 0) return;
 
@@ -473,6 +564,58 @@ internal static class StarkIntercom
         catch (Exception e)
         {
             Native.Log("stark-intercom turn", e);
+            try
+            {
+                await SendJsonAsync(ws, sendGate, new { type = "error", text = e.Message }, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch { }
+        }
+        finally
+        {
+            onFinished();
+        }
+    }
+
+    private static async Task ProcessTextTurnAsync(
+        WebSocket ws,
+        SemaphoreSlim sendGate,
+        string text,
+        byte[]? frameJpeg,
+        Func<string, byte[]?, CancellationToken, Task<string>> askVisionBrainAsync,
+        Func<string, CancellationToken, Task<byte[]?>> synthesizeAudioAsync,
+        CancellationTokenSource turnCts,
+        Action onFinished)
+    {
+        var token = turnCts.Token;
+        try
+        {
+            var prompt = (text ?? "").Trim();
+            if (prompt.Length == 0) return;
+
+            await SendJsonAsync(ws, sendGate, new { type = "transcript", text = prompt }, token).ConfigureAwait(false);
+
+            var reply = (await askVisionBrainAsync(prompt, frameJpeg, token).ConfigureAwait(false) ?? "").Trim();
+            token.ThrowIfCancellationRequested();
+            if (reply.Length == 0) return;
+
+            await SendJsonAsync(ws, sendGate, new { type = "reply", text = reply }, token).ConfigureAwait(false);
+
+            var audio = await synthesizeAudioAsync(reply, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (audio is { Length: > 0 })
+            {
+                var mime = DetectAudioMime(audio);
+                await SendJsonAsync(ws, sendGate, new { type = "audio_start", mime }, token).ConfigureAwait(false);
+                await SendBinaryMessageAsync(ws, sendGate, audio, token).ConfigureAwait(false);
+                await SendJsonAsync(ws, sendGate, new { type = "audio_end" }, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (WebSocketException) { }
+        catch (Exception e)
+        {
+            Native.Log("stark-intercom snap turn", e);
             try
             {
                 await SendJsonAsync(ws, sendGate, new { type = "error", text = e.Message }, CancellationToken.None).ConfigureAwait(false);

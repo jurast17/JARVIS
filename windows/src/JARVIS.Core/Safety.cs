@@ -287,6 +287,8 @@ public static class Safety
                     return new Verdict.Confirm($"Run {Shown(at.Domain)} {Shown(at.Action)}: “{Shown(Core.Text.Prefix(at.Args, 60))}”?");
                 if (at.Domain == "jarvis")
                 {
+                    if (at.Action is "logs" or "diagnose" or "source")
+                        return new Verdict.Allow();
                     if (at.Action == "set")
                     {
                         if (Regex.IsMatch(at.Args, @"(?i)(?:^|\s)asks\s*=\s*['""]?(false|0|off|no)['""]?(?=\s|$)", O))

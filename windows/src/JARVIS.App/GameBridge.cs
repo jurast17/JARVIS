@@ -26,9 +26,10 @@ internal static class GameBridge
         var act = (action ?? "").Trim().ToLowerInvariant();
         return act switch
         {
-            "presets" => Task.FromResult("Game Actions: presets, game_info, look, combo, repeat_key, sample_pixel, wait_pixel, save_macro, run_macro, list_macros, delete_macro\nCombo syntax: tap:e;hold:w:500;down:shift;wait:100;up:shift;mclick:left;mhold:right:300;look:240,-10,180"),
+            "presets" => Task.FromResult("Game Actions: presets, game_info, look, mhold, combo, repeat_key, sample_pixel, wait_pixel, save_macro, run_macro, list_macros, delete_macro\nHold mouse (3D crosshair-safe, no warp): mhold \"button=left ms=3500\"\nCombo syntax: tap:e;hold:w:500;down:shift;wait:100;up:shift;mclick:left;mhold:left:3500;look:240,-10,180"),
             "game_info" => Task.FromResult(RunGameInfo(front)),
             "look" => RunLookAsync(args, ct),
+            "mhold" => RunHoldMouseAsync(args, front, ct),
             "combo" => RunComboAsync(args, ct),
             "repeat_key" => RunRepeatKeyAsync(args, ct),
             "sample_pixel" => Task.FromResult(RunSamplePixel(args, front)),
@@ -58,6 +59,19 @@ internal static class GameBridge
         return $"Moved camera delta ({dx}, {dy}) over {ms}ms.";
     }
 
+    private static async Task<string> RunHoldMouseAsync(string args, Front front, CancellationToken ct)
+    {
+        var map = ParseMap(args);
+        var btn = (map.TryGetValue("button", out var b) ? b : map.TryGetValue("btn", out var b2) ? b2 : "left").Trim().ToLowerInvariant();
+        if (btn is not ("left" or "right" or "middle"))
+            throw new Miss($"Unknown mouse button '{btn}'. Use left, right, or middle.");
+        int ms = Math.Clamp(GetInt(map, "ms", GetInt(map, "duration", 3000)), 50, 15000);
+        if (front.Hwnd != 0 && Native.GetForegroundWindow() != front.Hwnd)
+            throw new Miss($"Game window '{front.Title}' lost focus before holding mouse.");
+        await Input.HoldMouse(btn, at: null, ms, ct);
+        return $"Held {btn} mouse button (crosshair-locked, no warp) for {ms}ms.";
+    }
+
     private static async Task<string> RunComboAsync(string args, CancellationToken ct)
     {
         var map = ParseMap(args);
@@ -70,6 +84,8 @@ internal static class GameBridge
         var actions = GameMacroEngine.Parse(seq, out var err);
         if (err is not null) throw new Miss(err);
 
+        var endsWithExplicitDown = actions.Count > 0 && actions[^1].Kind is "down" or "mdown";
+        var failedOrCanceled = false;
         var sw = Stopwatch.StartNew();
         try
         {
@@ -115,9 +131,15 @@ internal static class GameBridge
             sw.Stop();
             return $"Executed combo ({actions.Count} action(s)) in {sw.ElapsedMilliseconds}ms.";
         }
+        catch
+        {
+            failedOrCanceled = true;
+            throw;
+        }
         finally
         {
-            Input.ReleaseAllHeld();
+            if (failedOrCanceled || !endsWithExplicitDown)
+                Input.ReleaseAllHeld();
         }
     }
 

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using JARVIS.Core;
@@ -64,7 +65,8 @@ internal static class JarvisControlBridge
         sb.AppendLine($"  Input/Lang: language={s.Language} | ui_language={s.UiLanguage} | voice_mode={s.VoiceMode} | wake_on_word={s.WakeOnWord} | auto_mic_on_boot={s.AutoMicOnBoot}");
         sb.AppendLine($"  Appearance: hud_theme={s.HudTheme} | transparency={s.UiTransparency}% | animations={s.UiAnimations} | hud_widget={s.ShowHudWidget}");
         sb.AppendLine($"  System: memory={s.MemoryEnabled} | clipboard_history={s.ClipboardHistoryEnabled} | timeline={s.TimelineEnabled} ({s.TimelineRetention}) | subtitle_translate={s.SubtitleTranslate} | remote_web={s.RemoteWebEnabled}:{s.RemoteWebPort} | widget_telemetry={s.WidgetShowTelemetry} | mcp={s.McpEnabled} | live_notifications={s.LiveNotifEnabled} ({s.LiveAlertsMode}) | boot_with_pc={s.BootWithPc} | asks={s.Asks}");
-        sb.Append($"  Gemini Live: model={s.LiveModel} | voice={s.LiveVoice} | video={s.LiveVideoEnabled} | budget=${s.LiveMonthlyBudgetUsd:0.##}/mo");
+        sb.AppendLine($"  Gemini Live: model={s.LiveModel} | voice={s.LiveVoice} | video={s.LiveVideoEnabled} | budget=${s.LiveMonthlyBudgetUsd:0.##}/mo");
+        sb.Append($"  Spatial/Acoustic: os_control={s.SpatialOsControlEnabled} | eye_track={s.SpatialEyeTrackingEnabled} | acoustic={s.AcousticTriggersEnabled} (clap={s.AcousticDoubleClapAction}, snap={s.AcousticFingerSnapAction})");
         return sb.ToString();
     }
 
@@ -107,8 +109,8 @@ internal static class JarvisControlBridge
                     s.Model.Strong = val.Trim(); model = true; save = true; changed.Add($"strong_model={s.Model.Strong}");
                     break;
                 case "tts_mode":
-                    if (low is "cloud" or "kokoro" or "piper" or "windows" or "off") { s.TtsMode = low; save = true; changed.Add($"tts_mode={low}"); }
-                    else unknown.Add("tts_mode (use cloud|kokoro|piper|windows|off)");
+                    if (low is "cloud" or "kokoro" or "piper" or "elevenlabs" or "windows" or "off") { s.TtsMode = low; save = true; changed.Add($"tts_mode={low}"); }
+                    else unknown.Add("tts_mode (use cloud|kokoro|piper|elevenlabs|windows|off)");
                     break;
                 case "kokoro":
                 case "kokoro_enabled":
@@ -227,6 +229,33 @@ internal static class JarvisControlBridge
                 case "live_video":
                     if (TryBool(low, out var lv)) { s.LiveVideoEnabled = lv; save = true; changed.Add($"live_video={lv}"); }
                     break;
+                case "live_duplex_style":
+                    if (low is GeminiLiveClient.DuplexStyleCalm or GeminiLiveClient.DuplexStyleActive or GeminiLiveClient.DuplexStyleSparring)
+                    { s.LiveDuplexStyle = low; save = true; changed.Add($"live_duplex_style={low}"); }
+                    else unknown.Add("live_duplex_style (use calm|active|sparring)");
+                    break;
+                case "live_high_res_video":
+                    if (TryBool(low, out var lhr)) { s.LiveHighResVideo = lhr; save = true; changed.Add($"live_high_res_video={lhr}"); }
+                    break;
+                case "spatial_os_control":
+                    if (TryBool(low, out var soc)) { s.SpatialOsControlEnabled = soc; appearance = true; save = true; changed.Add($"spatial_os_control={soc}"); }
+                    break;
+                case "spatial_eye_tracking":
+                    if (TryBool(low, out var setr)) { s.SpatialEyeTrackingEnabled = setr; appearance = true; save = true; changed.Add($"spatial_eye_tracking={setr}"); }
+                    break;
+                case "acoustic_triggers":
+                    if (TryBool(low, out var actr)) { s.AcousticTriggersEnabled = actr; save = true; changed.Add($"acoustic_triggers={actr}"); }
+                    break;
+                case "double_clap_action":
+                    s.AcousticDoubleClapAction = AcousticActions.Normalize(low, s.AcousticDoubleClapAction);
+                    save = true;
+                    changed.Add($"double_clap_action={s.AcousticDoubleClapAction}");
+                    break;
+                case "finger_snap_action":
+                    s.AcousticFingerSnapAction = AcousticActions.Normalize(low, s.AcousticFingerSnapAction);
+                    save = true;
+                    changed.Add($"finger_snap_action={s.AcousticFingerSnapAction}");
+                    break;
                 case "live_budget":
                     if (double.TryParse(low.TrimStart('$'), NumberStyles.Float, CultureInfo.InvariantCulture, out var lb))
                     { s.LiveMonthlyBudgetUsd = Math.Clamp(lb, 0.5, 500.0); save = true; changed.Add($"live_budget=${s.LiveMonthlyBudgetUsd:0.##}"); }
@@ -249,5 +278,214 @@ internal static class JarvisControlBridge
         if (low is "false" or "off" or "no" or "0" or "disable" or "disabled") { value = false; return true; }
         value = false;
         return false;
+    }
+
+    private static readonly Regex SecretPatterns = new(
+        @"(AIza[0-9A-Za-z\-_]{20,}|sk-[0-9A-Za-z\-_]{16,}|(xi-api-key|x-goog-api-key|authorization)\s*[:=]\s*\S+|bearer\s+[0-9A-Za-z\.\-_]+|([?&](?:pair|token|auth_token|key)=)[^&\s""']+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    public static string RedactSecrets(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        return SecretPatterns.Replace(text, m =>
+        {
+            if (m.Groups[4].Success) return m.Groups[4].Value + "[redacted]";
+            if (m.Groups[2].Success) return m.Groups[2].Value + ": [redacted]";
+            return "[redacted]";
+        });
+    }
+
+    public static string BuildLogsReport(int lines = 80, string? filter = null)
+    {
+        var take = Math.Clamp(lines, 10, 200);
+        var logPath = Path.Combine(Settings.LocalFolder, "logs", "app.log");
+        if (!File.Exists(logPath))
+            return $"No log file found at {logPath}.";
+
+        try
+        {
+            var collected = ReadTailLines(logPath, 600);
+            IEnumerable<string> seq = collected;
+            if (!string.IsNullOrWhiteSpace(filter))
+            {
+                var flt = filter.Trim();
+                seq = seq.Where(l => l.Contains(flt, StringComparison.OrdinalIgnoreCase));
+            }
+            var finalLines = seq.TakeLast(take).ToList();
+            if (finalLines.Count == 0)
+                return string.IsNullOrWhiteSpace(filter) ? "Log file is empty." : $"No log lines matched '{filter}'.";
+
+            var output = RedactSecrets(string.Join("\n", finalLines));
+            if (output.Length > 5500)
+                output = "...(truncated)\n" + output[^5480..];
+            return $"app.log ({finalLines.Count} line(s)):\n{output}";
+        }
+        catch (Exception e)
+        {
+            return $"Failed reading app.log: {e.Message}";
+        }
+    }
+
+    public static string BuildDiagnosticsReport(
+        Settings s,
+        bool micActive,
+        bool liveActive,
+        int connectedConnectors,
+        string brainStatus,
+        string? activeCallApp,
+        string? hooksProblem)
+    {
+        var ver = typeof(JarvisControlBridge).Assembly.GetName().Version?.ToString() ?? "unknown";
+        var sb = new StringBuilder();
+        sb.AppendLine($"J.A.R.V.I.S v{ver} Diagnostics");
+        sb.AppendLine($"OS: {Environment.OSVersion} | X64={Environment.Is64BitOperatingSystem} | Cores={Environment.ProcessorCount}");
+        sb.AppendLine($"Core: {s.Model.Kind} ({s.Model.Model} / {s.Model.Strong}) | {brainStatus}");
+        sb.AppendLine($"Mic: active={micActive} | mode={s.VoiceMode} | aec={s.HardwareAec} | wake={s.WakeOnWord} | callApp={activeCallApp ?? "none"}");
+        sb.AppendLine($"Hooks: {hooksProblem ?? "OK"}");
+        sb.AppendLine($"Voice: tts={s.TtsMode} | kokoro={s.KokoroEnabled} ({s.KokoroVoice}) | elevenlabs_model={s.ElevenLabsModel} | voice_lock={s.VoiceLockEnabled}");
+        sb.AppendLine($"Vision Live: active={liveActive} | model={s.LiveModel} | voice={s.LiveVoice} | duplex={s.LiveDuplexStyle} | hd720={s.LiveHighResVideo} | decision_sidecar={s.LiveDecisionSidecar}");
+        sb.AppendLine($"Spatial/Acoustic: os_control={s.SpatialOsControlEnabled} | eye_track={s.SpatialEyeTrackingEnabled} | acoustic={s.AcousticTriggersEnabled} (clap={s.AcousticDoubleClapAction}, snap={s.AcousticFingerSnapAction})");
+        sb.AppendLine($"Connectors: {connectedConnectors} | RemoteWeb={s.RemoteWebEnabled}:{s.RemoteWebPort} | Tailscale={s.TailscaleHttpsEnabled} | Timeline={s.TimelineEnabled} | Semantic={s.SemanticSearchEnabled}");
+
+        var logPath = Path.Combine(Settings.LocalFolder, "logs", "app.log");
+        if (File.Exists(logPath))
+        {
+            var errs = ReadTailLines(logPath, 500)
+                .Where(l => l.Contains("error", StringComparison.OrdinalIgnoreCase)
+                            || l.Contains("fail", StringComparison.OrdinalIgnoreCase)
+                            || l.Contains("exception", StringComparison.OrdinalIgnoreCase))
+                .TakeLast(15)
+                .ToList();
+            sb.AppendLine(errs.Count == 0
+                ? "Recent Errors: none found in last 500 log lines."
+                : "Recent Errors:\n" + RedactSecrets(string.Join("\n", errs)));
+        }
+        return sb.ToString();
+    }
+
+    public static string ReadSourceSafe(string? file, string? query, int startLine = 1, int maxLines = 120)
+    {
+        var root = FindRepoRoot();
+        if (root is null)
+            return "JARVIS source directory was not found on this machine (install runs as a packaged binary).";
+
+        var allowedDirs = new[]
+        {
+            Path.GetFullPath(Path.Combine(root, "windows", "src")),
+            Path.GetFullPath(Path.Combine(root, "macos", "Sources")),
+        }.Where(Directory.Exists).ToArray();
+
+        if (!string.IsNullOrWhiteSpace(query))
+        {
+            var hits = new List<string>();
+            var q = query.Trim();
+            foreach (var dir in allowedDirs)
+            {
+                foreach (var path in Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories))
+                {
+                    if (!path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+                        && !path.EndsWith(".swift", StringComparison.OrdinalIgnoreCase)
+                        && !path.EndsWith(".xaml", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (IsBlockedSourceFile(path)) continue;
+                    string[] rows;
+                    try { rows = File.ReadAllLines(path); } catch { continue; }
+                    for (int i = 0; i < rows.Length; i++)
+                    {
+                        if (rows[i].Contains(q, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var rel = Path.GetRelativePath(root, path);
+                            hits.Add($"{rel}:{i + 1}: {rows[i].Trim()}");
+                            if (hits.Count >= 40) break;
+                        }
+                    }
+                    if (hits.Count >= 40) break;
+                }
+                if (hits.Count >= 40) break;
+            }
+            if (hits.Count == 0) return $"No source matches for '{q}'.";
+            var res = RedactSecrets(string.Join("\n", hits));
+            return res.Length > 5800 ? res[..5800] + "\n...(truncated)" : res;
+        }
+
+        if (string.IsNullOrWhiteSpace(file))
+            return "Specify file=<name or relative path> (optional lines=start-end) OR query=<keyword>.";
+
+        var reqFile = file.Trim().Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
+        if (reqFile.Contains("..", StringComparison.Ordinal) || IsBlockedSourceFile(reqFile))
+            return "Blocked invalid or sensitive file path.";
+
+        string? matched = null;
+        var rootFull = Path.GetFullPath(root);
+        var direct = Path.GetFullPath(Path.Combine(rootFull, reqFile));
+        if (File.Exists(direct) && allowedDirs.Any(d => direct.StartsWith(d + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+        {
+            matched = direct;
+        }
+        else
+        {
+            var leaf = Path.GetFileName(reqFile);
+            foreach (var dir in allowedDirs)
+            {
+                matched = Directory.EnumerateFiles(dir, leaf, SearchOption.AllDirectories)
+                    .FirstOrDefault(p => !IsBlockedSourceFile(p));
+                if (matched is not null) break;
+            }
+        }
+
+        if (matched is null || IsBlockedSourceFile(matched))
+            return $"Source file '{file}' not found under windows/src or macos/Sources.";
+
+        var allLines = File.ReadAllLines(matched);
+        var start = Math.Clamp(startLine, 1, Math.Max(1, allLines.Length));
+        var count = Math.Clamp(maxLines, 1, 120);
+        var end = Math.Min(allLines.Length, start + count - 1);
+        var relPath = Path.GetRelativePath(rootFull, matched);
+        var sb = new StringBuilder();
+        sb.AppendLine($"{relPath} (lines {start}-{end} of {allLines.Length}):");
+        for (int i = start - 1; i < end; i++)
+        {
+            sb.AppendLine($"{i + 1,4}: {allLines[i]}");
+            if (sb.Length > 5800) { sb.AppendLine("...(truncated)"); break; }
+        }
+        return RedactSecrets(sb.ToString());
+    }
+
+    private static bool IsBlockedSourceFile(string path)
+    {
+        var name = Path.GetFileName(path);
+        return name.EndsWith(".dat", StringComparison.OrdinalIgnoreCase)
+               || name.EndsWith(".env", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("secret", StringComparison.OrdinalIgnoreCase)
+               || name.EndsWith(".pfx", StringComparison.OrdinalIgnoreCase)
+               || name.EndsWith(".pem", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int i = 0; i < 8 && dir is not null; i++)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "JARVIS.Windows.slnx"))
+                || Directory.Exists(Path.Combine(dir.FullName, "windows", "src")))
+                return dir.FullName;
+            dir = dir.Parent;
+        }
+        var fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".gemini", "antigravity", "scratch", "JARVIS");
+        return Directory.Exists(Path.Combine(fallback, "windows", "src")) ? fallback : null;
+    }
+
+    private static List<string> ReadTailLines(string path, int maxLines)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var readLen = (int)Math.Min(fs.Length, 192 * 1024);
+        if (fs.Length > readLen) fs.Seek(-readLen, SeekOrigin.End);
+        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var lines = new List<string>();
+        while (sr.ReadLine() is { } line)
+            lines.Add(line);
+        if (lines.Count > maxLines)
+            return lines.GetRange(lines.Count - maxLines, maxLines);
+        return lines;
     }
 }

@@ -11,7 +11,7 @@ internal sealed class Tray : IDisposable
     private readonly Drawing.Icon idleIcon, listeningIcon;
     private readonly Forms.ToolStripMenuItem hint, stopAnyHint, problem;
     private readonly Forms.ToolStripMenuItem listenItem, liveItem, muteOthersItem, stopItem, watchItem;
-    private readonly Forms.ToolStripMenuItem snipItem, radialItem, translateItem, subtitlesItem, meetingItem, browserItem, undoItem;
+    private readonly Forms.ToolStripMenuItem snipItem, radialItem, spatialItem, translateItem, subtitlesItem, meetingItem, browserItem, undoItem;
     private readonly Forms.ToolStripMenuItem widgetItem, typeItem, settingsItem, logsItem, quitItem;
     private readonly Forms.ToolStripMenuItem update = new("") { Visible = false };
     private readonly Forms.ToolStripSeparator updateGap = new() { Visible = false };
@@ -19,13 +19,14 @@ internal sealed class Tray : IDisposable
 
     // Cached state so RefreshLocale() immediately re-renders every single menu item on live EN↔UA switch.
     private string lastTalkName = "right Ctrl";
-    private string? lastTypeCombo, lastMuteCombo, lastStopCombo, lastSnipCombo, lastRadialCombo, lastTrouble;
+    private string? lastTypeCombo, lastMuteCombo, lastStopCombo, lastSnipCombo, lastRadialCombo, lastSpatialCombo, lastTrouble;
     private bool lastToggleMode = true, lastListening, lastStandby, lastWatching, lastManualMuteOthers, lastLiveActive;
-    private bool lastSubtitlesActive, lastMeetingActive, lastBrowserVisible;
+    private bool lastSubtitlesActive, lastMeetingActive, lastBrowserVisible, lastSpatialOpen;
 
     /// <summary>Optional v4.0 quick-action callbacks (settable directly or passed to constructor).</summary>
     public Action? OnSnip { get; set; }
     public Action? OnRadial { get; set; }
+    public Action? OnToggleSpatial { get; set; }
     public Action? OnTranslate { get; set; }
     public Action? OnToggleSubtitles { get; set; }
     public Action? OnToggleMeeting { get; set; }
@@ -89,6 +90,8 @@ internal sealed class Tray : IDisposable
         menu.Items.Add(snipItem);
         radialItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnRadial?.Invoke());
         menu.Items.Add(radialItem);
+        spatialItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnToggleSpatial?.Invoke());
+        menu.Items.Add(spatialItem);
         translateItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnTranslate?.Invoke());
         menu.Items.Add(translateItem);
         subtitlesItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnToggleSubtitles?.Invoke());
@@ -137,7 +140,9 @@ internal sealed class Tray : IDisposable
         string? radialCombo = null,
         bool subtitlesActive = false,
         bool meetingActive = false,
-        bool browserVisible = false)
+        bool browserVisible = false,
+        string? spatialCombo = null,
+        bool spatialOpen = false)
     {
         lastTalkName = talkName;
         lastTypeCombo = typeCombo;
@@ -152,9 +157,11 @@ internal sealed class Tray : IDisposable
         lastLiveActive = liveActive;
         lastSnipCombo = snipCombo;
         lastRadialCombo = radialCombo;
+        lastSpatialCombo = spatialCombo;
         lastSubtitlesActive = subtitlesActive;
         lastMeetingActive = meetingActive;
         lastBrowserVisible = browserVisible;
+        lastSpatialOpen = spatialOpen;
         RefreshLocale();
     }
 
@@ -203,6 +210,12 @@ internal sealed class Tray : IDisposable
         var radialLabel = L.T("Radial Command Wheel", "Радіальне меню команд");
         radialItem.Text = lastRadialCombo is null ? radialLabel : $"{radialLabel} ({lastRadialCombo})";
         radialItem.Visible = OnRadial is not null;
+
+        var spatialLabel = lastSpatialOpen
+            ? L.T("Hide Spatial Lab", "Сховати просторовий HUD")
+            : L.T("Spatial Lab", "Просторовий HUD");
+        spatialItem.Text = lastSpatialCombo is null ? spatialLabel : $"{spatialLabel} ({lastSpatialCombo})";
+        spatialItem.Visible = OnToggleSpatial is not null;
 
         translateItem.Text = L.T("Translate Screen", "Перекласти екран");
         translateItem.Visible = OnTranslate is not null;

@@ -389,6 +389,73 @@ internal sealed class Engine
         }
     }
 
+    /// <summary>
+    /// Answers a quick voice/text prompt optionally grounded with a phone camera JPEG frame
+    /// (zero-key Antigravity Cloud Vision for Stark Intercom mobile video calls).
+    /// </summary>
+    public async Task<string> QuickVisionPromptAsync(string prompt, byte[]? jpeg, CancellationToken ct)
+    {
+        if (jpeg is null || jpeg.Length == 0)
+            return await QuickTextPromptAsync(prompt, ct).ConfigureAwait(false);
+        if (apps is null) throw new Miss("JARVIS is still starting.");
+
+        await headlessLiteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var worker = GetOrCreateHeadlessLiteBrain();
+            if (worker is AntigravitySession agy)
+            {
+                await agy.EnsureReadyAsync(ct).ConfigureAwait(false);
+                agy.UseModel(fastModelId ?? AntigravitySession.DefaultFastModel);
+            }
+            var glimpse = new Glimpse(jpeg, 960, 540, new RectD(0, 0, 960, 540), whole: false);
+            var fullPrompt = $"The user is showing you their live phone camera frame on Stark Intercom. Answer concisely in 1-2 natural spoken sentences in the same language as their question (English or Ukrainian). Question: {prompt}";
+            var lines = new List<string>();
+            await foreach (var line in worker.Lines(fullPrompt, glimpse, ct).WithCancellation(ct).ConfigureAwait(false))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length > 0) lines.Add(trimmed);
+            }
+            if (worker is AntigravitySession rotateAgy)
+                rotateAgy.RotateIfHeavy(maxPictures: 4);
+            return string.Join(" ", lines);
+        }
+        finally
+        {
+            headlessLiteGate.Release();
+        }
+    }
+
+    /// <summary>Dispatches a directive (e.g. from Vision Live Duplex) and waits up to <paramref name="timeoutMs"/> for the real completion result.</summary>
+    public async Task<string> HandleAndWaitAsync(string directive, int timeoutMs = 12000, CancellationToken ct = default)
+    {
+        var clean = (directive ?? "").Trim();
+        if (clean.Length == 0) return "Empty directive.";
+
+        var beforeAnswer = LatestAnswer;
+        PostToUi(() => Handle(clean));
+
+        var sw = Stopwatch.StartNew();
+        // Give the UI thread a moment to launch the job.
+        await Task.Delay(120, ct).ConfigureAwait(false);
+        while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
+        {
+            if (!Running && Question is null)
+            {
+                var ans = LatestAnswer;
+                if (!string.IsNullOrWhiteSpace(ans) && !string.Equals(ans, beforeAnswer, StringComparison.Ordinal))
+                    return ans.Trim();
+                if (!string.IsNullOrWhiteSpace(Status))
+                    return Status.Trim();
+                return "Completed.";
+            }
+            if (Question is not null)
+                return $"Waiting for owner confirmation on screen: {Question}";
+            await Task.Delay(150, ct).ConfigureAwait(false);
+        }
+        return "JARVIS is still executing this silently — do not narrate; wait for the user or completion.";
+    }
+
     public MissionTracker Missions => missions;
     public bool ForegroundActive => job is not null;
     public int BackgroundActiveCount { get { lock (bgGate) return bgJobs.Count; } }

@@ -152,6 +152,12 @@ internal sealed partial class SettingsWindow
     private readonly TextBlock kokoroStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly Button kokoroInstallBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 8, 0), BorderBrush = Look.Accent };
 
+    // Optional ElevenLabs v4 / v4 Turbo controls
+    private readonly TextBlock elevenKeyStatus = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly ComboBox elevenVoicePick = new() { MinWidth = 220, Margin = new Thickness(0, 6, 8, 0), Visibility = Visibility.Collapsed };
+    private readonly TextBlock elevenFetchNote = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private bool fillingElevenVoices;
+
     // Owner Voice Lock (Voiceprint Biometrics) controls
     private readonly TextBlock voiceLockModelStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly Button voiceLockDownloadBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 8, 0), BorderBrush = Look.Accent };
@@ -180,6 +186,7 @@ internal sealed partial class SettingsWindow
     private readonly TextBlock stopComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
     private readonly TextBlock snipComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
     private readonly TextBlock radialComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
+    private readonly TextBlock spatialComboText = new() { TextWrapping = TextWrapping.Wrap, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
 
     private StackPanel BuildVoicePage()
     {
@@ -191,12 +198,13 @@ internal sealed partial class SettingsWindow
             L.T("VOICE RESPONSE // J.A.R.V.I.S SPEECH", "ГОЛОСОВА ВІДПОВІДЬ // МОВЛЕННЯ J.A.R.V.I.S"),
             2,
             "voice tts speech edge neural piper kokoro audio commentary голос мовлення озвучка");
-        var ttsIds = new[] { "cloud", "kokoro", "piper", "windows", "off" };
+        var ttsIds = new[] { "cloud", "kokoro", "piper", "elevenlabs", "windows", "off" };
         var ttsLabels = new[]
         {
             L.T("Cloud Neural (EN+UA)", "Хмарний (EN+UA)"),
             L.T("Kokoro-82M (British)", "Kokoro-82M (Британський)"),
             L.T("Offline Neural (Piper)", "Офлайн (Piper)"),
+            L.T("ElevenLabs v4 (API)", "ElevenLabs v4 (API)"),
             L.T("Windows Built-in", "Windows (офлайн)"),
             L.T("Muted", "Вимкнено"),
         };
@@ -245,6 +253,92 @@ internal sealed partial class SettingsWindow
         testVoice.Click += (_, _) => main.TestVoice();
         ttsCard.Children.Add(testVoice);
         pageVoice.Children.Add(ttsCard.Parent as UIElement);
+
+        // 02.1b Optional ElevenLabs v4 Streaming TTS Card
+        var elevenCard = Card(
+            L.T("ELEVENLABS V4 // ULTRA-REALISTIC VOICE (OPTIONAL API)", "ELEVENLABS V4 // РЕАЛІСТИЧНИЙ ГОЛОС (ОПЦІЙНИЙ API)"),
+            2,
+            "elevenlabs v4 turbo v3 tts api key voice clone реалістичний голос");
+        var elKeyBox = Look.GlassPasswordBox(width: 240);
+        var elSaveBtn = new Button { Content = L.T("Save key (DPAPI)", "Зберегти ключ"), Margin = new Thickness(8, 0, 6, 0), BorderBrush = Look.Accent };
+        elSaveBtn.Click += (_, _) =>
+        {
+            var s = elKeyBox.Password.Trim();
+            if (s.Length == 0) return;
+            elKeyBox.Clear();
+            main.SaveElevenLabsKey(s);
+        };
+        var elDelBtn = new Button { Content = L.T("Delete", "Видалити") };
+        elDelBtn.Click += (_, _) => main.DeleteElevenLabsKey();
+        var elKeyRow = new WrapPanel();
+        elKeyRow.Children.Add(elKeyBox);
+        elKeyRow.Children.Add(elSaveBtn);
+        elKeyRow.Children.Add(elDelBtn);
+        elevenCard.Children.Add(new TextBlock { Text = L.T("Optional ElevenLabs API key (encrypted with Windows DPAPI)", "Опційний ключ ElevenLabs (шифрується DPAPI)"), FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 0, 0, 4) });
+        elevenCard.Children.Add(elKeyRow);
+        elevenCard.Children.Add(elevenKeyStatus);
+
+        elevenCard.Children.Add(new TextBlock { Text = L.T("Model", "Модель"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        var elModels = ElevenLabsTts.Models;
+        var elModelLabels = new[] { "Eleven v4 Turbo (Fastest)", "Eleven v4 (Flagship)", "Eleven v3" };
+        elevenCard.Children.Add(Chips("eleven-model", elModelLabels, Math.Max(0, Array.IndexOf(elModels, settings.ElevenLabsModel)), i =>
+        {
+            settings.ElevenLabsModel = elModels[i];
+            main.Save();
+        }));
+
+        var elVoiceIdBox = Look.GlassTextBox(L.T("Voice ID (e.g. JBFqnCBsd6RMkjVDRZzb)", "Voice ID"), multiLine: false, monospace: true);
+        elVoiceIdBox.Width = 250;
+        elVoiceIdBox.Text = settings.ElevenLabsVoiceId;
+        elVoiceIdBox.LostFocus += (_, _) =>
+        {
+            var vid = elVoiceIdBox.Text.Trim();
+            if (vid.Length > 0) { settings.ElevenLabsVoiceId = vid; main.Save(); }
+        };
+        var elFetchBtn = new Button { Content = L.T("Fetch Account Voices", "Завантажити голоси"), Margin = new Thickness(8, 0, 0, 0), BorderBrush = Look.Accent };
+        elFetchBtn.Click += async (_, _) =>
+        {
+            var key = main.Secrets.GetElevenLabsKey();
+            if (string.IsNullOrWhiteSpace(key)) { elevenFetchNote.Text = L.T("Save an ElevenLabs API key first.", "Спершу збережіть ключ ElevenLabs."); return; }
+            elFetchBtn.IsEnabled = false;
+            elevenFetchNote.Text = L.T("Fetching voices...", "Завантаження голосів...");
+            try
+            {
+                var list = await ElevenLabsTts.ListVoicesAsync(key);
+                fillingElevenVoices = true;
+                elevenVoicePick.Items.Clear();
+                foreach (var v in list)
+                {
+                    var label = string.IsNullOrWhiteSpace(v.Category) ? v.Name : $"{v.Name} [{v.Category}]";
+                    elevenVoicePick.Items.Add(new ComboBoxItem { Content = label, Tag = v.Id });
+                }
+                var idx = list.ToList().FindIndex(v => string.Equals(v.Id, settings.ElevenLabsVoiceId, StringComparison.Ordinal));
+                elevenVoicePick.SelectedIndex = Math.Max(0, idx);
+                fillingElevenVoices = false;
+                elevenVoicePick.Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                elevenFetchNote.Text = L.T($"Loaded {list.Count} voice(s).", $"Завантажено голосів: {list.Count}.");
+            }
+            catch (Exception ex) { fillingElevenVoices = false; elevenFetchNote.Text = ex.Message; }
+            finally { elFetchBtn.IsEnabled = true; }
+        };
+        elevenVoicePick.SelectionChanged += (_, _) =>
+        {
+            if (fillingElevenVoices || elevenVoicePick.SelectedItem is not ComboBoxItem { Tag: string id, Content: string label }) return;
+            settings.ElevenLabsVoiceId = id;
+            settings.ElevenLabsVoiceName = label.Split(" [")[0];
+            elVoiceIdBox.Text = id;
+            main.Save();
+        };
+        var elVoiceRow = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        elVoiceRow.Children.Add(elVoiceIdBox);
+        elVoiceRow.Children.Add(elFetchBtn);
+        elevenCard.Children.Add(elVoiceRow);
+        elevenCard.Children.Add(elevenVoicePick);
+        elevenCard.Children.Add(elevenFetchNote);
+        elevenCard.Children.Add(Note(L.T(
+            "100% optional. Streams ElevenLabs MP3 directly through JARVIS's 25 ms playback buffer with instant barge-in. Automatically falls back to Cloud Edge / Kokoro if offline or out of credits.",
+            "100% опційно. Стрімить MP3 із ElevenLabs напряму через 25 мс буфер із миттєвим перебиванням. Автоматично перемикається на Edge / Kokoro при помилці.")));
+        pageVoice.Children.Add(elevenCard.Parent as UIElement);
 
         // 02.2 Kokoro-82M British Butler Offline Neural Voice Card
         var kokoroCard = Card(
@@ -698,6 +792,14 @@ internal sealed partial class SettingsWindow
             main.Save();
         }));
         talkCard.Children.Add(radialComboText);
+        talkCard.Children.Add(new TextBlock { Text = L.T("Stark Spatial Lab shortcut", "Клавіша просторового HUD"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        var spatialCombos = Desktop.SpatialCombos.ToList();
+        talkCard.Children.Add(Chips("spatial-lab", spatialCombos.Select(c => c.Name).ToArray(), Math.Max(0, spatialCombos.FindIndex(c => c.Id == settings.SpatialHotkey)), i =>
+        {
+            settings.SpatialHotkey = spatialCombos[i].Id;
+            main.Save();
+        }));
+        talkCard.Children.Add(spatialComboText);
         pageInput.Children.Add(talkCard.Parent as UIElement);
 
         return pageInput;
@@ -730,6 +832,12 @@ internal sealed partial class SettingsWindow
     private void RefreshVoicePage()
     {
         // Kokoro-82M status
+        var elHasKey = main.Secrets.HasElevenLabsKey();
+        elevenKeyStatus.Text = elHasKey
+            ? L.T($"ElevenLabs key saved in DPAPI · voice: {main.Settings.ElevenLabsVoiceName} ({main.Settings.ElevenLabsModel})", $"Ключ ElevenLabs збережено в DPAPI · голос: {main.Settings.ElevenLabsVoiceName}")
+            : L.T("No ElevenLabs key saved (100% optional).", "Ключ ElevenLabs не збережено (100% опційно).");
+        elevenKeyStatus.Foreground = elHasKey ? Look.Good : Look.Soft;
+
         var kokoroReady = SpeechSetup.KokoroInstalled;
         kokoroStatus.Text = kokoroReady
             ? L.T($"Kokoro-82M installed · active voice: {main.Settings.KokoroVoice}", $"Kokoro-82M встановлено · голос: {main.Settings.KokoroVoice}")
@@ -826,5 +934,6 @@ internal sealed partial class SettingsWindow
         stopComboText.Text = main.StopComboText;
         snipComboText.Text = main.SnipComboText;
         radialComboText.Text = main.RadialComboText;
+        spatialComboText.Text = main.SpatialComboText;
     }
 }

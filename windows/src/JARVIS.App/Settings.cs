@@ -132,6 +132,32 @@ internal sealed class Settings
     [JsonPropertyName("liveVideo")] public bool LiveVideoEnabled { get; set; } = true;
     /// <summary>True: use optional gemini-decision-2 (~200ms, $0.10/1M in, $0 out) sidecar for Live safety/privacy gating, Watch Mode change filtering, and fast visual verification.</summary>
     [JsonPropertyName("liveDecisionSidecar")] public bool LiveDecisionSidecar { get; set; } = true;
+    /// <summary>Duplex personality preset: "calm" (low BC + low INT), "active" (high BC + low INT), or "sparring" (high BC + high INT).</summary>
+    [JsonPropertyName("liveDuplexStyle")] public string LiveDuplexStyle { get; set; } = GeminiLiveClient.DuplexStyleCalm;
+    /// <summary>True: stream crisp 1280x720 WebSocket JPEG frames in Vision Live mode (false = compact 640x360).</summary>
+    [JsonPropertyName("liveHighResVideo")] public bool LiveHighResVideo { get; set; } = true;
+    /// <summary>Optional ElevenLabs streaming TTS model ("eleven_v4_turbo", "eleven_v4", or "eleven_v3").</summary>
+    [JsonPropertyName("elevenLabsModel")] public string ElevenLabsModel { get; set; } = ElevenLabsTts.DefaultModel;
+    /// <summary>Optional ElevenLabs voice ID (default George).</summary>
+    [JsonPropertyName("elevenLabsVoiceId")] public string ElevenLabsVoiceId { get; set; } = ElevenLabsTts.DefaultVoiceId;
+    /// <summary>Display name of the selected ElevenLabs voice.</summary>
+    [JsonPropertyName("elevenLabsVoiceName")] public string ElevenLabsVoiceName { get; set; } = ElevenLabsTts.DefaultVoiceName;
+    /// <summary>Global shortcut to toggle the Stark Spatial Lab (hand-gesture HUD &amp; mind-map workspace).</summary>
+    [JsonPropertyName("spatialHotkey")] public string SpatialHotkey { get; set; } = "alt+shift+h";
+    /// <summary>Allow Spatial Lab hand gestures to scroll/zoom/swipe the active desktop app.</summary>
+    [JsonPropertyName("spatialOsControl")] public bool SpatialOsControlEnabled { get; set; } = true;
+    /// <summary>Enable optional FaceLandmarker eye/attention tracking inside Spatial Lab.</summary>
+    [JsonPropertyName("spatialEyeTracking")] public bool SpatialEyeTrackingEnabled { get; set; } = false;
+    /// <summary>Pause/resume media automatically when looking away from screen (requires Eye Tracking).</summary>
+    [JsonPropertyName("spatialEyeAutoPauseMedia")] public bool SpatialEyeAutoPauseMedia { get; set; } = false;
+    /// <summary>Listen locally on the open mic for hands-free Double-Clap and Finger-Snap triggers.</summary>
+    [JsonPropertyName("acousticTriggersEnabled")] public bool AcousticTriggersEnabled { get; set; } = false;
+    /// <summary>Action ID triggered by a double-clap.</summary>
+    [JsonPropertyName("acousticDoubleClapAction")] public string AcousticDoubleClapAction { get; set; } = AcousticActions.ToggleMic;
+    /// <summary>Action ID triggered by a crisp finger snap.</summary>
+    [JsonPropertyName("acousticFingerSnapAction")] public string AcousticFingerSnapAction { get; set; } = AcousticActions.ToggleSpatial;
+    /// <summary>Configurable posture macro bindings (thumbs_up, victory_peace, open_palm, fist).</summary>
+    [JsonPropertyName("spatialGestureMacros")] public Dictionary<string, string> SpatialGestureMacros { get; set; } = SpatialWorkspaceProtocol.DefaultGestureBindings();
     /// <summary>Monthly spend cap in USD for optional Gemini Live API sessions.</summary>
     [JsonPropertyName("liveBudgetUsd")] public double LiveMonthlyBudgetUsd { get; set; } = 8.0;
     /// <summary>Auto-stop idle Gemini Live sessions after this many seconds (60..1800).</summary>
@@ -164,6 +190,7 @@ internal sealed class Settings
                 if (!Desktop.StopCombos.Any(c => c.Id == s.StopHotkey)) s.StopHotkey = Desktop.StopCombos[0].Id;
                 if (!Desktop.SnipCombos.Any(c => c.Id == s.SnipHotkey)) s.SnipHotkey = Desktop.SnipCombos[0].Id;
                 if (!Desktop.RadialCombos.Any(c => c.Id == s.RadialHotkey)) s.RadialHotkey = Desktop.RadialCombos[0].Id;
+                if (!Desktop.SpatialCombos.Any(c => c.Id == s.SpatialHotkey)) s.SpatialHotkey = Desktop.SpatialCombos[0].Id;
                 if (s.TimelineRetention is not ("24h" or "72h" or "7d")) s.TimelineRetention = "24h";
                 if (s.SubtitleTranslate is not ("off" or "to_uk" or "to_en")) s.SubtitleTranslate = "off";
                 if (s.SubtitleLeft is { } sl && !double.IsFinite(sl)) s.SubtitleLeft = null;
@@ -176,7 +203,15 @@ internal sealed class Settings
                 if (s.UiLanguage is not ("en" or "uk")) s.UiLanguage = "en";
                 if (s.VoiceMode is not ("toggle" or "hold")) s.VoiceMode = "toggle";
                 if (s.Pictures is not ("auto" or "on" or "off")) s.Pictures = "auto";
-                if (s.TtsMode is not ("cloud" or "kokoro" or "piper" or "windows" or "off")) s.TtsMode = "cloud";
+                if (s.TtsMode is not ("cloud" or "kokoro" or "piper" or "windows" or "elevenlabs" or "off")) s.TtsMode = "cloud";
+                if (string.IsNullOrWhiteSpace(s.ElevenLabsModel)) s.ElevenLabsModel = ElevenLabsTts.DefaultModel;
+                if (string.IsNullOrWhiteSpace(s.ElevenLabsVoiceId)) s.ElevenLabsVoiceId = ElevenLabsTts.DefaultVoiceId;
+                if (string.IsNullOrWhiteSpace(s.ElevenLabsVoiceName)) s.ElevenLabsVoiceName = ElevenLabsTts.DefaultVoiceName;
+                if (s.LiveDuplexStyle is not (GeminiLiveClient.DuplexStyleCalm or GeminiLiveClient.DuplexStyleActive or GeminiLiveClient.DuplexStyleSparring))
+                    s.LiveDuplexStyle = GeminiLiveClient.DuplexStyleCalm;
+                s.AcousticDoubleClapAction = AcousticActions.Normalize(s.AcousticDoubleClapAction, AcousticActions.ToggleMic);
+                s.AcousticFingerSnapAction = AcousticActions.Normalize(s.AcousticFingerSnapAction, AcousticActions.ToggleSpatial);
+                s.SpatialGestureMacros = SpatialWorkspaceProtocol.NormalizeBindings(s.SpatialGestureMacros);
                 if (string.IsNullOrWhiteSpace(s.KokoroVoice)) s.KokoroVoice = PiperTts.DefaultKokoroVoice;
                 s.VoiceLockThreshold = Math.Clamp(float.IsFinite(s.VoiceLockThreshold) ? s.VoiceLockThreshold : VoiceBiometrics.DefaultThreshold, 0.25f, 0.95f);
                 if (s.WakeWordGuard is not ("off" or "auto" or "always")) s.WakeWordGuard = "auto";

@@ -1,0 +1,177 @@
+using JARVIS.Core;
+using Xunit;
+
+namespace JARVIS.Core.Tests;
+
+public sealed class Phase42SpatialAndAcousticTests
+{
+    private const int Sr = 16_000;
+
+    private static float[] MakeSilence(int ms) => new float[Sr * ms / 1000];
+
+    private static float[] MakeHighFreqImpulse(int ms, float amp)
+    {
+        var buf = new float[Sr * ms / 1000];
+        for (int i = 0; i < buf.Length; i++)
+            buf[i] = (i % 2 == 0 ? 1f : -1f) * amp * (1f - i / (float)Math.Max(1, buf.Length) * 0.4f);
+        return buf;
+    }
+
+    private static float[] MakeLowFreqTone(int ms, float freqHz, float amp)
+    {
+        var buf = new float[Sr * ms / 1000];
+        for (int i = 0; i < buf.Length; i++)
+            buf[i] = MathF.Sin(2f * MathF.PI * freqHz * i / Sr) * amp;
+        return buf;
+    }
+
+    private static AcousticTriggerKind Feed(AcousticTriggerDetector det, float[] audio, ref long nowMs)
+    {
+        const int chunkMs = 20;
+        var chunkSamples = Sr * chunkMs / 1000;
+        var hit = AcousticTriggerKind.None;
+        for (int i = 0; i < audio.Length; i += chunkSamples)
+        {
+            var len = Math.Min(chunkSamples, audio.Length - i);
+            nowMs += (long)Math.Round(len * 1000.0 / Sr);
+            var res = det.Process(audio.AsSpan(i, len), Sr, nowMs);
+            if (res != AcousticTriggerKind.None) hit = res;
+        }
+        return hit;
+    }
+
+    [Fact]
+    public void AcousticDetector_DetectsDoubleClap()
+    {
+        var det = new AcousticTriggerDetector();
+        long t = 0;
+
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(100), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(235), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t));
+        var second = Feed(det, MakeSilence(40), ref t);
+        Assert.Equal(AcousticTriggerKind.DoubleClap, second);
+    }
+
+    [Fact]
+    public void AcousticDetector_DetectsSingleFingerSnapAfterSettle()
+    {
+        var det = new AcousticTriggerDetector();
+        long t = 0;
+
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(80), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(20, 0.55f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(120), ref t));
+        var snap = Feed(det, MakeSilence(560), ref t);
+        Assert.Equal(AcousticTriggerKind.FingerSnap, snap);
+    }
+
+    [Fact]
+    public void AcousticDetector_RejectsSustainedLowFrequencySpeech()
+    {
+        var det = new AcousticTriggerDetector();
+        long t = 0;
+
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(80), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeLowFreqTone(180, 220f, 0.45f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(650), ref t));
+    }
+
+    [Fact]
+    public void AcousticDetector_EnforcesRefractoryCooldown()
+    {
+        var det = new AcousticTriggerDetector();
+        long t = 0;
+
+        Feed(det, MakeSilence(80), ref t);
+        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
+        Feed(det, MakeSilence(220), ref t);
+        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
+        Assert.Equal(AcousticTriggerKind.DoubleClap, Feed(det, MakeSilence(40), ref t));
+
+        // Repeat within 1800 ms cooldown -> must be ignored.
+        Feed(det, MakeSilence(400), ref t);
+        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
+        Feed(det, MakeSilence(220), ref t);
+        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(40), ref t));
+    }
+
+    [Fact]
+    public void SpatialWorkspaceProtocol_BuildsBilingualHtmlWithMediaPipeAndNoSetInterval()
+    {
+        var enHtml = SpatialWorkspaceProtocol.BuildSpatialHtml("en", "stark", true, true, "{}", "{\"nodes\":[],\"edges\":[]}");
+        Assert.Contains("HandLandmarker", enHtml);
+        Assert.Contains("FaceLandmarker", enHtml);
+        Assert.Contains("trashVortex", enHtml);
+        Assert.Contains("os_scroll", enHtml);
+        Assert.Contains("os_zoom", enHtml);
+        Assert.Contains("os_swipe", enHtml);
+        Assert.Contains("gesture_macro", enHtml);
+        Assert.Contains("expand_node", enHtml);
+        Assert.Contains("attention_state", enHtml);
+        Assert.Contains("Mouse & Touch Mode", enHtml);
+        Assert.DoesNotContain("setInterval(", enHtml);
+
+        var ukHtml = SpatialWorkspaceProtocol.BuildSpatialHtml("uk", "gold", false, false, "{}", "{\"nodes\":[],\"edges\":[]}");
+        Assert.Contains("<html lang=\"uk\">", ukHtml);
+        Assert.Contains("КИНУТИ ДЛЯ ВИДАЛЕННЯ", ukHtml);
+        Assert.Contains("#FFD166", ukHtml);
+    }
+
+    [Fact]
+    public void SpatialWorkspaceProtocol_ParsesJsonChartsAndFallsBackToBullets()
+    {
+        const string jsonReply = """
+            ```json
+            {"nodes":[
+              {"title":"Power Core","body":"Arc output stable","accent":"cyan","chart":{"type":"bar","unit":"%","points":[{"label":"A","value":90},{"label":"B","value":75}]}},
+              {"title":"Thermal","body":"Nominal range","accent":"emerald","chart":{"type":"radial","unit":"%","points":[{"label":"T","value":62},{"label":"Max","value":100}]}}
+            ]}
+            ```
+            """;
+        var (nodes, edges) = SpatialWorkspaceProtocol.ParseExpansionResponse(jsonReply, "root", 10, 20);
+        Assert.Equal(2, nodes.Count);
+        Assert.Equal(2, edges.Count);
+        Assert.All(edges, e => Assert.Equal("root", e.From));
+        Assert.NotNull(nodes[0].Chart);
+        Assert.Equal("bar", nodes[0].Chart!.Type);
+        Assert.Equal(2, nodes[0].Chart!.Points.Count);
+        Assert.Equal("radial", nodes[1].Chart!.Type);
+
+        const string bulletReply = """
+            - Concept One: First idea
+            - Concept Two: Second idea
+            - Concept Three: Third idea
+            """;
+        var (bNodes, bEdges) = SpatialWorkspaceProtocol.ParseExpansionResponse(bulletReply, "p1", 0, 0);
+        Assert.Equal(3, bNodes.Count);
+        Assert.Equal(3, bEdges.Count);
+        Assert.Equal("Concept One", bNodes[0].Title);
+    }
+
+    [Fact]
+    public void SpatialWorkspaceProtocol_DefaultBindingsCoverAllFourPostures()
+    {
+        var b = SpatialWorkspaceProtocol.DefaultGestureBindings();
+        Assert.Equal(4, b.Count);
+        foreach (var g in SpatialWorkspaceProtocol.SupportedGestures)
+            Assert.True(b.ContainsKey(g));
+    }
+
+    [Fact]
+    public void DesktopAndIntentToolSelector_ExposeSpatialHotkeyAndTriggers()
+    {
+        var order = Desktop.SpatialComboOrder("ctrl+alt+h").ToList();
+        Assert.Equal("ctrl+alt+h", order[0].Id);
+        Assert.Equal(4, order.Count);
+
+        var enCard = IntentToolSelector.SelectToolCards("open spatial lab mind map with hand gestures", "explorer.exe", "Desktop");
+        Assert.Contains("toggle_spatial", enCard);
+        Assert.Contains("spatial_spawn", enCard);
+
+        var ukCard = IntentToolSelector.SelectToolCards("відкрий просторовий інтерфейс і жести", "explorer.exe", "Desktop");
+        Assert.Contains("toggle_spatial", ukCard);
+    }
+}

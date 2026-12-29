@@ -39,6 +39,10 @@ internal sealed class AudioFocus : IDisposable
     {
         "audiodg", "svchost", "system", "idle", "explorer", "searchhost", "startmenuexperiencehost",
         "nvidia broadcast", "nvcontainer", "speechruntime",
+        "obs64", "obs32", "obs", "streamlabs", "streamlabs obs", "xsplit",
+        "voicemeeter", "voicemeeterpro", "voicemeeter8", "audacity",
+        "javaw", "java", "minecraft", "minecraft.windows",
+        "gamebar", "xboxgamebar", "amdsoftware", "geforceexperience",
     };
 
     /// <summary>Returns the name of another running app actively capturing microphone audio (e.g. Discord, Zoom, Telegram), or null.</summary>

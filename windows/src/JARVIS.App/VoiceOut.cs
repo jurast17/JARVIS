@@ -45,6 +45,9 @@ internal sealed class VoiceOut : IDisposable
     public string LanguageMode { get; set; } = "auto";
     public bool KokoroEnabled { get; set; }
     public string KokoroVoice { get; set; } = PiperTts.DefaultKokoroVoice;
+    public Func<string?>? ElevenLabsKeyProvider { get; set; }
+    public string ElevenLabsVoiceId { get; set; } = ElevenLabsTts.DefaultVoiceId;
+    public string ElevenLabsModel { get; set; } = ElevenLabsTts.DefaultModel;
 
     public bool IsSpeaking { get { lock (gate) return speaking; } }
 
@@ -144,6 +147,17 @@ internal sealed class VoiceOut : IDisposable
         var pickedVoice = wantsUk
             ? (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? Voice : UkrainianVoice)
             : (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? EdgeTts.DefaultVoice : Voice);
+
+        if (Mode == "elevenlabs" && ElevenLabsKeyProvider?.Invoke() is { Length: > 0 } elKey)
+        {
+            try
+            {
+                var mp3 = await ElevenLabsTts.SynthesizeBytesAsync(elKey, clean, ElevenLabsVoiceId, ElevenLabsModel, ct).ConfigureAwait(false);
+                if (mp3.Length > 0) return mp3;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception e) { Native.Log("voice bytes elevenlabs", e); }
+        }
 
         var useKokoroFirst = !wantsUk && PiperTts.KokoroInstalled && (Mode == "kokoro" || KokoroEnabled);
         if (useKokoroFirst)
@@ -252,6 +266,23 @@ internal sealed class VoiceOut : IDisposable
                 ? (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? Voice : UkrainianVoice)
                 : (Voice.StartsWith("uk-", StringComparison.OrdinalIgnoreCase) ? EdgeTts.DefaultVoice : Voice);
 
+            // Optional ElevenLabs v4 / v4 Turbo / v3 ultra-realistic streaming TTS (DPAPI API key).
+            if (Mode == "elevenlabs" && ElevenLabsKeyProvider?.Invoke() is { Length: > 0 } elKey)
+            {
+                var streamedEl = await TrySpeakStreamingMp3Async(
+                    clean,
+                    "elevenlabs:" + ElevenLabsModel,
+                    onChunk => ElevenLabsTts.SynthesizeStreamAsync(elKey, clean, ElevenLabsVoiceId, ElevenLabsModel, onChunk, token),
+                    () => started = true,
+                    token).ConfigureAwait(false);
+                if (streamedEl)
+                {
+                    AppLog.Info("voice", "finished");
+                    await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
+            }
+
             // Fast local streaming Kokoro-82M INT8 path for English when enabled (Cyrillic routes to UK Edge/Piper).
             var wantsKokoroStream = !wantsUk && PiperTts.KokoroInstalled
                                     && (Mode == "kokoro" || (KokoroEnabled && Mode is "cloud" or "piper"));
@@ -280,7 +311,7 @@ internal sealed class VoiceOut : IDisposable
                 }
             }
 
-            if (Mode is "cloud" or "kokoro")
+            if (Mode is "cloud" or "kokoro" or "elevenlabs")
             {
                 var streamed = await TrySpeakStreamingCloudAsync(clean, pickedVoice, () => started = true, token).ConfigureAwait(false);
                 if (streamed)
@@ -294,7 +325,7 @@ internal sealed class VoiceOut : IDisposable
             byte[]? audio = null;
             bool isMp3 = false;
 
-            if (Mode is "cloud" or "kokoro")
+            if (Mode is "cloud" or "kokoro" or "elevenlabs")
             {
                 try
                 {
@@ -522,9 +553,22 @@ internal sealed class VoiceOut : IDisposable
         }
     }
 
-    private async Task<bool> TrySpeakStreamingCloudAsync(
+    private Task<bool> TrySpeakStreamingCloudAsync(
         string clean,
         string pickedVoice,
+        Action markStarted,
+        CancellationToken token) =>
+        TrySpeakStreamingMp3Async(
+            clean,
+            pickedVoice,
+            onChunk => EdgeTts.SynthesizeStreamAsync(clean, pickedVoice, onChunk, token),
+            markStarted,
+            token);
+
+    private async Task<bool> TrySpeakStreamingMp3Async(
+        string clean,
+        string pickedVoice,
+        Func<Func<ReadOnlyMemory<byte>, ValueTask>, Task> streamProducer,
         Action markStarted,
         CancellationToken token)
     {
@@ -581,7 +625,7 @@ internal sealed class VoiceOut : IDisposable
 
         try
         {
-            await EdgeTts.SynthesizeStreamAsync(clean, pickedVoice, async chunk =>
+            await streamProducer(async chunk =>
             {
                 token.ThrowIfCancellationRequested();
                 totalMp3Bytes += chunk.Length;
@@ -616,7 +660,7 @@ internal sealed class VoiceOut : IDisposable
                     if (!playbackStarted && buffered.BufferedBytes >= prebufferBytes)
                         StartStreamingPlayback();
                 }
-            }, token).ConfigureAwait(false);
+            }).ConfigureAwait(false);
 
             // Handle short utterances whose total decoded PCM is below the 60ms prebuffer threshold.
             if (!playbackStarted && buffered is { BufferedBytes: > 0 })

@@ -380,6 +380,9 @@ internal sealed partial class SettingsWindow
     private readonly TextBlock liveKeyStatus = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 0) };
     private readonly TextBlock liveBudgetText = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Accent, Margin = new Thickness(0, 8, 0, 4) };
     private readonly Button liveStartBtn = new() { Content = L.T("Start Vision Live", "Запустити Vision Live"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0), BorderBrush = Look.Accent };
+    private readonly TextBlock spatialStatusText = new() { FontFamily = Look.Mono, FontSize = 11, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 6) };
+    private readonly Button spatialOpenBtn = new() { Content = L.T("Open Spatial Lab", "Відкрити просторовий HUD"), Margin = new Thickness(0, 4, 8, 6), BorderBrush = Look.Accent };
+    private readonly Button spatialCompactBtn = new() { Content = L.T("Compact OS Gesture HUD", "Компактний HUD жестів"), Margin = new Thickness(0, 4, 0, 6) };
 
     private readonly TextBlock lastAnswerText = new() { Foreground = Look.Ink, FontSize = 13, TextWrapping = TextWrapping.Wrap };
     private readonly StackPanel historyList = new();
@@ -916,6 +919,17 @@ internal sealed partial class SettingsWindow
         {
             settings.LiveModel = liveModels[i];
             main.Save();
+            main.RestartLiveStreamIfActive();
+        }));
+
+        var duplexStyles = new[] { GeminiLiveClient.DuplexStyleCalm, GeminiLiveClient.DuplexStyleActive, GeminiLiveClient.DuplexStyleSparring };
+        var duplexLabels = new[] { L.T("Calm Butler (Quiet)", "Спокійний (тихий)"), L.T("Active Listener", "Активний слухач"), L.T("Co-Pilot (Proactive)", "Партнер (проактивний)") };
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Duplex personality (talkativeness)", "Стиль Duplex (говіркість)"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        geminiLiveCard.Children.Add(Chips("live-duplex-style", duplexLabels, Math.Max(0, Array.IndexOf(duplexStyles, settings.LiveDuplexStyle)), i =>
+        {
+            settings.LiveDuplexStyle = duplexStyles[i];
+            main.Save();
+            main.RestartLiveStreamIfActive();
         }));
 
         geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Continuous screen video", "Безперервне відео екрана"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
@@ -923,6 +937,15 @@ internal sealed partial class SettingsWindow
         {
             settings.LiveVideoEnabled = i == 0;
             main.Save();
+            main.RestartLiveStreamIfActive();
+        }));
+
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Video clarity (WebSocket)", "Чіткість відео (WebSocket)"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        geminiLiveCard.Children.Add(Chips("live-video-res", new[] { L.T("HD 720p (Sharp UI)", "HD 720p (чіткий текст)"), L.T("Compact 360p", "Компакт 360p") }, settings.LiveHighResVideo ? 0 : 1, i =>
+        {
+            settings.LiveHighResVideo = i == 0;
+            main.Save();
+            main.RestartLiveStreamIfActive();
         }));
 
         geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Decision sidecar (gemini-decision-2 · ~200ms · $0.10/1M in)", "Швидкі рішення (gemini-decision-2 · ~200мс · $0.10/1M вх.)"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
@@ -932,13 +955,51 @@ internal sealed partial class SettingsWindow
             main.Save();
         }));
 
-        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Voice preset", "Голос"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
+        geminiLiveCard.Children.Add(new TextBlock { Text = L.T("Voice preset (auto-reconnects if Vision Live is running)", "Голос (автоперепідключення якщо Vision Live активний)"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 6) });
         var voices = GeminiLiveClient.PresetVoices;
         geminiLiveCard.Children.Add(Chips("live-voice", voices, Math.Max(0, Array.IndexOf(voices, settings.LiveVoice)), i =>
         {
             settings.LiveVoice = voices[i];
             main.Save();
+            main.RestartLiveStreamIfActive();
         }));
+        var liveVoicePick = new ComboBox { MinWidth = 180, Margin = new Thickness(0, 6, 8, 0), Visibility = Visibility.Collapsed };
+        var liveVoiceNote = new TextBlock { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+        var refreshLiveVoices = new Button { Content = L.T("Fetch All Voices", "Усі голоси API"), Margin = new Thickness(0, 6, 8, 0) };
+        bool fillingLiveVoices = false;
+        refreshLiveVoices.Click += async (_, _) =>
+        {
+            var apiKey = main.Secrets.GetGeminiLiveKey();
+            if (string.IsNullOrWhiteSpace(apiKey)) { liveVoiceNote.Text = L.T("Save an API key first.", "Спершу збережіть API-ключ."); return; }
+            refreshLiveVoices.IsEnabled = false;
+            liveVoiceNote.Text = L.T("Loading...", "Завантаження...");
+            try
+            {
+                var list = await GeminiLiveClient.FetchPrebuiltVoicesAsync(apiKey);
+                fillingLiveVoices = true;
+                liveVoicePick.Items.Clear();
+                foreach (var v in list) liveVoicePick.Items.Add(v);
+                var idx = list.ToList().FindIndex(v => string.Equals(v, settings.LiveVoice, StringComparison.OrdinalIgnoreCase));
+                liveVoicePick.SelectedIndex = Math.Max(0, idx);
+                fillingLiveVoices = false;
+                liveVoicePick.Visibility = list.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                liveVoiceNote.Text = L.T($"Loaded {list.Count} voices.", $"Завантажено {list.Count} голосів.");
+            }
+            catch (Exception ex) { fillingLiveVoices = false; liveVoiceNote.Text = ex.Message; }
+            finally { refreshLiveVoices.IsEnabled = true; }
+        };
+        liveVoicePick.SelectionChanged += (_, _) =>
+        {
+            if (fillingLiveVoices || liveVoicePick.SelectedItem is not string chosen) return;
+            settings.LiveVoice = chosen;
+            main.Save();
+            main.RestartLiveStreamIfActive();
+        };
+        var liveVoiceRow = new WrapPanel();
+        liveVoiceRow.Children.Add(refreshLiveVoices);
+        liveVoiceRow.Children.Add(liveVoicePick);
+        liveVoiceRow.Children.Add(liveVoiceNote);
+        geminiLiveCard.Children.Add(liveVoiceRow);
 
         // Exposed setting: LiveIdleTimeoutSec (60..1800)
         var idleSecs = new[] { 60, 180, 300, 600, 1800 };
@@ -970,6 +1031,130 @@ internal sealed partial class SettingsWindow
             "Optional feature for Google AI Studio credits. gemini-live-1 auto-suspends during silence ($0 idle) and supports EN+UA. gemini-live-duplex-1 provides full-duplex overlapping Vision AV in English and auto-pauses after inactivity.",
             "Опційна функція для кредитів Google AI Studio. gemini-live-1 не витрачає токени в тиші (EN+UA). gemini-live-duplex-1 дає повний дуплекс Vision англійською з автопаузою.")));
         pageCore.Children.Add(geminiLiveCard.Parent as UIElement);
+
+        // 01.x Stark Spatial Lab & Acoustic Gestures
+        var spatialCard = Card(
+            L.T("SPATIAL LAB & ACOUSTIC GESTURES // TONY STARK HUD", "ПРОСТОРОВИЙ HUD ТА АКУСТИЧНІ ЖЕСТИ"),
+            1,
+            "spatial gesture hand tracking mediapipe mind map obsidian clap snap eye tracking attention простір жести оплеск клацання погляд");
+        spatialCard.Children.Add(spatialStatusText);
+        var spatialBtns = new WrapPanel();
+        spatialOpenBtn.Click += (_, _) => main.ToggleSpatialWorkspace(compactHud: false);
+        spatialCompactBtn.Click += (_, _) => main.ToggleSpatialWorkspace(compactHud: true);
+        spatialBtns.Children.Add(spatialOpenBtn);
+        spatialBtns.Children.Add(spatialCompactBtn);
+        spatialCard.Children.Add(spatialBtns);
+
+        CheckBox MakeSpatialToggle(string label, bool initial, Action<bool> onChange)
+        {
+            var cb = new CheckBox
+            {
+                Content = label,
+                IsChecked = initial,
+                Foreground = Look.Ink,
+                Margin = new Thickness(0, 6, 0, 2),
+            };
+            cb.Checked += (_, _) => { onChange(true); main.Save(); };
+            cb.Unchecked += (_, _) => { onChange(false); main.Save(); };
+            return cb;
+        }
+        spatialCard.Children.Add(MakeSpatialToggle(
+            L.T("Desktop OS Gesture Control (scroll, zoom, swipe active app)", "Керування активною програмою жестами (прокрутка, масштаб, свайп)"),
+            settings.SpatialOsControlEnabled,
+            v => { settings.SpatialOsControlEnabled = v; main.SpatialWorkspace?.RefreshThemeAndSettings(); }));
+        spatialCard.Children.Add(MakeSpatialToggle(
+            L.T("Eye / Attention Tracking (optional FaceLandmarker)", "Відстеження погляду / уваги (опційний FaceLandmarker)"),
+            settings.SpatialEyeTrackingEnabled,
+            v => { settings.SpatialEyeTrackingEnabled = v; main.SpatialWorkspace?.RefreshThemeAndSettings(); }));
+        spatialCard.Children.Add(MakeSpatialToggle(
+            L.T("Auto-pause media when looking away (requires Eye Tracking)", "Автопауза медіа коли відвернувся (потрібно відстеження погляду)"),
+            settings.SpatialEyeAutoPauseMedia,
+            v => settings.SpatialEyeAutoPauseMedia = v));
+        spatialCard.Children.Add(MakeSpatialToggle(
+            L.T("Acoustic Triggers — Double-Clap & Finger-Snap (local DSP)", "Акустичні тригери — подвійний оплеск і клацання пальцями"),
+            settings.AcousticTriggersEnabled,
+            v => settings.AcousticTriggersEnabled = v));
+
+        var actIds = new[]
+        {
+            AcousticActions.ToggleMic,
+            AcousticActions.ToggleSpatial,
+            AcousticActions.ToggleMuteOthers,
+            AcousticActions.MediaPlayPause,
+            AcousticActions.Snip,
+            AcousticActions.Off,
+        };
+        var actLabels = new[]
+        {
+            L.T("Toggle Mic", "Мікрофон"),
+            L.T("Spatial Lab", "Просторовий HUD"),
+            L.T("Mute Others", "Приглушити інші"),
+            L.T("Play/Pause", "Пауза медіа"),
+            L.T("Snip", "Знімок"),
+            L.T("Off", "Вимк."),
+        };
+        spatialCard.Children.Add(new TextBlock { Text = L.T("Double-clap action", "Дія на подвійний оплеск"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 5) });
+        spatialCard.Children.Add(Chips("clap-action", actLabels, Math.Max(0, Array.IndexOf(actIds, settings.AcousticDoubleClapAction)), i =>
+        {
+            settings.AcousticDoubleClapAction = actIds[i];
+            main.Save();
+        }));
+        spatialCard.Children.Add(new TextBlock { Text = L.T("Finger-snap action", "Дія на клацання пальцями"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 5) });
+        spatialCard.Children.Add(Chips("snap-action", actLabels, Math.Max(0, Array.IndexOf(actIds, settings.AcousticFingerSnapAction)), i =>
+        {
+            settings.AcousticFingerSnapAction = actIds[i];
+            main.Save();
+        }));
+
+        spatialCard.Children.Add(new TextBlock { Text = L.T("Posture macro bindings (hold 0.55s inside Spatial Lab)", "Макроси жестів руки (утримувати 0.55с у Spatial Lab)"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 5) });
+        var macroBoxes = new Dictionary<string, TextBox>();
+        var macroGrid = new Grid();
+        macroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        macroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var macroRows = new[]
+        {
+            (SpatialWorkspaceProtocol.GestureThumbsUp, "👍 Thumbs Up"),
+            (SpatialWorkspaceProtocol.GestureVictoryPeace, "✌ Peace"),
+            (SpatialWorkspaceProtocol.GestureOpenPalm, "✋ Open Palm"),
+            (SpatialWorkspaceProtocol.GestureFist, "✊ Fist"),
+        };
+        for (int r = 0; r < macroRows.Length; r++)
+        {
+            macroGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var (gid, glabel) = macroRows[r];
+            var lbl = new TextBlock { Text = glabel, Foreground = Look.Ink, FontFamily = Look.Mono, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 4, 8, 4) };
+            Grid.SetRow(lbl, r); Grid.SetColumn(lbl, 0);
+            var tb = new TextBox
+            {
+                Text = settings.SpatialGestureMacros.TryGetValue(gid, out var mv) ? mv : AcousticActions.Off,
+                FontFamily = Look.Mono,
+                FontSize = 11,
+                Margin = new Thickness(0, 3, 0, 3),
+                Padding = new Thickness(7, 4, 7, 4),
+            };
+            Grid.SetRow(tb, r); Grid.SetColumn(tb, 1);
+            macroBoxes[gid] = tb;
+            macroGrid.Children.Add(lbl);
+            macroGrid.Children.Add(tb);
+        }
+        spatialCard.Children.Add(macroGrid);
+        var saveMacrosNote = new TextBlock { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 0) };
+        var saveMacrosBtn = new Button { Content = L.T("Save Macro Bindings", "Зберегти макроси жестів"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
+        saveMacrosBtn.Click += (_, _) =>
+        {
+            foreach (var (gid, tb) in macroBoxes)
+                settings.SpatialGestureMacros[gid] = AcousticActions.Normalize(tb.Text, AcousticActions.Off);
+            main.Save();
+            main.SpatialWorkspace?.RefreshThemeAndSettings();
+            saveMacrosNote.Text = L.T("Saved. Allowed: off, toggle_mic, toggle_spatial, toggle_mute_others, media_play_pause, snip, radial, desktop_left, desktop_right.", "Збережено.");
+            saveMacrosNote.Foreground = Look.Good;
+        };
+        spatialCard.Children.Add(saveMacrosBtn);
+        spatialCard.Children.Add(saveMacrosNote);
+        spatialCard.Children.Add(Note(L.T(
+            "Uses MediaPipe 21-point dual-hand tracking in an isolated WebView2 Secure Context with graceful mouse fallback if offline or without a webcam.",
+            "Використовує MediaPipe (21 точка, 2 руки) у WebView2 із безпечним переходом на режим миші, якщо немає вебкамери або інтернету.")));
+        pageCore.Children.Add(spatialCard.Parent as UIElement);
 
         return pageCore;
     }
@@ -1038,6 +1223,22 @@ internal sealed partial class SettingsWindow
         liveCaptionsBox.Visibility = liveActive && (uCap.Length > 0 || mCap.Length > 0) ? Visibility.Visible : Visibility.Collapsed;
         liveUserCaption.Text = uCap.Length > 0 ? $"You: {uCap}" : "";
         liveModelCaption.Text = mCap.Length > 0 ? $"J.A.R.V.I.S: {mCap}" : "";
+
+        var spOpen = main.SpatialWorkspace?.IsOpen == true;
+        var spCompact = main.SpatialWorkspace?.IsCompactHud == true;
+        spatialOpenBtn.Content = spOpen && !spCompact
+            ? L.T("Hide Spatial Lab", "Сховати просторовий HUD")
+            : L.T("Open Spatial Lab", "Відкрити просторовий HUD");
+        spatialCompactBtn.Content = spCompact
+            ? L.T("Hide Mini Gesture HUD", "Сховати міні HUD жестів")
+            : L.T("Compact OS Gesture HUD", "Компактний HUD жестів");
+        spatialStatusText.Text = spOpen
+            ? (spCompact
+                ? L.T("Active: Compact Corner Gesture HUD (always on top)", "Активно: компактний кутовий HUD жестів")
+                : L.T("Active: Full Spatial Lab canvas", "Активно: повний просторовий HUD"))
+            : L.T($"Ready · Hotkey: {Desktop.SpatialCombo(main.Settings.SpatialHotkey).Name} · Acoustic: {(main.Settings.AcousticTriggersEnabled ? "ON" : "off")}",
+                  $"Готово · Клавіша: {Desktop.SpatialCombo(main.Settings.SpatialHotkey).Name} · Акустика: {(main.Settings.AcousticTriggersEnabled ? "УВІМК." : "вимк.")}");
+        spatialStatusText.Foreground = spOpen ? Look.Good : Look.Soft;
 
         // Command Deck live telemetry
         var micTag = main.ContinuousActive ? L.T("MIC ACTIVE", "МІКР. АКТИВНИЙ")

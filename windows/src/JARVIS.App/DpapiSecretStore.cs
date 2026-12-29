@@ -15,6 +15,7 @@ internal sealed class DpapiSecretStore : ISecretStore
 {
     public const string GeminiLiveKeyName = "gemini-live";
     public const string GeminiApiHost = "generativelanguage.googleapis.com";
+    public const string ElevenLabsKeyName = "elevenlabs";
 
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("JARVIS.DpapiSecretStore.v1");
     private readonly object gate = new();
@@ -66,6 +67,10 @@ internal sealed class DpapiSecretStore : ISecretStore
     public bool HasGeminiLiveKey() => GetGeminiLiveKey() is not null;
 
     public bool HasDedicatedGeminiLiveKey() => Has(GeminiLiveKeyName);
+
+    public string? GetElevenLabsKey() => Get(ElevenLabsKeyName);
+
+    public bool HasElevenLabsKey() => Has(ElevenLabsKeyName);
 
     private Dictionary<string, string> LoadLocked()
     {

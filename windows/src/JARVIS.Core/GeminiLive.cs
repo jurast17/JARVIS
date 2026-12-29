@@ -203,10 +203,93 @@ public sealed class GeminiLiveClient : IAsyncDisposable
     public const string Live1Model = "gemini-live-1";
     public const string Duplex1Model = "gemini-live-duplex-1";
     public const string DefaultVoice = "Fola";
-    public static readonly string[] PresetVoices = { "Fola", "Kore", "Puck", "Charon", "Aoede" };
+    public static readonly string[] PresetVoices = { "Fola", "Fenrir", "Orus", "Charon", "Puck", "Kore", "Aoede", "Zephyr" };
     public const string BaseRestUrl = "https://generativelanguage.googleapis.com/v1beta/interactions";
     public const string BaseWsUrl = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
+    public const string VoicesUrl = "https://generativelanguage.googleapis.com/v1beta/voices?type=prebuilt";
     public const string ActionToolName = "run_jarvis_action";
+
+    public const string DuplexStyleCalm = "calm";
+    public const string DuplexStyleActive = "active";
+    public const string DuplexStyleSparring = "sparring";
+
+    public const string BackchannelLow =
+        "Model backchannel frequency: LOW.\n- Do not emit mid-turn backchannels (e.g., \"mm-hmm\", \"yeah\", \"right\") while the user is speaking; remain completely silent until the user finishes their turn (unless explicitly asked to echo or confirm).";
+
+    public const string BackchannelHigh =
+        "Model backchannel frequency: HIGH.\n- Actively emit ultra-brief (1-3 words, <= 800ms), context-relevant verbal backchannels (e.g., \"mm-hmm\", \"yeah\", \"got it\", \"oh nice\") at natural clause boundaries while the user is speaking without spilling over into multi-word sentences or hijacking the floor.";
+
+    public const string InterruptionLow =
+        "Model interruption frequency: LOW.\n- Never interrupt the user mid-turn, finish their sentences, or chime in during pauses or stalls—even if they state a factual error, planning contradiction, or safety hazard. Always wait until the user completely finishes their turn before responding (unless the user explicitly instructs you to interrupt or count down together).";
+
+    public const string InterruptionHigh =
+        "Model interruption frequency: HIGH.\n- Engage as an active, collaborative partner while the user is speaking: proactively chime in to flag factual, math, scheduling, or safety issues early, help finish a stalled word, offer brief encouragement, or join countdowns and unison phrases.";
+
+    /// <summary>
+    /// Appends Google's verbatim Duplex backchannel (BC) and interruption (INT) steering blocks
+    /// after <paramref name="persona"/> separated by blank lines (BC first, then INT).
+    /// </summary>
+    public static string ApplyDuplexTuning(string persona, string? style)
+    {
+        var baseText = (persona ?? "").Trim();
+        var (bc, intr) = (style ?? DuplexStyleCalm).Trim().ToLowerInvariant() switch
+        {
+            DuplexStyleActive => (BackchannelHigh, InterruptionLow),
+            DuplexStyleSparring => (BackchannelHigh, InterruptionHigh),
+            _ => (BackchannelLow, InterruptionLow),
+        };
+        return baseText.Length == 0 ? $"{bc}\n\n{intr}" : $"{baseText}\n\n{bc}\n\n{intr}";
+    }
+
+    /// <summary>Fetches prebuilt preset voice names from <c>GET /v1beta/voices?type=prebuilt</c>, falling back to <see cref="PresetVoices"/>.</summary>
+    public static async Task<IReadOnlyList<string>> FetchPrebuiltVoicesAsync(string apiKey, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return PresetVoices;
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            using var req = new HttpRequestMessage(HttpMethod.Get, VoicesUrl);
+            req.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey.Trim());
+            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return PresetVoices;
+
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (doc.RootElement.TryGetProperty("voices", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var v in arr.EnumerateArray())
+                {
+                    if (v.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
+                    {
+                        var name = (nEl.GetString() ?? "").Trim();
+                        if (name.StartsWith("voices/", StringComparison.OrdinalIgnoreCase))
+                            name = name["voices/".Length..];
+                        if (name.Length > 0 && name.Length <= 40)
+                            set.Add(name);
+                    }
+                    else if (v.TryGetProperty("display_name", out var dEl) && dEl.ValueKind == JsonValueKind.String)
+                    {
+                        var name = (dEl.GetString() ?? "").Trim();
+                        if (name.Length > 0 && name.Length <= 40)
+                            set.Add(name);
+                    }
+                }
+            }
+            if (set.Count == 0) return PresetVoices;
+            foreach (var p in PresetVoices) set.Add(p);
+            return PresetVoices
+                .Concat(set.Where(s => !PresetVoices.Contains(s, StringComparer.OrdinalIgnoreCase)).OrderBy(s => s, StringComparer.OrdinalIgnoreCase))
+                .Take(40)
+                .ToList();
+        }
+        catch
+        {
+            return PresetVoices;
+        }
+    }
 
     private static readonly JsonSerializerOptions WireJson = new()
     {

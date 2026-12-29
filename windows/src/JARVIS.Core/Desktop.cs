@@ -236,6 +236,25 @@ public static class Desktop
         foreach (var c in RadialCombos) if (c != first) yield return c;
     }
 
+    // ---- Stark Spatial Lab (Hand-Gesture Workspace) hotkey ---------------------------------------------------------
+
+    public static readonly IReadOnlyList<Combo> SpatialCombos = new[]
+    {
+        new Combo("alt+shift+h", "Alt+Shift+H", ModAlt | ModShift, 0x48),
+        new Combo("ctrl+alt+h", "Ctrl+Alt+H", ModControl | ModAlt, 0x48),
+        new Combo("ctrl+shift+h", "Ctrl+Shift+H", ModControl | ModShift, 0x48),
+        new Combo("win+alt+h", "Win+Alt+H", ModWin | ModAlt, 0x48),
+    };
+
+    public static Combo SpatialCombo(string? id) => SpatialCombos.FirstOrDefault(c => c.Id == id) ?? SpatialCombos[0];
+
+    public static IEnumerable<Combo> SpatialComboOrder(string? id)
+    {
+        var first = SpatialCombo(id);
+        yield return first;
+        foreach (var c in SpatialCombos) if (c != first) yield return c;
+    }
+
     // ---- Modifiers -------------------------------------------------------------------------------------------------
 
     /// <summary>Shift, Ctrl, Alt and both Windows keys. Injected keys pick these up when the owner still holds one.</summary>

@@ -74,6 +74,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private const int StopHotkeyId = 3;
     private const int SnipHotkeyId = 4;
     private const int RadialHotkeyId = 5;
+    private const int SpatialHotkeyId = 6;
     public Settings Settings { get; } = Settings.Load();
     public DpapiSecretStore Secrets { get; } = new();
     public LiveBudgetStore LiveBudget { get; } = LiveBudgetStore.Load(Path.Combine(Settings.Folder, "live-usage.json"));
@@ -96,6 +97,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private AudioFocus? audioFocus;
     private ClipboardMonitor? clipboardMonitor;
     public AutonomousBrowser? Browser { get; private set; }
+    public SpatialWorkspaceWindow? SpatialWorkspace { get; private set; }
     public AudioCaptureHub? AudioHub { get; private set; }
     public VoiceBiometrics? Biometrics { get; private set; }
     public OnnxEmbedder? Embedder { get; private set; }
@@ -115,8 +117,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private bool tailscaleServeActive;
     private int tailscaleServePort;
     private HwndSource? messages;
-    private Desktop.Combo? typeCombo, muteCombo, stopCombo, snipCombo, radialCombo;
-    private string? typeComboTaken, registeredTypeHotkeyId, muteComboTaken, registeredMuteHotkeyId, stopComboTaken, registeredStopHotkeyId, snipComboTaken, registeredSnipHotkeyId, radialComboTaken, registeredRadialHotkeyId;
+    private Desktop.Combo? typeCombo, muteCombo, stopCombo, snipCombo, radialCombo, spatialCombo;
+    private string? typeComboTaken, registeredTypeHotkeyId, muteComboTaken, registeredMuteHotkeyId, stopComboTaken, registeredStopHotkeyId, snipComboTaken, registeredSnipHotkeyId, radialComboTaken, registeredRadialHotkeyId, spatialComboTaken, registeredSpatialHotkeyId;
     private bool activeListening;
     public bool ContinuousActive => activeListening && openMic?.Active == true;
     public bool StandbyActive => !activeListening && openMic?.Active == true;
@@ -176,6 +178,12 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             ? L.T($"{radialCombo.Name} opens the Stark Radial Command Wheel at your cursor.", $"{radialCombo.Name} відкриває радіальне меню JARVIS біля курсора.")
             : L.T($"{radialComboTaken} is used by another app, so {radialCombo.Name} opens the Radial Wheel.", $"{radialComboTaken} зайнято, тому використовується {radialCombo.Name}.");
 
+    public string SpatialComboText => spatialCombo is null
+        ? L.T("No hotkey is free right now. Use Spatial Lab in the tray menu.", "Немає вільної комбінації. Використовуйте меню в треї.")
+        : spatialComboTaken is null
+            ? L.T($"{spatialCombo.Name} toggles the Stark Spatial Lab (hand-gesture workspace).", $"{spatialCombo.Name} відкриває просторовий HUD жестів.")
+            : L.T($"{spatialComboTaken} is used by another app, so {spatialCombo.Name} opens Spatial Lab.", $"{spatialComboTaken} зайнято, тому використовується {spatialCombo.Name}.");
+
     public void Start()
     {
         L.Lang = Settings.UiLanguage;
@@ -204,8 +212,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 DeviceId = Settings.MicDevice,
                 UseUkrainianFallback = Settings.Language == "uk",
                 HardwareAecEnabled = Settings.HardwareAec,
+                AcousticTriggersEnabled = Settings.AcousticTriggersEnabled,
                 Biometrics = Biometrics,
             };
+            openMic.AcousticTriggerDetected += kind => ui.BeginInvoke(() => HandleAcousticTrigger(kind));
             openMic.VoiceChanged += speaking =>
             {
                 if (activeListening && voiceOut?.IsSpeaking != true)
@@ -233,6 +243,9 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 LanguageMode = Settings.Language,
                 KokoroEnabled = Settings.KokoroEnabled,
                 KokoroVoice = Settings.KokoroVoice,
+                ElevenLabsKeyProvider = () => Secrets.GetElevenLabsKey(),
+                ElevenLabsVoiceId = Settings.ElevenLabsVoiceId,
+                ElevenLabsModel = Settings.ElevenLabsModel,
             };
             voiceOut.SpeechStarted += text => selfEcho.Record(text, DateTimeOffset.UtcNow);
             voiceOut.SpeakingChanged += speaking =>
@@ -264,6 +277,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 () => { RestoreAudio(); Application.Current.Shutdown(); });
             tray.OnSnip = () => ui.BeginInvoke(OpenSnipLasso);
             tray.OnRadial = () => ui.BeginInvoke(OpenRadialWheel);
+            tray.OnToggleSpatial = () => ui.BeginInvoke(() => ToggleSpatialWorkspace(compactHud: false));
             tray.OnTranslate = () => ui.BeginInvoke(() => _ = TranslateFrontWindowAsync(null, Settings.Language == "uk" ? "uk" : "en"));
             tray.OnToggleSubtitles = () => ui.BeginInvoke(ToggleSubtitles);
             tray.OnToggleMeeting = () => ui.BeginInvoke(() => ToggleMeetingNotes());
@@ -452,7 +466,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 Secrets,
                 LiveBudget,
                 () => ActiveCallApp,
-                directive => ui.BeginInvoke(() => Engine?.Handle(directive)),
+                (directive, ct) => Engine is not null ? Engine.HandleAndWaitAsync(directive, 12000, ct) : Task.FromResult("Engine unavailable."),
                 (userText, modelText) => ui.BeginInvoke(() => Engine?.RecordLiveExchange(userText, modelText)));
             LiveStream.StateChanged += () => ui.BeginInvoke(() =>
             {
@@ -464,6 +478,17 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 window?.Refresh();
             });
             LiveStream.Stopped += reason => ui.BeginInvoke(() => RestoreMicAfterLiveStream(reason));
+        });
+        Try("spatial", () =>
+        {
+            SpatialWorkspace = new SpatialWorkspaceWindow(
+                ui,
+                Settings,
+                (prompt, ct) => Engine.QuickTextPromptAsync(prompt, ct),
+                action => ui.BeginInvoke(() => ExecuteSpatialOrAcousticAction(action)),
+                looking => ui.BeginInvoke(() => HandleSpatialAttentionChanged(looking)),
+                () => ui.BeginInvoke(() => Save()));
+            SpatialWorkspace.StateChanged += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
         });
         Try("widget", () =>
         {
@@ -528,7 +553,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 stream,
                 subProto,
                 pcm => speech.Transcribe(pcm, Settings.Speech, ct),
-                (text, tct) => Engine.QuickTextPromptAsync(text, tct),
+                (text, jpeg, tct) => Engine.QuickVisionPromptAsync(text, jpeg, tct),
                 (reply, tct) => voiceOut is not null ? voiceOut.SynthesizeAudioBytesAsync(reply, tct) : Task.FromResult<byte[]?>(null),
                 () => ui.BeginInvoke(StopResponse),
                 ct);
@@ -569,6 +594,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             hooks.Front += hwnd =>
             {
                 Engine.LastApp = hwnd;
+                if (overlay?.IsVisible == true) ui.BeginInvoke(() => overlay?.ReassertTopmost(Engine));
                 if (Front.Of(hwnd) is { } fr) Automations?.OnFrontWindowChanged(fr);
             };
             hooks.Health += _ => { UpdateTray(); window?.Refresh(); };
@@ -586,6 +612,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             RegisterStopHotkey();
             RegisterSnipHotkey();
             RegisterRadialHotkey();
+            RegisterSpatialHotkey();
             AddClipboardFormatListener(messages.Handle);
             if (!WTSRegisterSessionNotification(messages.Handle, NOTIFY_FOR_THIS_SESSION)) AppLog.Info("session", "lock notifications are off");
         });
@@ -735,6 +762,22 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         UpdateTray();
     }
 
+    private void RegisterSpatialHotkey()
+    {
+        if (messages is null) return;
+        UnregisterHotKey(messages.Handle, SpatialHotkeyId);
+        spatialCombo = null; spatialComboTaken = null;
+        foreach (var c in Desktop.SpatialComboOrder(Settings.SpatialHotkey))
+        {
+            if (RegisterHotKey(messages.Handle, SpatialHotkeyId, c.Mods | MOD_NOREPEAT, c.Vk)) { spatialCombo = c; break; }
+            AppLog.Info("hotkey", $"{c.Name} is taken (error {System.Runtime.InteropServices.Marshal.GetLastWin32Error()})");
+        }
+        var wanted = Desktop.SpatialCombo(Settings.SpatialHotkey);
+        registeredSpatialHotkeyId = wanted.Id;
+        if (spatialCombo is not null && spatialCombo != wanted) spatialComboTaken = wanted.Name;
+        UpdateTray();
+    }
+
     private void UpdateTray() => tray?.SetText(
         Settings.HotkeyName,
         typeCombo?.Name,
@@ -751,7 +794,9 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         radialCombo?.Name,
         AudioHub?.SubtitlesActive == true,
         AudioHub?.MeetingActive == true,
-        Browser?.IsVisibleToUser == true);
+        Browser?.IsVisibleToUser == true,
+        spatialCombo?.Name,
+        SpatialWorkspace?.IsOpen == true);
 
     private nint OnMessage(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
@@ -763,6 +808,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             case WM_HOTKEY when wParam == StopHotkeyId: StopResponse(); handled = true; break;
             case WM_HOTKEY when wParam == SnipHotkeyId: OpenSnipLasso(); handled = true; break;
             case WM_HOTKEY when wParam == RadialHotkeyId: OpenRadialWheel(); handled = true; break;
+            case WM_HOTKEY when wParam == SpatialHotkeyId: ToggleSpatialWorkspace(compactHud: false); handled = true; break;
             // Locked, switched user or asleep: nobody watches the screen, so everything stops.
             case WM_WTSSESSION_CHANGE when (int)wParam is WTS_SESSION_LOCK or WTS_CONSOLE_DISCONNECT or WTS_REMOTE_DISCONNECT:
             case WM_POWERBROADCAST when (int)wParam == PBT_APMSUSPEND:
@@ -818,6 +864,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (openMic is not null)
         {
             openMic.UseUkrainianFallback = Settings.Language == "uk";
+            openMic.AcousticTriggersEnabled = Settings.AcousticTriggersEnabled;
             if (openMic.HardwareAecEnabled != Settings.HardwareAec)
             {
                 openMic.HardwareAecEnabled = Settings.HardwareAec;
@@ -834,6 +881,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             voiceOut.LanguageMode = Settings.Language;
             voiceOut.KokoroEnabled = Settings.KokoroEnabled;
             voiceOut.KokoroVoice = Settings.KokoroVoice;
+            voiceOut.ElevenLabsVoiceId = Settings.ElevenLabsVoiceId;
+            voiceOut.ElevenLabsModel = Settings.ElevenLabsModel;
             if (Settings.TtsMode == "off") voiceOut.Stop();
         }
         if (Settings.VoiceMode == "hold") StopContinuousVoice(null, forceOff: true);
@@ -849,6 +898,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         overlay?.SetStopHotkey(stopCombo?.Name ?? Desktop.StopCombo(Settings.StopHotkey).Name);
         if (registeredSnipHotkeyId != Settings.SnipHotkey) RegisterSnipHotkey();
         if (registeredRadialHotkeyId != Settings.RadialHotkey) RegisterRadialHotkey();
+        if (registeredSpatialHotkeyId != Settings.SpatialHotkey) RegisterSpatialHotkey();
         SyncSemanticSearch();
         Timeline?.SetEnabled(Settings.TimelineEnabled);
         SyncRemoteServices();
@@ -1632,6 +1682,47 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 case "status":
                     return JarvisControlBridge.BuildStatus(Settings, ContinuousActive, LiveStreamActive, MutingOthers, Engine.ConnectedConnectorCount);
 
+                case "logs":
+                {
+                    var lineCount = map.TryGetValue("lines", out var lv) && int.TryParse(lv, out var parsed) ? parsed : 80;
+                    var filter = map.TryGetValue("filter", out var fv) ? fv : null;
+                    return JarvisControlBridge.BuildLogsReport(lineCount, filter);
+                }
+
+                case "diagnose":
+                    return JarvisControlBridge.BuildDiagnosticsReport(
+                        Settings,
+                        ContinuousActive,
+                        LiveStreamActive,
+                        Engine.ConnectedConnectorCount,
+                        Engine.Status,
+                        ActiveCallApp,
+                        HooksProblem);
+
+                case "source":
+                {
+                    var file = map.TryGetValue("file", out var fp) ? fp : null;
+                    var query = map.TryGetValue("query", out var qv) ? qv : null;
+                    var startLine = 1;
+                    var maxLines = 120;
+                    if (map.TryGetValue("lines", out var rangeStr) && !string.IsNullOrWhiteSpace(rangeStr))
+                    {
+                        var dash = rangeStr.IndexOf('-');
+                        if (dash > 0
+                            && int.TryParse(rangeStr[..dash].Trim(), out var s0)
+                            && int.TryParse(rangeStr[(dash + 1)..].Trim(), out var e0))
+                        {
+                            startLine = Math.Max(1, s0);
+                            maxLines = Math.Clamp(e0 - startLine + 1, 1, 120);
+                        }
+                        else if (int.TryParse(rangeStr.Trim(), out var single))
+                        {
+                            startLine = Math.Max(1, single);
+                        }
+                    }
+                    return JarvisControlBridge.ReadSourceSafe(file, query, startLine, maxLines);
+                }
+
                 case "open_settings":
                 {
                     var tabName = map.TryGetValue("tab", out var tn) ? tn : "core";
@@ -1693,6 +1784,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                         case "undo_last": return UndoBridge.Revert().Summary;
                         case "snip": OpenSnipLasso(); return "Opened Snip & Ask lasso.";
                         case "radial": OpenRadialWheel(); return "Opened Radial Command Wheel.";
+                        case "toggle_spatial": ToggleSpatialWorkspace(compactHud: false); return $"Toggled Spatial Lab (open={SpatialWorkspace?.IsOpen == true}).";
+                        case "open_spatial": SpatialWorkspace?.ShowWorkspace(compactHud: false); return "Opened Spatial Lab.";
+                        case "close_spatial": SpatialWorkspace?.HideWorkspace(); return "Closed Spatial Lab.";
+                        case "spatial_compact": ToggleSpatialWorkspace(compactHud: true); return "Toggled Compact OS Gesture HUD.";
                         case "meeting_start": ToggleMeetingNotes(forceStart: true); return "Meeting notes started.";
                         case "meeting_stop": ToggleMeetingNotes(forceStop: true); return "Meeting notes stopped.";
                         case "subtitles_toggle": ToggleSubtitles(); return $"Live subtitles={(AudioHub?.SubtitlesActive == true ? "on" : "off")}.";
@@ -1713,8 +1808,19 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                     }
                 }
 
+                case "spatial_spawn":
+                {
+                    var topic = map.TryGetValue("topic", out var tp) ? tp.Trim() : args.Trim();
+                    if (string.IsNullOrWhiteSpace(topic))
+                        return "Missing topic=... parameter for spatial_spawn.";
+                    if (SpatialWorkspace is null)
+                        return "Spatial Lab is unavailable.";
+                    _ = SpatialWorkspace.SpawnTopicAsync(topic);
+                    return $"Opening Spatial Lab and expanding topic '{topic}'.";
+                }
+
                 default:
-                    return $"Unknown jarvis action '{act}'. Use status, set, open_settings, or action.";
+                    return $"Unknown jarvis action '{act}'. Use status, logs, diagnose, source, set, open_settings, spatial_spawn, or action.";
             }
         });
     }
@@ -1728,6 +1834,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         subtitleOverlay?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         radialWheel?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
         snipOverlay?.ApplyAppearance(Settings.UiTransparency, Settings.HudTheme);
+        SpatialWorkspace?.RefreshThemeAndSettings();
         if (annotations is not null) annotations.AnimationsEnabled = Settings.UiAnimations;
     }
 
@@ -1749,6 +1856,49 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Settings.BootWithPc = ok ? enabled : StartupManager.IsEnabled();
         Settings.Save();
         window?.Refresh();
+    }
+
+    public void ToggleSpatialWorkspace(bool compactHud = false) =>
+        SpatialWorkspace?.Toggle(compactHud);
+
+    private void HandleAcousticTrigger(AcousticTriggerKind kind)
+    {
+        if (ActiveCallApp is not null) return;
+        var action = kind switch
+        {
+            AcousticTriggerKind.DoubleClap => Settings.AcousticDoubleClapAction,
+            AcousticTriggerKind.FingerSnap => Settings.AcousticFingerSnapAction,
+            _ => AcousticActions.Off,
+        };
+        if (action != AcousticActions.Off)
+        {
+            AppLog.Info("acoustic", $"executing {kind} -> {action}");
+            ExecuteSpatialOrAcousticAction(action);
+        }
+    }
+
+    private void HandleSpatialAttentionChanged(bool looking)
+    {
+        if (!Settings.SpatialEyeAutoPauseMedia) return;
+        if (!looking && MediaDetected)
+            Input.MediaKey(0xB3); // VK_MEDIA_PLAY_PAUSE
+        else if (looking && !MediaDetected)
+            Input.MediaKey(0xB3);
+    }
+
+    public void ExecuteSpatialOrAcousticAction(string action)
+    {
+        switch (AcousticActions.Normalize(action))
+        {
+            case AcousticActions.ToggleMic: ToggleContinuousVoice(); break;
+            case AcousticActions.ToggleSpatial: ToggleSpatialWorkspace(compactHud: false); break;
+            case AcousticActions.ToggleMuteOthers: ToggleMuteOtherApps(); break;
+            case AcousticActions.MediaPlayPause: Input.MediaKey(0xB3); break;
+            case AcousticActions.Snip: OpenSnipLasso(); break;
+            case AcousticActions.Radial: OpenRadialWheel(); break;
+            case AcousticActions.DesktopLeft: Input.Keys(new[] { "win", "ctrl", "left" }); break;
+            case AcousticActions.DesktopRight: Input.Keys(new[] { "win", "ctrl", "right" }); break;
+        }
     }
 
     public void TestHighlight()
@@ -1780,6 +1930,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         voiceOut.LanguageMode = Settings.Language;
         voiceOut.KokoroEnabled = Settings.KokoroEnabled;
         voiceOut.KokoroVoice = Settings.KokoroVoice;
+        voiceOut.ElevenLabsVoiceId = Settings.ElevenLabsVoiceId;
+        voiceOut.ElevenLabsModel = Settings.ElevenLabsModel;
         var sample = Settings.Language == "uk"
             ? "Усі системи в нормі. Джарвіс готовий до роботи."
             : "All systems online. Jarvis ready at your service.";
@@ -1880,6 +2032,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         window?.Refresh();
     }
 
+    public void SaveElevenLabsKey(string secret)
+    {
+        Secrets.Set(DpapiSecretStore.ElevenLabsKeyName, secret);
+        window?.Refresh();
+    }
+
+    public void DeleteElevenLabsKey()
+    {
+        Secrets.Delete(DpapiSecretStore.ElevenLabsKeyName);
+        window?.Refresh();
+    }
+
     public async Task<IReadOnlyList<string>> FetchServerModelsAsync(CancellationToken ct = default)
     {
         var url = Settings.Model.Server();
@@ -1917,6 +2081,18 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     {
         if (LiveStream is null) return;
         _ = LiveStream.StopAsync(reason);
+    }
+
+    public void RestartLiveStreamIfActive()
+    {
+        if (!LiveStreamActive && !LiveStreamConnecting) return;
+        _ = Task.Run(async () =>
+        {
+            if (LiveStream is not null)
+                await LiveStream.StopAsync(null).ConfigureAwait(false);
+            await Task.Delay(350).ConfigureAwait(false);
+            await ui.InvokeAsync(() => _ = StartLiveStreamAsync());
+        });
     }
 
     private void RestoreMicAfterLiveStream(string? reason)
@@ -2323,6 +2499,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Screen.RestoreAppAccessibility();
         try { WebViewFetcher.Shutdown(); } catch { }
         try { Browser?.Dispose(); } catch (Exception e) { Log("browser dispose", e); }
+        try { SpatialWorkspace?.Dispose(); } catch (Exception e) { Log("spatial dispose", e); }
         try { Automations?.Dispose(); } catch (Exception e) { Log("automations dispose", e); }
         try { RemoteWeb?.Dispose(); } catch (Exception e) { Log("remoteweb dispose", e); }
         try { TelegramBridge?.Dispose(); } catch (Exception e) { Log("telegram dispose", e); }
@@ -2353,6 +2530,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             UnregisterHotKey(messages.Handle, StopHotkeyId);
             UnregisterHotKey(messages.Handle, SnipHotkeyId);
             UnregisterHotKey(messages.Handle, RadialHotkeyId);
+            UnregisterHotKey(messages.Handle, SpatialHotkeyId);
             RemoveClipboardFormatListener(messages.Handle);
             WTSUnRegisterSessionNotification(messages.Handle);
             messages.Dispose();

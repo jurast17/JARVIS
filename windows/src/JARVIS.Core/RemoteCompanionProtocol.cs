@@ -282,6 +282,13 @@ public static class RemoteCompanionProtocol
         <div class="card">
           <button id="micBtn" class="mic" onclick="toggleMic()"></button>
           <button id="intercomBtn" class="intercom" onclick="toggleIntercom()"></button>
+          <div id="camRow" class="row hidden" style="margin-top:8px">
+            <button id="icCamBtn" onclick="toggleIntercomCam()"></button>
+            <button id="icFlipBtn" onclick="flipIntercomCam()"></button>
+            <button id="icSnapBtn" onclick="snapAndAsk()" style="border-color:var(--cyan)"></button>
+          </div>
+          <video id="icCam" playsinline muted autoplay style="display:none;width:100%;border-radius:10px;margin-top:8px;border:1px solid var(--line)"></video>
+          <canvas id="icCanvas" style="display:none"></canvas>
           <div id="secureHint" class="hint hidden"></div>
           <div class="row" style="margin-top:10px">
             <input id="cmdIn" style="margin:0;flex:2" onkeydown="if(event.key==='Enter')sendCmd()">
@@ -330,6 +337,7 @@ public static class RemoteCompanionProtocol
         confirmHdr:'CONFIRMATION REQUIRED',approve:'Approve',deny:'Deny',
         micIdle:'Tap to Speak (PC Parakeet)',micRec:'Listening... Tap to Send',micBusy:'Transcribing...',
         intercomIdle:'Stark Intercom (Live Voice Call)',intercomLive:'Intercom Live — Tap to Hang Up',intercomWait:'Connecting Intercom...',
+        camOff:'Cam On',camOn:'Cam Off',camFlip:'Flip Cam',snapAsk:'Snap & Ask',camErr:'Camera unavailable.',
         intercomUnavail:'Stark Intercom requires Tailscale HTTPS or is not enabled on PC yet.',
         httpHint:'Browser microphone is blocked on plain HTTP LAN. For live voice calls, enable Tailscale Serve HTTPS (Settings → 06 Connectors) — or tap here to dictate instantly with your phone keyboard mic.',
         cmdPh:'Type or dictate command for PC...',send:'Send',shot:'Screenshot',drop:'Photo / File Drop',stop:'Stop',
@@ -346,6 +354,7 @@ public static class RemoteCompanionProtocol
         confirmHdr:'ПОТРІБНЕ ПІДТВЕРДЖЕННЯ',approve:'Дозволити',deny:'Відхилити',
         micIdle:'Натисніть, щоб сказати (Parakeet ПК)',micRec:'Слухаю... Натисніть для відправки',micBusy:'Розпізнавання...',
         intercomIdle:'Stark Intercom (Голосовий дзвінок)',intercomLive:'Intercom активний — Завершити',intercomWait:'Підключення Intercom...',
+        camOff:'Камера',camOn:'Вимк. кам.',camFlip:'Повернути',snapAsk:'Знімок + Запит',camErr:'Камера недоступна.',
         intercomUnavail:'Stark Intercom потребує Tailscale HTTPS або ще не активований на ПК.',
         httpHint:'Браузер блокує мікрофон по звичайному HTTP у LAN. Для живого дзвінка увімкніть Tailscale Serve HTTPS (Налаштування → 06) — або натисніть тут для миттєвого диктування клавіатурою телефону.',
         cmdPh:'Введіть або продиктуйте команду...',send:'Надіслати',shot:'Скріншот',drop:'Фото / Файл на ПК',stop:'Стоп',
@@ -361,6 +370,7 @@ public static class RemoteCompanionProtocol
     let pollTimer=null,pollInFlight=false,lastShotUrl=null;
     let audioCtx=null,stream=null,proc=null,chunks=[],recording=false;
     let icWs=null,icCtx=null,icStream=null,icProc=null,icActive=false;
+    let icCamStream=null,icCamOn=false,icFacing='environment',icFrameTimer=null;
 
     function t(k){return (I18N[lang]||I18N.en)[k]||I18N.en[k]||k;}
     function applyLocale(){
@@ -373,6 +383,9 @@ public static class RemoteCompanionProtocol
       document.getElementById('denyBtn').textContent=t('deny');
       document.getElementById('micBtn').textContent=recording?t('micRec'):t('micIdle');
       document.getElementById('intercomBtn').textContent=icActive?t('intercomLive'):t('intercomIdle');
+      const cb=document.getElementById('icCamBtn');if(cb)cb.textContent=icCamOn?t('camOn'):t('camOff');
+      const fb=document.getElementById('icFlipBtn');if(fb)fb.textContent=t('camFlip');
+      const sb=document.getElementById('icSnapBtn');if(sb)sb.textContent=t('snapAsk');
       document.getElementById('cmdIn').placeholder=t('cmdPh');
       document.getElementById('sendBtn').textContent=t('send');
       document.getElementById('shotBtn').textContent=t('shot');
@@ -593,8 +606,61 @@ public static class RemoteCompanionProtocol
       }
     }
 
+    function stopIntercomCam(){
+      icCamOn=false;
+      if(icFrameTimer){clearTimeout(icFrameTimer);icFrameTimer=null;}
+      try{if(icCamStream)icCamStream.getTracks().forEach(tr=>tr.stop());}catch{}icCamStream=null;
+      const vid=document.getElementById('icCam');if(vid){vid.srcObject=null;vid.style.display='none';}
+      const cb=document.getElementById('icCamBtn');if(cb)cb.textContent=t('camOff');
+    }
+    function scheduleNextCameraFrame(delayMs){
+      if(icFrameTimer){clearTimeout(icFrameTimer);icFrameTimer=null;}
+      if(!icCamOn)return;
+      icFrameTimer=setTimeout(()=>{
+        icFrameTimer=null;
+        if(!icCamOn)return;
+        sendCameraFrame();
+        scheduleNextCameraFrame(2500);
+      },delayMs);
+    }
+    function sendCameraFrame(){
+      if(!icCamOn||!icWs||icWs.readyState!==1)return;
+      const vid=document.getElementById('icCam'),cvs=document.getElementById('icCanvas');
+      if(!vid||!cvs||!vid.videoWidth||!vid.videoHeight)return;
+      const tw=Math.min(960,vid.videoWidth),th=Math.round(tw*vid.videoHeight/vid.videoWidth);
+      cvs.width=tw;cvs.height=th;
+      const ctx=cvs.getContext('2d');if(!ctx)return;
+      ctx.drawImage(vid,0,0,tw,th);
+      const dataUrl=cvs.toDataURL('image/jpeg',0.72);
+      const comma=dataUrl.indexOf(',');
+      if(comma>0)icWs.send(JSON.stringify({type:'frame',mime:'image/jpeg',data:dataUrl.slice(comma+1)}));
+    }
+    async function toggleIntercomCam(){
+      if(icCamOn){stopIntercomCam();return;}
+      if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){setStatus(t('httpHint'));return;}
+      try{
+        icCamStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:icFacing},width:{ideal:960},height:{ideal:540}}});
+        const vid=document.getElementById('icCam');
+        vid.srcObject=icCamStream;vid.style.display='block';
+        icCamOn=true;
+        const cb=document.getElementById('icCamBtn');if(cb)cb.textContent=t('camOn');
+        scheduleNextCameraFrame(400);
+      }catch{setStatus(t('camErr'));}
+    }
+    async function flipIntercomCam(){
+      icFacing=icFacing==='environment'?'user':'environment';
+      if(icCamOn){stopIntercomCam();await toggleIntercomCam();}
+    }
+    function snapAndAsk(){
+      if(!icWs||icWs.readyState!==1)return;
+      if(icCamOn)sendCameraFrame();
+      const q=(document.getElementById('cmdIn').value||'').trim();
+      icWs.send(JSON.stringify({type:'snap_ask',text:q}));
+    }
     function stopIntercom(){
       icActive=false;
+      stopIntercomCam();
+      const cr=document.getElementById('camRow');if(cr)cr.classList.add('hidden');
       const btn=document.getElementById('intercomBtn');
       if(btn){btn.classList.remove('live');btn.textContent=t('intercomIdle');}
       try{if(icProc)icProc.disconnect();}catch{}icProc=null;
@@ -623,6 +689,7 @@ public static class RemoteCompanionProtocol
         icWs=ws;
         ws.onopen=()=>{
           icActive=true;btn.classList.add('live');btn.textContent=t('intercomLive');
+          const cr=document.getElementById('camRow');if(cr)cr.classList.remove('hidden');
           const src=icCtx.createMediaStreamSource(icStream);
           icProc=icCtx.createScriptProcessor(4096,1,1);
           icProc.onaudioprocess=e=>{
