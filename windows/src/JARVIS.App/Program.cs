@@ -83,6 +83,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private bool liveResumeActive, liveResumeStandby;
     public bool LiveStreamActive => LiveStream?.Active == true;
     public bool LiveStreamConnecting => LiveStream?.Connecting == true;
+    /// <summary>True while Vision Live owns the microphone and speakers — JARVIS stays strictly silent and acts as backend only.</summary>
+    public bool VisionLiveOwnsAudio => LiveStreamActive || LiveStreamConnecting;
     private Overlay? overlay;
     private AnnotationOverlay? annotations;
     private WidgetOverlay? widgetOverlay;
@@ -228,9 +230,9 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             openMic.UtteranceReady += audio => _ = ui.BeginInvoke(() => _ = HandleContinuousUtterance(audio));
             openMic.WakeWordDetected += kw => ui.BeginInvoke(() =>
             {
-                if (activeListening || !Settings.WakeOnWord) return;
+                if (VisionLiveOwnsAudio || activeListening || !Settings.WakeOnWord) return;
                 if (!StartContinuousVoice(quiet: true, fromWakeWord: true)) return;
-                if (Settings.TtsMode != "off")
+                if (Settings.TtsMode != "off" && !VisionLiveOwnsAudio)
                     voiceOut?.Speak(Settings.Language == "uk" ? "Слухаю." : "Yes?");
             });
             openMic.Failed += msg => ui.BeginInvoke(() => StopContinuousVoice(msg, forceOff: true));
@@ -370,7 +372,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             Engine.SystemHandler = (act, args, ct) => SystemDiagnosticsBridge.RunToolAsync(act, args, ct);
             Automations = new AutomationEngine(
                 directive => ui.BeginInvoke(() => Engine.Handle(directive, fromAutomation: true)),
-                announce => ui.BeginInvoke(() => { Engine.Finish(announce, longer: true); voiceOut?.Speak(announce); }),
+                announce => ui.BeginInvoke(() => { Engine.Finish(announce, longer: true); if (!VisionLiveOwnsAudio) voiceOut?.Speak(announce); }),
                 mute => ui.BeginInvoke(() => { if (audioFocus is not null && audioFocus.IsMutingOthers != mute) audioFocus.ToggleMute(); UpdateTray(); window?.Refresh(); }),
                 () => ui.BeginInvoke(ReindexKnowledge));
             Automations.SafetyGatedDirectiveHandler = (dir, fromAuto) => ui.BeginInvoke(() => Engine.Handle(dir, fromAutomation: fromAuto));
@@ -408,8 +410,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 annotations?.ClearAll();
                 DismissAllShownBackgroundApprovals();
             };
-            Engine.Spoken += text => voiceOut?.Speak(text);
-            Engine.ClauseSpoken += clause => voiceOut?.EnqueueClause(clause);
+            Engine.Spoken += text => { if (!VisionLiveOwnsAudio) voiceOut?.Speak(text); };
+            Engine.ClauseSpoken += clause => { if (!VisionLiveOwnsAudio) voiceOut?.EnqueueClause(clause); };
             Engine.TurnSpeechReset += () => voiceOut?.ResetClauseDedupe();
             Engine.HighlightBoxRequested += (rect, label, color) => annotations?.AddBox(rect, label, color);
             Engine.AnnotateRequested += (shape, p1, p2, radius, label, color) =>
@@ -447,7 +449,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 Automations?.OnNotificationArrived(n);
                 widgetOverlay?.RefreshData();
                 if (!NotificationParser.ShouldAnnounce(n, Settings.LiveAlertsMode)) return;
-                if (Engine.Running || voiceOut?.IsSpeaking == true || ActiveCallApp is not null) return;
+                if (VisionLiveOwnsAudio || Engine.Running || voiceOut?.IsSpeaking == true || ActiveCallApp is not null) return;
                 Chime.Play(subtle: true);
                 var spoken = string.IsNullOrWhiteSpace(n.Body)
                     ? $"{n.AppName}: {n.Title}"
@@ -595,7 +597,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             {
                 Engine.LastApp = hwnd;
                 if (overlay?.IsVisible == true) ui.BeginInvoke(() => overlay?.ReassertTopmost(Engine));
-                if (Front.Of(hwnd) is { } fr) Automations?.OnFrontWindowChanged(fr);
+                if (Front.Of(hwnd) is { } fr)
+                {
+                    SpatialWorkspace?.NotifyForegroundApp(Desktop.FileName(fr.Exe));
+                    Automations?.OnFrontWindowChanged(fr);
+                }
             };
             hooks.Health += _ => { UpdateTray(); window?.Refresh(); };
             if (Front.Current() is { } f) Engine.LastApp = f.Hwnd;
@@ -886,7 +892,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             if (Settings.TtsMode == "off") voiceOut.Stop();
         }
         if (Settings.VoiceMode == "hold") StopContinuousVoice(null, forceOff: true);
-        else if (Settings.WakeOnWord && !ContinuousActive && !StandbyActive) StartStandby(quiet: true);
+        else if (Settings.WakeOnWord && !ContinuousActive && !StandbyActive && !VisionLiveOwnsAudio) StartStandby(quiet: true);
         else if (!Settings.WakeOnWord && StandbyActive) StopContinuousVoice(null, forceOff: true);
         if (!Settings.WatchModeEnabled && Engine?.Watching == true) Engine.StopWatch(L.T("Watch mode disabled.", "Режим спостереження вимкнено."));
         if (!Settings.AutoMuteMedia) audioFocus?.SetVoiceMute(false);
@@ -1888,14 +1894,39 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     public void ExecuteSpatialOrAcousticAction(string action)
     {
-        switch (AcousticActions.Normalize(action))
+        var norm = AcousticActions.Normalize(action, AcousticActions.Off);
+        if (norm == AcousticActions.Off) return;
+
+        if (norm.StartsWith("keys:", StringComparison.Ordinal))
+        {
+            if (AcousticActions.TryParseKeyCombo(norm, out var keys))
+                _ = Task.Run(() => { try { Input.Keys(keys); } catch (Exception e) { Log("spatial keys", e); } });
+            return;
+        }
+
+        if (norm.StartsWith("say:", StringComparison.Ordinal))
+        {
+            var directive = norm[4..].Trim();
+            if (directive.Length > 0) Engine?.Handle(directive);
+            return;
+        }
+
+        switch (norm)
         {
             case AcousticActions.ToggleMic: ToggleContinuousVoice(); break;
             case AcousticActions.ToggleSpatial: ToggleSpatialWorkspace(compactHud: false); break;
             case AcousticActions.ToggleMuteOthers: ToggleMuteOtherApps(); break;
             case AcousticActions.MediaPlayPause: Input.MediaKey(0xB3); break;
+            case AcousticActions.MediaNext: Input.MediaKey(0xB0); break;
+            case AcousticActions.MediaPrev: Input.MediaKey(0xB1); break;
+            case AcousticActions.VolUp: SystemControls.AdjustVolumeStep(+6); break;
+            case AcousticActions.VolDown: SystemControls.AdjustVolumeStep(-6); break;
+            case AcousticActions.VolMute: SystemControls.ToggleMuteSystem(); break;
             case AcousticActions.Snip: OpenSnipLasso(); break;
             case AcousticActions.Radial: OpenRadialWheel(); break;
+            case AcousticActions.AltTab: Input.Keys(new[] { "alt", "tab" }); break;
+            case AcousticActions.ToggleLive: ToggleLiveStream(); break;
+            case AcousticActions.CloseTab: Input.Keys(new[] { "ctrl", "w" }); break;
             case AcousticActions.DesktopLeft: Input.Keys(new[] { "win", "ctrl", "left" }); break;
             case AcousticActions.DesktopRight: Input.Keys(new[] { "win", "ctrl", "right" }); break;
         }
@@ -2062,6 +2093,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         if (LiveStream is null || LiveStreamActive || LiveStreamConnecting) return;
         liveResumeActive = ContinuousActive;
         liveResumeStandby = StandbyActive;
+        CancelTalk();
+        speech.Stop();
         voiceOut?.Stop();
         if (openMic?.Active == true)
         {
@@ -2150,6 +2183,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     public void ToggleContinuousVoice()
     {
+        if (VisionLiveOwnsAudio) return;
         if (ContinuousActive)
         {
             if (Settings.WakeOnWord) EnterStandby("Standby — say \"Hey Jarvis\" to wake");
@@ -2160,7 +2194,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     private bool StartStandby(bool quiet = false)
     {
-        if (openMic is null || !SpeechSetup.Status.Ready) return false;
+        if (VisionLiveOwnsAudio || openMic is null || !SpeechSetup.Status.Ready) return false;
         if (!openMic.Active && !openMic.Start())
         {
             UpdateTray();
@@ -2192,7 +2226,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     private bool StartContinuousVoice(bool quiet = false, bool fromWakeWord = false)
     {
-        if (openMic is null) return false;
+        if (VisionLiveOwnsAudio || openMic is null) return false;
         if (!SpeechSetup.Status.Ready)
         {
             if (!quiet)
@@ -2244,12 +2278,12 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     private async Task HandleContinuousUtterance(float[] audio)
     {
-        if (openMic?.Active != true) return;
+        if (VisionLiveOwnsAudio || openMic?.Active != true) return;
         var generation = Engine.Generation;
         try
         {
             var text = await speech.Transcribe(audio, Settings.Speech, CancellationToken.None);
-            if (openMic?.Active != true || Engine.Generation != generation) return;
+            if (VisionLiveOwnsAudio || openMic?.Active != true || Engine.Generation != generation) return;
             if (string.IsNullOrWhiteSpace(text))
             {
                 if (activeListening) Engine.EndListening(null);
@@ -2388,7 +2422,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     private void TalkDown()
     {
-        if (Settings.VoiceMode == "toggle") return;
+        if (VisionLiveOwnsAudio || Settings.VoiceMode == "toggle") return;
         CancelTalk();
         // Recording starts now so no word is lost. Nothing shows yet: this may be right Ctrl+C.
         micOn = SpeechSetup.Status.Ready && speech.Start();

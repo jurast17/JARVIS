@@ -34,23 +34,46 @@ public sealed record SpatialGraph(
     [property: JsonPropertyName("edges")] List<SpatialEdge> Edges);
 
 /// <summary>
-/// Pure protocol, prompt builder, JSON/bullet parser, and self-contained HTML5/MediaPipe HUD generator
-/// for the Stark Spatial Lab (dual 21-point hand tracking, floating Obsidian-style liquid-glass mind maps,
-/// interactive SVG charts, pull-apart AI expansion, vortex trash, posture macros, OS scroll/zoom, and eye tracking).
+/// User-defined gesture macro or per-app override for one of the 8 built-in postures.
+/// <para><paramref name="TargetApp"/> is <c>"*"</c> (all apps) or an executable name like <c>"chrome.exe"</c>.</para>
+/// <para>Either <paramref name="BuiltinGesture"/> overrides a built-in pose, or <paramref name="PoseVector"/> (25 floats) matches a custom recorded pose.</para>
+/// </summary>
+public sealed record CustomGestureRule(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("targetApp")] string TargetApp,
+    [property: JsonPropertyName("builtinGesture")] string? BuiltinGesture = null,
+    [property: JsonPropertyName("poseVector")] double[]? PoseVector = null);
+
+/// <summary>
+/// Pure protocol, prompt builder, JSON/bullet parser, custom-gesture matcher, and self-contained HTML5/MediaPipe HUD generator
+/// for the Stark Spatial Lab (dual 21-point hand tracking, BMW i7 Air-Dial volume ring, 8 built-in postures + custom pose recorder,
+/// per-app shortcut overrides, liquid-glass Obsidian mind-map cards, interactive SVG charts, and optional FaceLandmarker attention tracking).
 /// </summary>
 public static class SpatialWorkspaceProtocol
 {
     public const string GestureThumbsUp = "thumbs_up";
+    public const string GestureThumbsDown = "thumbs_down";
     public const string GestureVictoryPeace = "victory_peace";
     public const string GestureOpenPalm = "open_palm";
     public const string GestureFist = "fist";
+    public const string GestureOkSign = "ok_sign";
+    public const string GestureRockOn = "rock_on";
+    public const string GestureShakaCall = "shaka_call";
+
+    public const int PoseVectorLength = 25;
 
     public static readonly IReadOnlyList<string> SupportedGestures = new[]
     {
         GestureThumbsUp,
+        GestureThumbsDown,
         GestureVictoryPeace,
         GestureOpenPalm,
         GestureFist,
+        GestureOkSign,
+        GestureRockOn,
+        GestureShakaCall,
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -62,9 +85,13 @@ public static class SpatialWorkspaceProtocol
     public static Dictionary<string, string> DefaultGestureBindings() => new(StringComparer.OrdinalIgnoreCase)
     {
         [GestureThumbsUp] = AcousticActions.ToggleMic,
+        [GestureThumbsDown] = AcousticActions.VolMute,
         [GestureVictoryPeace] = AcousticActions.ToggleMuteOthers,
         [GestureOpenPalm] = AcousticActions.MediaPlayPause,
         [GestureFist] = AcousticActions.Snip,
+        [GestureOkSign] = AcousticActions.Radial,
+        [GestureRockOn] = AcousticActions.MediaNext,
+        [GestureShakaCall] = AcousticActions.ToggleLive,
     };
 
     public static Dictionary<string, string> NormalizeBindings(IDictionary<string, string>? raw)
@@ -79,6 +106,83 @@ public static class SpatialWorkspaceProtocol
         return defaults;
     }
 
+    public static string SerializeCustomGestures(IReadOnlyList<CustomGestureRule> rules) =>
+        JsonSerializer.Serialize(rules, JsonOpts);
+
+    public static List<CustomGestureRule> DeserializeCustomGestures(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new List<CustomGestureRule>();
+        try
+        {
+            var raw = JsonSerializer.Deserialize<List<CustomGestureRule>>(json, JsonOpts);
+            if (raw is null) return new List<CustomGestureRule>();
+            var cleaned = new List<CustomGestureRule>();
+            foreach (var r in raw)
+            {
+                if (string.IsNullOrWhiteSpace(r.Id) || string.IsNullOrWhiteSpace(r.Name)) continue;
+                var action = AcousticActions.Normalize(r.Action, AcousticActions.Off);
+                if (action == AcousticActions.Off) continue;
+                var app = string.IsNullOrWhiteSpace(r.TargetApp) ? "*" : Desktop.FileName(r.TargetApp.Trim()).ToLowerInvariant();
+                if (app.Length == 0) app = "*";
+                var builtin = string.IsNullOrWhiteSpace(r.BuiltinGesture) ? null : r.BuiltinGesture.Trim().ToLowerInvariant();
+                if (builtin is not null && !SupportedGestures.Contains(builtin))
+                    builtin = null;
+                double[]? vec = null;
+                if (r.PoseVector is { Length: PoseVectorLength } && r.PoseVector.All(double.IsFinite))
+                    vec = r.PoseVector;
+                if (builtin is null && vec is null) continue;
+                cleaned.Add(new CustomGestureRule(r.Id.Trim(), Text.Prefix(r.Name.Trim(), 40), action, app, builtin, vec));
+                if (cleaned.Count >= 64) break;
+            }
+            return cleaned;
+        }
+        catch
+        {
+            return new List<CustomGestureRule>();
+        }
+    }
+
+    /// <summary>
+    /// Resolves the best action for a built-in gesture or custom recorded rule against the current foreground exe,
+    /// always preferring an exact app-specific rule over a wildcard (<c>"*"</c>) rule.
+    /// </summary>
+    public static string? ResolveCustomGestureAction(
+        IReadOnlyList<CustomGestureRule> rules,
+        string? builtinGesture,
+        string? customRuleId,
+        string? foregroundExe)
+    {
+        if (rules.Count == 0) return null;
+        var exe = string.IsNullOrWhiteSpace(foregroundExe) ? "" : Desktop.FileName(foregroundExe.Trim()).ToLowerInvariant();
+
+        if (!string.IsNullOrWhiteSpace(customRuleId))
+        {
+            var byId = rules.FirstOrDefault(r =>
+                string.Equals(r.Id, customRuleId.Trim(), StringComparison.OrdinalIgnoreCase)
+                && (r.TargetApp == "*" || (exe.Length > 0 && string.Equals(r.TargetApp, exe, StringComparison.OrdinalIgnoreCase))));
+            if (byId is not null) return byId.Action;
+        }
+
+        if (!string.IsNullOrWhiteSpace(builtinGesture))
+        {
+            var bg = builtinGesture.Trim().ToLowerInvariant();
+            if (exe.Length > 0)
+            {
+                var exact = rules.FirstOrDefault(r =>
+                    string.Equals(r.BuiltinGesture, bg, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(r.TargetApp, exe, StringComparison.OrdinalIgnoreCase));
+                if (exact is not null) return exact.Action;
+            }
+
+            var wildcard = rules.FirstOrDefault(r =>
+                string.Equals(r.BuiltinGesture, bg, StringComparison.OrdinalIgnoreCase)
+                && r.TargetApp == "*");
+            if (wildcard is not null) return wildcard.Action;
+        }
+
+        return null;
+    }
+
     public static SpatialGraph DefaultStarterGraph(string uiLang)
     {
         var uk = string.Equals(uiLang, "uk", StringComparison.OrdinalIgnoreCase);
@@ -88,18 +192,18 @@ public static class SpatialWorkspaceProtocol
                 "root-core",
                 uk ? "J.A.R.V.I.S // ПРОСТОРОВЕ ЯДРО" : "J.A.R.V.I.S // SPATIAL CORE",
                 uk
-                    ? "Щипок — перетягнути картку.\nДві руки в сторони — розкрити тему через AI.\nКинути вниз у вир — видалити."
-                    : "Pinch to grab & drag cards.\nPull apart with two hands to AI-expand.\nDrop into bottom vortex to delete.",
+                    ? "Щипок — перетягнути картку.\nДві руки в сторони — розкрити через AI.\nОбертання пальцем — гучність (BMW Air-Dial)."
+                    : "Pinch to drag cards.\nPull apart with two hands to AI-expand.\nSpin index finger CW/CCW for Volume Air-Dial.",
                 0,
                 0,
                 "cyan",
                 "core"),
             new(
                 "node-gestures",
-                uk ? "КЕРУВАННЯ ЖЕСТАМИ" : "GESTURE CONTROLS",
+                uk ? "8 ЖЕСТІВ + СВОЇ ПОЗИ" : "8 GESTURES + CUSTOM POSES",
                 uk
-                    ? "Утримуйте позу 0.55с для макросу:\n👍 Мікрофон · ✌ Тиша\n✋ Пауза · ✊ Знімок"
-                    : "Hold posture 0.55s to trigger:\n👍 Mic · ✌ Mute Others\n✋ Play/Pause · ✊ Snip",
+                    ? "👍 Мікр · 👎 Без звуку · ✌ Тиша\n✋ Пауза · ✊ Знімок · 👌 Меню\n🤘 Далі · 🤙 Vision Live"
+                    : "👍 Mic · 👎 Mute · ✌ Mute Others\n✋ Play/Pause · ✊ Snip · 👌 Wheel\n🤘 Next Track · 🤙 Vision Live",
                 -330,
                 -110,
                 "gold",
@@ -118,8 +222,8 @@ public static class SpatialWorkspaceProtocol
                 {
                     new SpatialChartPoint(uk ? "Голос" : "Voice", 96),
                     new SpatialChartPoint(uk ? "Зір" : "Vision", 92),
-                    new SpatialChartPoint(uk ? "Жести" : "Hands", 88),
-                    new SpatialChartPoint("MCP", 94),
+                    new SpatialChartPoint(uk ? "Жести" : "Hands", 94),
+                    new SpatialChartPoint("MCP", 95),
                 })),
         };
         var edges = new List<SpatialEdge>
@@ -321,7 +425,8 @@ public static class SpatialWorkspaceProtocol
         bool osControlEnabled,
         bool eyeTrackingEnabled,
         string bindingsJson,
-        string graphJson)
+        string graphJson,
+        string customGesturesJson = "[]")
     {
         var uk = string.Equals(uiLang, "uk", StringComparison.OrdinalIgnoreCase);
         var (accentHex, accentRgb) = (hudTheme ?? "stark").Trim().ToLowerInvariant() switch
@@ -334,11 +439,12 @@ public static class SpatialWorkspaceProtocol
 
         var safeBindings = string.IsNullOrWhiteSpace(bindingsJson) ? "{}" : bindingsJson;
         var safeGraph = string.IsNullOrWhiteSpace(graphJson) ? "{\"nodes\":[],\"edges\":[]}" : graphJson;
-        // Neutralize </script> inside embedded JSON payloads.
+        var safeCustom = string.IsNullOrWhiteSpace(customGesturesJson) ? "[]" : customGesturesJson;
         safeBindings = safeBindings.Replace("</", "<\\/", StringComparison.OrdinalIgnoreCase);
         safeGraph = safeGraph.Replace("</", "<\\/", StringComparison.OrdinalIgnoreCase);
+        safeCustom = safeCustom.Replace("</", "<\\/", StringComparison.OrdinalIgnoreCase);
 
-        var sb = new StringBuilder(22_000);
+        var sb = new StringBuilder(34_000);
         sb.Append($$"""
 <!DOCTYPE html>
 <html lang="{{(uk ? "uk" : "en")}}">
@@ -352,6 +458,7 @@ public static class SpatialWorkspaceProtocol
     --accent-rgb:{{accentRgb}};
     --gold:#FFD166;
     --emerald:#2CE59B;
+    --magenta:#E879F9;
     --danger:#FF4D6D;
     --bg:#040811;
     --glass:rgba(8,19,34,0.72);
@@ -384,31 +491,41 @@ public static class SpatialWorkspaceProtocol
   .miniBtn:hover{background:rgba(var(--accent-rgb),0.24)}
   .miniBtn.del:hover{border-color:var(--danger);color:#FFD6DE}
   .chartWrap{margin-top:8px;padding:6px;border-radius:10px;background:rgba(2,8,16,0.55);border:1px solid rgba(var(--accent-rgb),0.18)}
-  #hudTop{position:fixed;top:12px;left:12px;right:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;border-radius:14px;background:rgba(6,15,28,0.8);backdrop-filter:blur(18px);border:1px solid var(--line);z-index:20}
-  .brand{font-family:var(--mono);font-size:12px;font-weight:700;color:var(--accent);letter-spacing:.12em;margin-right:4px;white-space:nowrap}
-  .hudBtn{background:rgba(12,30,52,0.75);color:var(--ink);border:1px solid rgba(var(--accent-rgb),0.3);border-radius:9px;padding:5px 10px;font-family:var(--mono);font-size:10.5px;cursor:pointer;white-space:nowrap}
+  #hudTop{position:fixed;top:10px;left:10px;right:10px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px;border-radius:12px;background:rgba(6,15,28,0.8);backdrop-filter:blur(18px);border:1px solid var(--line);z-index:20}
+  .hudBtn{background:rgba(12,30,52,0.75);color:var(--ink);border:1px solid rgba(var(--accent-rgb),0.3);border-radius:9px;padding:4px 9px;font-family:var(--mono);font-size:10.5px;cursor:pointer;white-space:nowrap}
   .hudBtn:hover{border-color:var(--accent);background:rgba(var(--accent-rgb),0.18)}
   .hudBtn.on{border-color:var(--emerald);color:var(--emerald);background:rgba(44,229,155,0.14)}
+  .hudBtn.accent{border-color:var(--accent);color:var(--accent)}
   .hudBtn.warn{border-color:var(--gold);color:var(--gold)}
+  .hudBtn.danger{border-color:rgba(255,77,109,0.5);color:#FF9AB0}
   .hudSep{flex:1}
   #statusBadge{font-family:var(--mono);font-size:10px;color:var(--soft);padding:3px 8px;border-radius:8px;background:rgba(0,0,0,0.35);border:1px solid rgba(var(--accent-rgb),0.2);white-space:nowrap}
-  #camOpacity{width:68px;accent-color:var(--accent);cursor:pointer}
-  #trashVortex{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);width:154px;height:48px;border-radius:999px;background:rgba(28,8,16,0.7);border:1.5px dashed rgba(255,77,109,0.52);display:flex;align-items:center;justify-content:center;gap:6px;font-family:var(--mono);font-size:10.5px;color:#FF8EA2;z-index:15;transition:transform .16s,background .16s,box-shadow .16s}
+  #camOpacity{width:64px;accent-color:var(--accent);cursor:pointer}
+  #trashVortex{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);width:154px;height:44px;border-radius:999px;background:rgba(28,8,16,0.7);border:1.5px dashed rgba(255,77,109,0.52);display:flex;align-items:center;justify-content:center;gap:6px;font-family:var(--mono);font-size:10px;color:#FF8EA2;z-index:15;transition:transform .16s,background .16s,box-shadow .16s}
   #trashVortex.hot{transform:translateX(-50%) scale(1.18);background:rgba(255,77,109,0.28);box-shadow:0 0 28px rgba(255,77,109,0.65);border-style:solid;color:#FFF}
-  #hudBottomLeft{position:fixed;bottom:14px;left:14px;padding:7px 11px;border-radius:11px;background:rgba(6,15,28,0.74);border:1px solid rgba(var(--accent-rgb),0.22);font-family:var(--mono);font-size:10px;color:var(--soft);z-index:14;max-width:340px;line-height:1.45}
-  #modal{position:fixed;inset:0;background:rgba(2,6,14,0.65);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;z-index:40}
-  #modal.open{display:flex}
-  #modalCard{width:min(420px,90vw);padding:16px;border-radius:16px;background:rgba(8,20,36,0.95);border:1px solid var(--accent);box-shadow:0 0 36px rgba(var(--accent-rgb),0.28)}
-  #modalCard h3{margin:0 0 10px 0;font-family:var(--mono);font-size:12px;color:var(--accent);letter-spacing:.08em}
-  #modalInput{width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--line);background:#040B16;color:var(--ink);font-size:13px;outline:none;user-select:text;-webkit-user-select:text}
-  #modalInput:focus{border-color:var(--accent)}
+  #hudBottomLeft{position:fixed;bottom:14px;left:14px;padding:6px 10px;border-radius:10px;background:rgba(6,15,28,0.74);border:1px solid rgba(var(--accent-rgb),0.22);font-family:var(--mono);font-size:9.8px;color:var(--soft);z-index:14;max-width:360px;line-height:1.45}
+  #miniStatusPill{position:fixed;bottom:8px;left:8px;right:8px;display:none;align-items:center;justify-content:space-between;gap:6px;padding:5px 10px;border-radius:10px;background:rgba(5,14,26,0.82);backdrop-filter:blur(12px);border:1px solid rgba(var(--accent-rgb),0.36);font-family:var(--mono);font-size:10px;color:var(--ink);z-index:22}
+  .pillTag{padding:2px 6px;border-radius:6px;background:rgba(var(--accent-rgb),0.14);color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px}
+  .pillVol{padding:2px 6px;border-radius:6px;background:rgba(255,209,102,0.16);color:var(--gold);white-space:nowrap}
+  .modal{position:fixed;inset:0;background:rgba(2,6,14,0.72);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;z-index:40}
+  .modal.open{display:flex}
+  .modalCard{width:min(460px,92vw);max-height:86vh;overflow-y:auto;padding:16px;border-radius:16px;background:rgba(8,20,36,0.96);border:1px solid var(--accent);box-shadow:0 0 36px rgba(var(--accent-rgb),0.28)}
+  .modalCard h3{margin:0 0 10px 0;font-family:var(--mono);font-size:12px;color:var(--accent);letter-spacing:.08em}
+  .fieldLbl{display:block;font-family:var(--mono);font-size:10px;color:var(--soft);margin:8px 0 4px 0}
+  .mInput,.mSelect{width:100%;padding:8px 10px;border-radius:9px;border:1px solid var(--line);background:#040B16;color:var(--ink);font-family:var(--mono);font-size:11.5px;outline:none;user-select:text;-webkit-user-select:text}
+  .mInput:focus,.mSelect:focus{border-color:var(--accent)}
+  .row2{display:flex;gap:6px;align-items:center}
   .modalBtns{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
-  #toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);padding:6px 14px;border-radius:999px;background:rgba(6,22,38,0.92);border:1px solid var(--accent);font-family:var(--mono);font-size:11px;color:var(--ink);opacity:0;pointer-events:none;transition:opacity .2s;z-index:35}
+  .recBox{margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(232,121,249,0.08);border:1px solid rgba(232,121,249,0.35);font-family:var(--mono);font-size:10.5px;color:#F5D0FE}
+  .ruleList{margin-top:12px;border-top:1px solid rgba(var(--accent-rgb),0.2);padding-top:10px;display:flex;flex-direction:column;gap:6px}
+  .ruleRow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:9px;background:rgba(4,12,22,0.8);border:1px solid rgba(var(--accent-rgb),0.2);font-family:var(--mono);font-size:10px}
+  .ruleMeta{color:var(--soft);font-size:9.5px}
+  #toast{position:fixed;top:56px;left:50%;transform:translateX(-50%);padding:5px 13px;border-radius:999px;background:rgba(6,22,38,0.92);border:1px solid var(--accent);font-family:var(--mono);font-size:10.5px;color:var(--ink);opacity:0;pointer-events:none;transition:opacity .2s;z-index:35;max-width:92vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #toast.show{opacity:1}
-  body.compact #hudBottomLeft,body.compact #trashVortex,body.compact #viewport{opacity:0.15;pointer-events:none}
-  body.compact #camVideo{opacity:0.55}
-  body.compact #hudTop{top:6px;left:6px;right:6px;padding:5px 8px;gap:5px}
-  body.compact .hideCompact{display:none}
+  body.compact #hudTop,body.compact #hudBottomLeft,body.compact #trashVortex,body.compact #viewport,body.compact #gridBg{display:none}
+  body.compact #camVideo{opacity:0.62}
+  body.compact #miniStatusPill{display:flex}
+  body.compact #toast{top:10px;font-size:9.5px;padding:4px 10px}
 </style>
 </head>
 <body>
@@ -418,33 +535,97 @@ public static class SpatialWorkspaceProtocol
 <canvas id="handCanvas"></canvas>
 
 <div id="hudTop">
-  <div class="brand">J.A.R.V.I.S // SPATIAL LAB</div>
-  <button class="hudBtn hideCompact" id="btnAddTopic">{{(uk ? "+ Тема" : "+ Topic")}}</button>
-  <button class="hudBtn hideCompact" id="btnAddWeb">{{(uk ? "+ Веб" : "+ Web")}}</button>
-  <button class="hudBtn hideCompact" id="btnLayout">{{(uk ? "Авто" : "Auto-Layout")}}</button>
-  <button class="hudBtn hideCompact" id="btnFit">{{(uk ? "Фокус" : "Fit")}}</button>
+  <button class="hudBtn" id="btnAddTopic">{{(uk ? "+ Тема" : "+ Topic")}}</button>
+  <button class="hudBtn" id="btnAddWeb">{{(uk ? "+ Веб" : "+ Web")}}</button>
+  <button class="hudBtn accent" id="btnGestures">{{(uk ? "+ Жести" : "+ Gestures")}}</button>
+  <button class="hudBtn" id="btnLayout">{{(uk ? "Авто" : "Auto-Layout")}}</button>
+  <button class="hudBtn" id="btnFit">{{(uk ? "Фокус" : "Fit")}}</button>
   <button class="hudBtn" id="btnOsMode">{{(uk ? "ОС Жести" : "OS Control")}}</button>
-  <button class="hudBtn hideCompact" id="btnEyeTrack">{{(uk ? "Погляд" : "Eye Track")}}</button>
-  <button class="hudBtn" id="btnMiniHud">{{(uk ? "Міні HUD" : "Mini HUD")}}</button>
+  <button class="hudBtn" id="btnEyeTrack">{{(uk ? "Погляд" : "Eye Track")}}</button>
   <input id="camOpacity" type="range" min="0" max="65" value="22" title="{{(uk ? "Прозорість камери" : "Camera opacity")}}" />
-  <button class="hudBtn hideCompact warn" id="btnReset">{{(uk ? "Скинути" : "Reset")}}</button>
+  <button class="hudBtn warn" id="btnReset">{{(uk ? "Скинути" : "Reset")}}</button>
   <div class="hudSep"></div>
   <div id="statusBadge">{{(uk ? "Ініціалізація..." : "Initializing...")}}</div>
-  <button class="hudBtn" id="btnClose">✕</button>
 </div>
 
 <div id="trashVortex">⊗ {{(uk ? "КИНУТИ ДЛЯ ВИДАЛЕННЯ" : "DROP TO DELETE")}}</div>
-<div id="hudBottomLeft">{{(uk ? "Щипок: тягнути • Дві руки врізнобіч: AI-розширення • Коліщатко/дві руки: масштаб • Утримання пози (0.55с): макрос" : "Pinch: drag • Two-hand pull-apart: AI expand • Wheel/two-hand: zoom • Hold posture (0.55s): macro")}}</div>
+<div id="hudBottomLeft">{{(uk ? "Щипок: тягнути • Дві руки: AI-розкриття / масштаб • Крутити палець (Air-Dial): гучність • Утримання пози (0.55с): макрос" : "Pinch: drag • Two hands: AI expand / zoom • Spin finger (Air-Dial): volume • Hold posture (0.55s): macro")}}</div>
+
+<div id="miniStatusPill">
+  <span class="pillTag" id="miniPose">{{(uk ? "Готово" : "Ready")}}</span>
+  <span class="pillTag" id="miniApp">APP: *</span>
+  <span class="pillVol" id="miniVol">VOL --%</span>
+</div>
+
 <div id="toast"></div>
 
-<div id="modal">
-  <div id="modalCard">
+<div class="modal" id="modal">
+  <div class="modalCard">
     <h3 id="modalTitle">{{(uk ? "НОВА ТЕМА" : "NEW TOPIC")}}</h3>
-    <input id="modalInput" type="text" placeholder="{{(uk ? "Введіть тему або URL..." : "Enter topic or URL...")}}" />
+    <input class="mInput" id="modalInput" type="text" placeholder="{{(uk ? "Введіть тему або URL..." : "Enter topic or URL...")}}" />
     <div class="modalBtns">
       <button class="hudBtn" id="modalCancel">{{(uk ? "Скасувати" : "Cancel")}}</button>
       <button class="hudBtn on" id="modalOk">{{(uk ? "Додати" : "Add")}}</button>
     </div>
+  </div>
+</div>
+
+<div class="modal" id="gestModal">
+  <div class="modalCard">
+    <h3>{{(uk ? "КАСТОМНІ ЖЕСТИ ТА ШОРТКАТИ" : "CUSTOM GESTURES & APP SHORTCUTS")}}</h3>
+    <div class="row2">
+      <button class="hudBtn on" id="gModeRecord">{{(uk ? "Записати позу" : "Record New Pose")}}</button>
+      <button class="hudBtn" id="gModeOverride">{{(uk ? "Перевизначити базовий" : "Override Built-In")}}</button>
+    </div>
+    <div id="gRecordSection">
+      <div class="recBox" id="gRecStatus">{{(uk ? "Покажіть руку камері і натисніть Старт (3-2-1)." : "Hold your desired hand pose facing the camera, then click Capture (3-2-1).")}}</div>
+      <div style="margin-top:6px"><button class="hudBtn accent" id="gBtnCapture">{{(uk ? "⏺ Записати (3-2-1)" : "⏺ Capture Pose (3-2-1)")}}</button></div>
+    </div>
+    <div id="gOverrideSection" style="display:none">
+      <label class="fieldLbl">{{(uk ? "Вбудований жест" : "Built-in Gesture")}}</label>
+      <select class="mSelect" id="gBuiltinPick">
+        <option value="thumbs_up">👍 Thumbs Up</option>
+        <option value="thumbs_down">👎 Thumbs Down</option>
+        <option value="victory_peace">✌ Peace / Victory</option>
+        <option value="open_palm">✋ Open Palm</option>
+        <option value="fist">✊ Fist</option>
+        <option value="ok_sign">👌 OK Sign</option>
+        <option value="rock_on">🤘 Rock On</option>
+        <option value="shaka_call">🤙 Shaka Call</option>
+      </select>
+    </div>
+    <label class="fieldLbl">{{(uk ? "Назва" : "Rule Name")}}</label>
+    <input class="mInput" id="gName" placeholder="{{(uk ? "напр. Відмінити у Photoshop" : "e.g. Undo in Photoshop")}}" />
+    <label class="fieldLbl">{{(uk ? "Програма (* = усі)" : "Target App (* = all apps)")}}</label>
+    <div class="row2">
+      <input class="mInput" id="gApp" value="*" placeholder="chrome.exe" />
+      <button class="hudBtn" id="gUseActive" style="flex-shrink:0">{{(uk ? "Активна" : "Active App")}}</button>
+    </div>
+    <label class="fieldLbl">{{(uk ? "Дія (вбудована, keys:ctrl+z або say:текст)" : "Action (built-in, keys:ctrl+z, or say:prompt)")}}</label>
+    <select class="mSelect" id="gActionPreset" style="margin-bottom:5px">
+      <option value="custom">{{(uk ? "-- Ввести вручну (keys:/say:) --" : "-- Custom (keys:... / say:...) --")}}</option>
+      <option value="toggle_mic">toggle_mic</option>
+      <option value="toggle_mute_others">toggle_mute_others</option>
+      <option value="media_play_pause">media_play_pause</option>
+      <option value="media_next">media_next</option>
+      <option value="media_prev">media_prev</option>
+      <option value="vol_up">vol_up</option>
+      <option value="vol_down">vol_down</option>
+      <option value="vol_mute">vol_mute</option>
+      <option value="snip">snip</option>
+      <option value="radial">radial</option>
+      <option value="alt_tab">alt_tab</option>
+      <option value="toggle_live">toggle_live</option>
+      <option value="close_tab">close_tab</option>
+      <option value="desktop_left">desktop_left</option>
+      <option value="desktop_right">desktop_right</option>
+    </select>
+    <input class="mInput" id="gAction" value="keys:ctrl+z" placeholder="keys:ctrl+shift+t | say:summarize this" />
+    <div class="modalBtns">
+      <button class="hudBtn" id="gClose">{{(uk ? "Закрити" : "Close")}}</button>
+      <button class="hudBtn on" id="gSave">{{(uk ? "Зберегти правило" : "Save Rule")}}</button>
+    </div>
+    <div class="ruleList" id="gRuleList"></div>
   </div>
 </div>
 
@@ -454,6 +635,7 @@ const T = LANG === 'uk' ? {
   mouseMode: 'Режим миші (камера/MediaPipe недоступні)',
   handReady: 'Трекінг рук активний (21 точка)',
   loadingMp: 'Завантаження MediaPipe...',
+  camPaused: 'Камеру призупинено (0% ЦП)',
   osOn: 'ОС: УВІМК',
   osOff: 'ОС: ВИМК',
   eyeOn: 'Погляд: УВІМК',
@@ -469,11 +651,16 @@ const T = LANG === 'uk' ? {
   lookingBack: 'Фокус відновлено',
   macroPrefix: 'Макрос: ',
   resetDone: 'Полотно скинуто',
-  saveHint: 'Збережено',
+  noRules: 'Кастомних правил ще немає.',
+  needPose: 'Спершу запишіть позу або виберіть вбудовану.',
+  recHold: 'Тримайте руку нерухомо... ',
+  recDone: '✓ Позу записано! Вкажіть назву та дію.',
+  recFail: 'Руку не знайдено. Спробуйте ще раз.',
 } : {
   mouseMode: 'Mouse & Touch Mode (camera/MediaPipe unavailable)',
   handReady: 'Hand Tracking Active (21-point)',
   loadingMp: 'Loading MediaPipe...',
+  camPaused: 'Camera paused (idle)',
   osOn: 'OS: ON',
   osOff: 'OS: OFF',
   eyeOn: 'Eye: ON',
@@ -489,15 +676,27 @@ const T = LANG === 'uk' ? {
   lookingBack: 'Attention restored',
   macroPrefix: 'Macro: ',
   resetDone: 'Workspace reset',
-  saveHint: 'Saved',
+  noRules: 'No custom rules saved yet.',
+  needPose: 'Record a hand pose first or switch to Override mode.',
+  recHold: 'Hold pose steady... ',
+  recDone: '✓ Pose captured! Name it and pick an action.',
+  recFail: 'No hand detected during capture. Try again.',
 };
 
 let osControlEnabled = {{(osControlEnabled ? "true" : "false")}};
 let eyeTrackingEnabled = {{(eyeTrackingEnabled ? "true" : "false")}};
 let gestureBindings = {{safeBindings}};
+let customGestures = {{safeCustom}};
+if (!Array.isArray(customGestures)) customGestures = [];
 let graph = {{safeGraph}};
 if (!graph || !Array.isArray(graph.nodes)) graph = { nodes: [], edges: [] };
 if (!Array.isArray(graph.edges)) graph.edges = [];
+
+let currentForegroundExe = '';
+let lastVolumePct = null;
+let camStream = null;
+let camWanted = true;
+let visionLoopRunning = false;
 
 const ACCENT_HEX = "{{accentHex}}";
 const viewport = document.getElementById('viewport');
@@ -509,6 +708,9 @@ const camVideo = document.getElementById('camVideo');
 const trashEl = document.getElementById('trashVortex');
 const statusBadge = document.getElementById('statusBadge');
 const toastEl = document.getElementById('toast');
+const miniPose = document.getElementById('miniPose');
+const miniApp = document.getElementById('miniApp');
+const miniVol = document.getElementById('miniVol');
 
 let viewX = 0, viewY = 0, viewScale = 1.0;
 let dragNode = null, dragStartClient = null, dragNodeOrig = null;
@@ -539,10 +741,6 @@ function screenToWorld(sx, sy) {
   const cx = window.innerWidth * 0.5, cy = window.innerHeight * 0.5;
   return { x: (sx - cx - viewX) / viewScale, y: (sy - cy - viewY) / viewScale };
 }
-function worldToScreen(wx, wy) {
-  const cx = window.innerWidth * 0.5, cy = window.innerHeight * 0.5;
-  return { x: cx + viewX + wx * viewScale, y: cy + viewY + wy * viewScale };
-}
 function isOverTrash(sx, sy) {
   const r = trashEl.getBoundingClientRect();
   return sx >= r.left - 34 && sx <= r.right + 34 && sy >= r.top - 26 && sy <= r.bottom + 26;
@@ -551,6 +749,9 @@ function nodeColor(accent) {
   if (accent === 'gold') return '#FFD166';
   if (accent === 'emerald') return '#2CE59B';
   return ACCENT_HEX;
+}
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 function renderChartSvg(chart, accent) {
@@ -587,9 +788,6 @@ function renderChartSvg(chart, accent) {
     return `<rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="3" fill="${col}" fill-opacity="0.82"/><text x="${x+bw/2}" y="${y-2}" font-size="7.5" fill="#E8F7FF" text-anchor="middle">${esc(String(Math.round(val)))}</text><text x="${x+bw/2}" y="${h-4}" font-size="7.5" fill="#8CB6CF" text-anchor="middle">${esc(String(p.label).slice(0,5))}</text>`;
   }).join('');
   return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}">${bars}</svg>`;
-}
-function esc(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 function renderEdges() {
@@ -682,21 +880,18 @@ function triggerExpand(n) {
 }
 function autoLayout() {
   if (!graph.nodes.length) return;
-  const cx = 0, cy = 0;
-  graph.nodes[0].x = cx; graph.nodes[0].y = cy;
+  graph.nodes[0].x = 0; graph.nodes[0].y = 0;
   const rest = graph.nodes.slice(1);
   const r = Math.max(260, Math.min(440, rest.length * 64));
   rest.forEach((n, i) => {
     const a = -Math.PI * 0.5 + (Math.PI * 2 * i) / rest.length;
-    n.x = Math.round(cx + Math.cos(a) * r);
-    n.y = Math.round(cy + Math.sin(a) * r * 0.72);
+    n.x = Math.round(Math.cos(a) * r);
+    n.y = Math.round(Math.sin(a) * r * 0.72);
   });
   renderNodes();
   scheduleSave();
 }
-function fitView() {
-  viewX = 0; viewY = 0; viewScale = 1.0; applyTransform();
-}
+function fitView() { viewX = 0; viewY = 0; viewScale = 1.0; applyTransform(); }
 
 viewport.addEventListener('pointerdown', ev => {
   if (ev.target.closest('.node')) return;
@@ -737,11 +932,9 @@ document.getElementById('btnEyeTrack').onclick = () => {
   syncHudButtons();
   postHost({ type: 'set_eye_tracking', enabled: eyeTrackingEnabled });
 };
-document.getElementById('btnMiniHud').onclick = () => postHost({ type: 'toggle_mini_hud' });
 document.getElementById('btnLayout').onclick = autoLayout;
 document.getElementById('btnFit').onclick = fitView;
 document.getElementById('btnReset').onclick = () => { postHost({ type: 'reset_graph' }); showToast(T.resetDone); };
-document.getElementById('btnClose').onclick = () => postHost({ type: 'close_window' });
 document.getElementById('camOpacity').oninput = e => { camVideo.style.opacity = (Number(e.target.value) / 100).toFixed(2); };
 
 const modal = document.getElementById('modal');
@@ -776,29 +969,120 @@ modalInput.addEventListener('keydown', e => {
   else if (e.key === 'Escape') modal.classList.remove('open');
 });
 
-// Host -> Spatial JS bridge
+// ---- Custom Gesture Recorder & Per-App Shortcut Manager ----
+const gestModal = document.getElementById('gestModal');
+let gMode = 'record';
+let capturedPoseVec = null;
+let recCountdown = 0;
+let recFrames = [];
+let lastLiveLandmarks = null;
+
+function setGestMode(mode) {
+  gMode = mode;
+  document.getElementById('gModeRecord').classList.toggle('on', mode === 'record');
+  document.getElementById('gModeOverride').classList.toggle('on', mode === 'override');
+  document.getElementById('gRecordSection').style.display = mode === 'record' ? 'block' : 'none';
+  document.getElementById('gOverrideSection').style.display = mode === 'override' ? 'block' : 'none';
+}
+function renderCustomRuleList() {
+  const host = document.getElementById('gRuleList');
+  if (!customGestures.length) {
+    host.innerHTML = `<div class="ruleMeta">${esc(T.noRules)}</div>`;
+    return;
+  }
+  host.innerHTML = customGestures.map(r => {
+    const tag = r.builtinGesture ? `[${esc(r.builtinGesture)}]` : '[custom pose]';
+    return `<div class="ruleRow"><div><strong>${esc(r.name)}</strong> <span class="ruleMeta">${tag} · ${esc(r.targetApp)} → ${esc(r.action)}</span></div><button class="miniBtn del" data-rid="${esc(r.id)}">✕</button></div>`;
+  }).join('');
+  host.querySelectorAll('button[data-rid]').forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.rid;
+      customGestures = customGestures.filter(x => x.id !== id);
+      postHost({ type: 'save_custom_gestures', rules: customGestures });
+      renderCustomRuleList();
+    };
+  });
+}
+document.getElementById('btnGestures').onclick = () => {
+  capturedPoseVec = null;
+  recFrames = [];
+  document.getElementById('gApp').value = currentForegroundExe || '*';
+  renderCustomRuleList();
+  gestModal.classList.add('open');
+};
+document.getElementById('gClose').onclick = () => gestModal.classList.remove('open');
+document.getElementById('gModeRecord').onclick = () => setGestMode('record');
+document.getElementById('gModeOverride').onclick = () => setGestMode('override');
+document.getElementById('gUseActive').onclick = () => { document.getElementById('gApp').value = currentForegroundExe || '*'; };
+document.getElementById('gActionPreset').onchange = e => {
+  if (e.target.value !== 'custom') document.getElementById('gAction').value = e.target.value;
+};
+document.getElementById('gBtnCapture').onclick = () => {
+  recFrames = [];
+  capturedPoseVec = null;
+  recCountdown = 3;
+  const st = document.getElementById('gRecStatus');
+  const tick = () => {
+    if (recCountdown > 0) {
+      st.textContent = T.recHold + recCountdown + '...';
+      recCountdown--;
+      setTimeout(tick, 650);
+      return;
+    }
+    recFrames = [];
+    const sample = () => {
+      if (lastLiveLandmarks) recFrames.push(extractPoseVector(lastLiveLandmarks));
+      if (recFrames.length < 14 && (sample.tries = (sample.tries || 0) + 1) < 34) {
+        setTimeout(sample, 45);
+        return;
+      }
+      if (recFrames.length < 4) { st.textContent = T.recFail; return; }
+      const avg = new Array(25).fill(0);
+      for (const v of recFrames) for (let i = 0; i < 25; i++) avg[i] += v[i];
+      for (let i = 0; i < 25; i++) avg[i] = Math.round((avg[i] / recFrames.length) * 10000) / 10000;
+      capturedPoseVec = avg;
+      st.textContent = T.recDone;
+    };
+    sample();
+  };
+  tick();
+};
+document.getElementById('gSave').onclick = () => {
+  const name = (document.getElementById('gName').value || '').trim();
+  const action = (document.getElementById('gAction').value || '').trim();
+  const targetApp = (document.getElementById('gApp').value || '*').trim().toLowerCase() || '*';
+  if (!name || !action) { showToast(T.needPose); return; }
+  if (gMode === 'record') {
+    if (!capturedPoseVec || capturedPoseVec.length !== 25) { showToast(T.needPose); return; }
+    customGestures.push({ id: 'cg-' + Date.now().toString(36), name, action, targetApp, builtinGesture: null, poseVector: capturedPoseVec });
+  } else {
+    const builtinGesture = document.getElementById('gBuiltinPick').value;
+    customGestures.push({ id: 'cg-' + Date.now().toString(36), name, action, targetApp, builtinGesture, poseVector: null });
+  }
+  postHost({ type: 'save_custom_gestures', rules: customGestures });
+  document.getElementById('gName').value = '';
+  capturedPoseVec = null;
+  renderCustomRuleList();
+  showToast('✓ ' + name);
+};
+
+// ---- Host -> Spatial JS bridge ----
 window.__jarvisSpatial = {
   applyExpansion(parentId, newNodes, newEdges) {
     const el = world.querySelector(`.node[data-id="${CSS.escape(parentId)}"]`);
     if (el) el.classList.remove('expanding');
     if (Array.isArray(newNodes)) graph.nodes.push(...newNodes);
     if (Array.isArray(newEdges)) graph.edges.push(...newEdges);
-    renderNodes();
-    scheduleSave();
+    renderNodes(); scheduleSave();
   },
   spawnTopicNodes(rootNode, childNodes, childEdges) {
     if (rootNode) graph.nodes.push(rootNode);
     if (Array.isArray(childNodes)) graph.nodes.push(...childNodes);
     if (Array.isArray(childEdges)) graph.edges.push(...childEdges);
-    renderNodes();
-    scheduleSave();
+    renderNodes(); scheduleSave();
   },
   setGraph(nextGraph) {
-    if (nextGraph && Array.isArray(nextGraph.nodes)) {
-      graph = nextGraph;
-      renderNodes();
-      fitView();
-    }
+    if (nextGraph && Array.isArray(nextGraph.nodes)) { graph = nextGraph; renderNodes(); fitView(); }
   },
   setCompact(isCompact) {
     document.body.classList.toggle('compact', !!isCompact);
@@ -807,7 +1091,29 @@ window.__jarvisSpatial = {
     if (cfg && typeof cfg.osControlEnabled === 'boolean') osControlEnabled = cfg.osControlEnabled;
     if (cfg && typeof cfg.eyeTrackingEnabled === 'boolean') eyeTrackingEnabled = cfg.eyeTrackingEnabled;
     if (cfg && cfg.bindings) gestureBindings = cfg.bindings;
+    if (cfg && Array.isArray(cfg.customGestures)) customGestures = cfg.customGestures;
     syncHudButtons();
+  },
+  setCustomGestures(rules) {
+    if (Array.isArray(rules)) { customGestures = rules; renderCustomRuleList(); }
+  },
+  setActiveApp(exe) {
+    currentForegroundExe = String(exe || '').trim().toLowerCase();
+    miniApp.textContent = 'APP: ' + (currentForegroundExe || '*');
+  },
+  setVolumeFeedback(pct) {
+    if (typeof pct !== 'number' || !Number.isFinite(pct)) return;
+    lastVolumePct = Math.max(-1, Math.min(100, Math.round(pct)));
+    miniVol.textContent = lastVolumePct < 0 ? 'VOL MUTED' : `VOL ${lastVolumePct}%`;
+  },
+  setCameraActive(on) {
+    camWanted = !!on;
+    if (!camWanted) {
+      stopCameraStream();
+      setStatus(T.camPaused);
+    } else if (!camStream) {
+      startCameraStream();
+    }
   },
   notify(msg) { showToast(msg); }
 };
@@ -821,24 +1127,89 @@ resizeHandCanvas();
 syncHudButtons();
 renderNodes();
 
-// ---- MediaPipe Hand + Optional Face Attention Tracking (graceful offline/no-camera fallback) ----
+// ---- MediaPipe Hand + Optional Face Attention Tracking + BMW i7 Air-Dial Volume ----
 const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
 let handLandmarker = null, faceLandmarker = null;
 let grabbedNodeId = null, pinchSmooth = null, lastTwoHandDist = null, pullApartCooldown = 0;
-let macroGesture = null, macroStartMs = 0, macroFired = false;
+let macroKey = null, macroStartMs = 0, macroFired = false;
 let lastWristX = null, lastWristT = 0, swipeCooldown = 0;
 let lastPointY = null, scrollCooldown = 0, lastZoomSent = 0;
 let lastFaceCheck = 0, wasLooking = true;
 
+// BMW i7 Air-Dial ring buffer state
+const airDialPts = [];
+let dialAccumTheta = 0;
+let dialEngagedUntil = 0;
+let dialCenter = null;
+
 function dist2(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+function dist3(a, b) { return Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0)); }
+
+// Scale- & translation-invariant 25-float hand pose vector for custom gesture matching.
+function extractPoseVector(lm) {
+  const s = Math.max(0.02, dist3(lm[0], lm[9]));
+  const tips = [4, 8, 12, 16, 20];
+  const mcps = [2, 5, 9, 13, 17];
+  const pc = {
+    x: (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5,
+    y: (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5,
+    z: ((lm[0].z || 0) + (lm[5].z || 0) + (lm[9].z || 0) + (lm[13].z || 0) + (lm[17].z || 0)) / 5,
+  };
+  const v = [];
+  for (const t of tips) v.push(dist3(lm[t], lm[0]) / s);
+  for (const t of tips) v.push(dist3(lm[t], pc) / s);
+  for (let i = 0; i < 5; i++) v.push(dist3(lm[tips[i]], lm[0]) / Math.max(0.02, dist3(lm[mcps[i]], lm[0])));
+  v.push(dist3(lm[4], lm[8]) / s, dist3(lm[8], lm[12]) / s, dist3(lm[12], lm[16]) / s, dist3(lm[16], lm[20]) / s, dist3(lm[4], lm[20]) / s);
+  for (const t of tips) v.push((lm[t].y - lm[0].y) / s);
+  return v;
+}
+
+function matchCustomPose(lm) {
+  if (!customGestures.length) return null;
+  const live = extractPoseVector(lm);
+  let best = null, bestScore = 0.23, bestSpecific = false;
+  for (const r of customGestures) {
+    if (!Array.isArray(r.poseVector) || r.poseVector.length !== 25) continue;
+    const isWild = !r.targetApp || r.targetApp === '*';
+    const isExact = !isWild && currentForegroundExe && r.targetApp === currentForegroundExe;
+    if (!isWild && !isExact) continue;
+    let sumSq = 0;
+    for (let i = 0; i < 25; i++) { const d = live[i] - r.poseVector[i]; sumSq += d * d; }
+    const rms = Math.sqrt(sumSq / 25);
+    if (rms < bestScore || (isExact && !bestSpecific && rms < 0.26)) {
+      bestScore = rms;
+      best = r;
+      bestSpecific = isExact;
+    }
+  }
+  return best;
+}
+
+function resolveBuiltinOverride(posture) {
+  if (!posture || !customGestures.length) return null;
+  if (currentForegroundExe) {
+    const exact = customGestures.find(r => r.builtinGesture === posture && r.targetApp === currentForegroundExe);
+    if (exact) return exact;
+  }
+  return customGestures.find(r => r.builtinGesture === posture && (!r.targetApp || r.targetApp === '*')) || null;
+}
+
 function classifyPosture(lm) {
   const up = (tip, pip) => lm[tip].y < lm[pip].y - 0.02;
   const idx = up(8, 6), mid = up(12, 10), ring = up(16, 14), pnk = up(20, 18);
   const thumbUp = lm[4].y < lm[3].y - 0.03 && lm[4].y < lm[5].y - 0.03;
+  const thumbDown = lm[4].y > lm[3].y + 0.03 && lm[4].y > lm[5].y + 0.03;
+  const thumbOut = Math.abs(lm[4].x - lm[2].x) > 0.06;
+  const okPinch = dist2(lm[4], lm[8]) < 0.055;
+
+  if (okPinch && mid && ring && pnk) return 'ok_sign';
   if (thumbUp && !idx && !mid && !ring && !pnk) return 'thumbs_up';
+  if (thumbDown && !idx && !mid && !ring && !pnk) return 'thumbs_down';
+  if (idx && pnk && !mid && !ring) return 'rock_on';
+  if (thumbOut && pnk && !idx && !mid && !ring) return 'shaka_call';
   if (idx && mid && !ring && !pnk) return 'victory_peace';
   if (idx && mid && ring && pnk) return 'open_palm';
-  if (!idx && !mid && !ring && !pnk && !thumbUp) return 'fist';
+  if (!idx && !mid && !ring && !pnk && !thumbUp && !thumbDown) return 'fist';
   if (idx && !mid && !ring && !pnk) return 'point_up';
   return null;
 }
@@ -864,6 +1235,32 @@ function drawSkeleton(lm, col) {
   hctx.shadowBlur = 0;
 }
 
+function drawAirDialRing(cx, cy, rPx, volPct, deltaSign) {
+  hctx.save();
+  hctx.strokeStyle = 'rgba(0,229,255,0.28)';
+  hctx.lineWidth = 4;
+  hctx.beginPath();
+  hctx.arc(cx, cy, rPx, 0, Math.PI * 2);
+  hctx.stroke();
+
+  const pct = volPct !== null && volPct >= 0 ? volPct / 100 : 0.5;
+  hctx.strokeStyle = deltaSign > 0 ? '#2CE59B' : '#FFD166';
+  hctx.lineWidth = 5;
+  hctx.shadowColor = hctx.strokeStyle;
+  hctx.shadowBlur = 14;
+  hctx.beginPath();
+  hctx.arc(cx, cy, rPx, -Math.PI * 0.5, -Math.PI * 0.5 + pct * Math.PI * 2);
+  hctx.stroke();
+
+  hctx.fillStyle = '#E8F7FF';
+  hctx.font = 'bold 12px Consolas, monospace';
+  hctx.textAlign = 'center';
+  hctx.textBaseline = 'middle';
+  const label = volPct === null ? 'AIR-DIAL' : volPct < 0 ? 'MUTED' : `VOL ${volPct}%`;
+  hctx.fillText(label, cx, cy);
+  hctx.restore();
+}
+
 function hitNodeAt(sx, sy) {
   const wpt = screenToWorld(sx, sy);
   for (let i = graph.nodes.length - 1; i >= 0; i--) {
@@ -873,6 +1270,53 @@ function hitNodeAt(sx, sy) {
   return null;
 }
 
+function processAirDial(lm, nowMs, W, H) {
+  // Normalized mirrored screen coordinates (Y increases downward => CW spin has positive atan2 delta).
+  const pt = { x: 1 - lm[8].x, y: lm[8].y, t: nowMs };
+  airDialPts.push(pt);
+  while (airDialPts.length > 26 || (airDialPts.length > 0 && nowMs - airDialPts[0].t > 1200))
+    airDialPts.shift();
+  if (airDialPts.length < 9) return false;
+
+  let minX = 1, maxX = 0, minY = 1, maxY = 0, cx = 0, cy = 0;
+  for (const p of airDialPts) {
+    if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    cx += p.x; cy += p.y;
+  }
+  cx /= airDialPts.length; cy /= airDialPts.length;
+  const xSpan = maxX - minX, ySpan = maxY - minY;
+  let rSum = 0;
+  for (const p of airDialPts) rSum += Math.hypot(p.x - cx, p.y - cy);
+  const rMean = rSum / airDialPts.length;
+
+  // Straight vertical swipe => scroll, not Air-Dial.
+  if (xSpan < 0.042 || ySpan < 0.042 || rMean < 0.030 || ySpan > xSpan * 2.15) {
+    dialAccumTheta *= 0.8;
+    return nowMs < dialEngagedUntil;
+  }
+
+  const prev = airDialPts[airDialPts.length - 2];
+  let dTheta = Math.atan2(pt.y - cy, pt.x - cx) - Math.atan2(prev.y - cy, prev.x - cx);
+  if (dTheta > Math.PI) dTheta -= Math.PI * 2;
+  if (dTheta < -Math.PI) dTheta += Math.PI * 2;
+  dialAccumTheta += dTheta;
+  dialCenter = { x: cx * W, y: cy * H, r: Math.max(38, Math.min(82, rMean * Math.min(W, H))) };
+
+  if (Math.abs(dialAccumTheta) >= 0.52) {
+    dialEngagedUntil = nowMs + 600;
+    const step = dialAccumTheta > 0 ? 1 : -1;
+    if (Math.abs(dialAccumTheta) >= 0.58) {
+      dialAccumTheta -= step * 0.58;
+      if (osControlEnabled) postHost({ type: 'os_volume', delta: step * 3 });
+    }
+    drawAirDialRing(dialCenter.x, dialCenter.y, dialCenter.r, lastVolumePct, step);
+    miniPose.textContent = step > 0 ? 'AIR-DIAL +VOL' : 'AIR-DIAL -VOL';
+    return true;
+  }
+  return nowMs < dialEngagedUntil;
+}
+
 function processHands(results, nowMs) {
   const W = handCanvas.width, H = handCanvas.height;
   hctx.clearRect(0, 0, W, H);
@@ -880,10 +1324,15 @@ function processHands(results, nowMs) {
   const compact = document.body.classList.contains('compact');
   hands.forEach((lm, idx) => drawSkeleton(lm, idx === 0 ? ACCENT_HEX : '#FFD166'));
   if (hands.length === 0) {
-    grabbedNodeId = null; pinchSmooth = null; lastTwoHandDist = null; macroGesture = null; macroFired = false; lastPointY = null;
+    lastLiveLandmarks = null;
+    grabbedNodeId = null; pinchSmooth = null; lastTwoHandDist = null; macroKey = null; macroFired = false; lastPointY = null;
+    airDialPts.length = 0; dialAccumTheta = 0;
+    miniPose.textContent = 'Ready';
     trashEl.classList.remove('hot');
     return;
   }
+
+  lastLiveLandmarks = hands[0];
 
   // Two-hand pull-apart (expand node or zoom canvas / OS zoom)
   if (hands.length >= 2) {
@@ -899,6 +1348,7 @@ function processHands(results, nowMs) {
         if (compact && osControlEnabled && nowMs - lastZoomSent > 140 && Math.abs(delta) > 14) {
           postHost({ type: 'os_zoom', delta: delta > 0 ? 1 : -1 });
           lastZoomSent = nowMs;
+          miniPose.textContent = delta > 0 ? 'ZOOM IN' : 'ZOOM OUT';
         } else if (!compact) {
           const midX = (p0.x + p1.x) * 0.5, midY = (p0.y + p1.y) * 0.5;
           const target = hitNodeAt(midX, midY);
@@ -921,9 +1371,13 @@ function processHands(results, nowMs) {
   const tipX = (1 - lm[8].x) * W, tipY = lm[8].y * H;
   const pinch = dist2(lm[4], lm[8]) < 0.055;
   const posture = classifyPosture(lm);
+  const customHit = matchCustomPose(lm);
+  const wx = (1 - lm[0].x) * W;
+
+  if (customHit) miniPose.textContent = customHit.name;
+  else if (posture) miniPose.textContent = posture.replace('_', ' ');
 
   // Horizontal wrist swipe navigation
-  const wx = (1 - lm[0].x) * W;
   if (lastWristX !== null && nowMs > swipeCooldown) {
     const dt = Math.max(16, nowMs - lastWristT);
     const vx = (wx - lastWristX) / dt;
@@ -936,22 +1390,29 @@ function processHands(results, nowMs) {
   }
   lastWristX = wx; lastWristT = nowMs;
 
-  // OS point-up vertical scroll
-  if (osControlEnabled && posture === 'point_up' && !pinch && (compact || !hitNodeAt(tipX, tipY))) {
-    if (lastPointY !== null && nowMs - scrollCooldown > 65) {
-      const dy = tipY - lastPointY;
-      if (Math.abs(dy) > 7) {
-        postHost({ type: 'os_scroll', lines: Math.max(-6, Math.min(6, Math.round(-dy / 8))) });
-        scrollCooldown = nowMs;
+  // BMW i7 Air-Dial Volume (CW = +, CCW = -) OR OS point-up vertical scroll
+  if (posture === 'point_up' && !pinch) {
+    const dialActive = processAirDial(lm, nowMs, W, H);
+    if (!dialActive && osControlEnabled && (compact || !hitNodeAt(tipX, tipY))) {
+      if (lastPointY !== null && nowMs - scrollCooldown > 65) {
+        const dy = tipY - lastPointY;
+        if (Math.abs(dy) > 7) {
+          postHost({ type: 'os_scroll', lines: Math.max(-6, Math.min(6, Math.round(-dy / 8))) });
+          scrollCooldown = nowMs;
+        }
       }
+      lastPointY = tipY;
+    } else {
+      lastPointY = null;
     }
-    lastPointY = tipY;
+    macroKey = null; macroFired = false;
+    return;
   } else {
-    lastPointY = null;
+    airDialPts.length = 0; dialAccumTheta = 0; lastPointY = null;
   }
 
   // Pinch-drag cards inside Spatial Lab
-  if (!compact && pinch) {
+  if (!compact && pinch && posture !== 'ok_sign') {
     pinchSmooth = pinchSmooth ? { x: pinchSmooth.x * 0.55 + tipX * 0.45, y: pinchSmooth.y * 0.55 + tipY * 0.45 } : { x: tipX, y: tipY };
     hctx.strokeStyle = '#FFD166';
     hctx.lineWidth = 2.5;
@@ -972,7 +1433,7 @@ function processHands(results, nowMs) {
         trashEl.classList.toggle('hot', isOverTrash(pinchSmooth.x, pinchSmooth.y));
       }
     }
-    macroGesture = null; macroFired = false;
+    macroKey = null; macroFired = false;
     return;
   } else if (grabbedNodeId) {
     const dropped = pinchSmooth && isOverTrash(pinchSmooth.x, pinchSmooth.y);
@@ -983,23 +1444,107 @@ function processHands(results, nowMs) {
     pinchSmooth = null;
   }
 
-  // Posture macro hold ring (550 ms)
-  if (posture && posture !== 'point_up' && gestureBindings[posture] && gestureBindings[posture] !== 'off') {
-    if (macroGesture !== posture) { macroGesture = posture; macroStartMs = nowMs; macroFired = false; }
+  // Charge ring (550 ms) for custom recorded poses OR built-in postures (with per-app overrides).
+  const activeKey = customHit ? 'custom:' + customHit.id
+    : (posture && (resolveBuiltinOverride(posture) || (gestureBindings[posture] && gestureBindings[posture] !== 'off')))
+      ? 'builtin:' + posture
+      : null;
+
+  if (activeKey && !gestModal.classList.contains('open')) {
+    if (macroKey !== activeKey) { macroKey = activeKey; macroStartMs = nowMs; macroFired = false; }
     const progress = Math.min(1, (nowMs - macroStartMs) / 550);
-    hctx.strokeStyle = progress >= 1 ? '#2CE59B' : ACCENT_HEX;
+    hctx.strokeStyle = progress >= 1 ? '#2CE59B' : (customHit ? '#E879F9' : ACCENT_HEX);
     hctx.lineWidth = 4;
     hctx.beginPath();
     hctx.arc(wx, tipY, 26, -Math.PI * 0.5, -Math.PI * 0.5 + progress * Math.PI * 2);
     hctx.stroke();
     if (progress >= 1 && !macroFired) {
       macroFired = true;
-      showToast(T.macroPrefix + posture);
-      postHost({ type: 'gesture_macro', gesture: posture });
+      if (customHit) {
+        showToast(T.macroPrefix + customHit.name);
+        postHost({ type: 'custom_gesture_macro', id: customHit.id, action: customHit.action, name: customHit.name });
+      } else {
+        const ov = resolveBuiltinOverride(posture);
+        if (ov) {
+          showToast(T.macroPrefix + ov.name);
+          postHost({ type: 'custom_gesture_macro', id: ov.id, action: ov.action, name: ov.name });
+        } else {
+          showToast(T.macroPrefix + posture);
+          postHost({ type: 'gesture_macro', gesture: posture });
+        }
+      }
     }
   } else {
-    macroGesture = null; macroFired = false;
+    macroKey = null; macroFired = false;
   }
+}
+
+function stopCameraStream() {
+  if (camStream) {
+    try { camStream.getTracks().forEach(tr => tr.stop()); } catch {}
+    camStream = null;
+  }
+  camVideo.srcObject = null;
+  hctx.clearRect(0, 0, handCanvas.width, handCanvas.height);
+}
+
+async function startCameraStream() {
+  if (!camWanted || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus(T.mouseMode);
+    return false;
+  }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' } });
+    if (!camWanted) { stopCameraStream(); return false; }
+    camVideo.srcObject = camStream;
+    await camVideo.play();
+    if (handLandmarker) {
+      setStatus(T.handReady);
+      startVisionLoop();
+    }
+    return true;
+  } catch {
+    setStatus(T.mouseMode);
+    return false;
+  }
+}
+
+let lastVidTime = -1;
+function startVisionLoop() {
+  if (visionLoopRunning || !handLandmarker) return;
+  visionLoopRunning = true;
+  const loop = () => {
+    if (!camWanted || !camStream) { visionLoopRunning = false; return; }
+    const nowMs = performance.now();
+    if (camVideo.readyState >= 2 && camVideo.currentTime !== lastVidTime) {
+      lastVidTime = camVideo.currentTime;
+      try {
+        const hr = handLandmarker.detectForVideo(camVideo, nowMs);
+        processHands(hr, nowMs);
+      } catch {}
+      if (eyeTrackingEnabled && faceLandmarker && nowMs - lastFaceCheck > 260) {
+        lastFaceCheck = nowMs;
+        try {
+          const fr = faceLandmarker.detectForVideo(camVideo, nowMs);
+          const hasFace = fr && fr.faceLandmarks && fr.faceLandmarks.length > 0;
+          let looking = false;
+          if (hasFace) {
+            const fl = fr.faceLandmarks[0];
+            const nose = fl[1], lEar = fl[234], rEar = fl[454];
+            const yawRatio = Math.abs((nose.x - lEar.x) / Math.max(0.01, rEar.x - lEar.x) - 0.5);
+            looking = yawRatio < 0.28;
+          }
+          if (looking !== wasLooking) {
+            wasLooking = looking;
+            postHost({ type: 'attention_state', looking });
+            showToast(looking ? T.lookingBack : T.lookingAway);
+          }
+        } catch {}
+      }
+    }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
 }
 
 async function bootVision() {
@@ -1008,14 +1553,8 @@ async function bootVision() {
     return;
   }
   setStatus(T.loadingMp);
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' } });
-    camVideo.srcObject = stream;
-    await camVideo.play();
-  } catch {
-    setStatus(T.mouseMode);
-    return;
-  }
+  const ok = await startCameraStream();
+  if (!ok) return;
   try {
     const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs');
     const fileset = await vision.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm');
@@ -1037,38 +1576,7 @@ async function bootVision() {
       } catch {}
     }
     setStatus(T.handReady);
-    let lastVidTime = -1;
-    const loop = () => {
-      const nowMs = performance.now();
-      if (camVideo.readyState >= 2 && camVideo.currentTime !== lastVidTime) {
-        lastVidTime = camVideo.currentTime;
-        try {
-          const hr = handLandmarker.detectForVideo(camVideo, nowMs);
-          processHands(hr, nowMs);
-        } catch {}
-        if (eyeTrackingEnabled && faceLandmarker && nowMs - lastFaceCheck > 260) {
-          lastFaceCheck = nowMs;
-          try {
-            const fr = faceLandmarker.detectForVideo(camVideo, nowMs);
-            const hasFace = fr && fr.faceLandmarks && fr.faceLandmarks.length > 0;
-            let looking = false;
-            if (hasFace) {
-              const fl = fr.faceLandmarks[0];
-              const nose = fl[1], lEar = fl[234], rEar = fl[454];
-              const yawRatio = Math.abs((nose.x - lEar.x) / Math.max(0.01, rEar.x - lEar.x) - 0.5);
-              looking = yawRatio < 0.28;
-            }
-            if (looking !== wasLooking) {
-              wasLooking = looking;
-              postHost({ type: 'attention_state', looking });
-              showToast(looking ? T.lookingBack : T.lookingAway);
-            }
-          } catch {}
-        }
-      }
-      requestAnimationFrame(loop);
-    };
-    requestAnimationFrame(loop);
+    startVisionLoop();
   } catch {
     setStatus(T.mouseMode);
   }

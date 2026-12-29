@@ -101,20 +101,31 @@ public sealed class Phase42SpatialAndAcousticTests
     [Fact]
     public void SpatialWorkspaceProtocol_BuildsBilingualHtmlWithMediaPipeAndNoSetInterval()
     {
-        var enHtml = SpatialWorkspaceProtocol.BuildSpatialHtml("en", "stark", true, true, "{}", "{\"nodes\":[],\"edges\":[]}");
+        var enHtml = SpatialWorkspaceProtocol.BuildSpatialHtml("en", "stark", true, true, "{}", "{\"nodes\":[],\"edges\":[]}", "[]");
         Assert.Contains("HandLandmarker", enHtml);
         Assert.Contains("FaceLandmarker", enHtml);
         Assert.Contains("trashVortex", enHtml);
         Assert.Contains("os_scroll", enHtml);
         Assert.Contains("os_zoom", enHtml);
         Assert.Contains("os_swipe", enHtml);
+        Assert.Contains("os_volume", enHtml);
+        Assert.Contains("airDial", enHtml);
+        Assert.Contains("extractPoseVector", enHtml);
+        Assert.Contains("setCameraActive", enHtml);
+        Assert.Contains("setVolumeFeedback", enHtml);
+        Assert.Contains("setActiveApp", enHtml);
+        Assert.Contains("thumbs_down", enHtml);
+        Assert.Contains("ok_sign", enHtml);
+        Assert.Contains("rock_on", enHtml);
+        Assert.Contains("shaka_call", enHtml);
         Assert.Contains("gesture_macro", enHtml);
+        Assert.Contains("custom_gesture_macro", enHtml);
         Assert.Contains("expand_node", enHtml);
         Assert.Contains("attention_state", enHtml);
         Assert.Contains("Mouse & Touch Mode", enHtml);
         Assert.DoesNotContain("setInterval(", enHtml);
 
-        var ukHtml = SpatialWorkspaceProtocol.BuildSpatialHtml("uk", "gold", false, false, "{}", "{\"nodes\":[],\"edges\":[]}");
+        var ukHtml = SpatialWorkspaceProtocol.BuildSpatialHtml("uk", "gold", false, false, "{}", "{\"nodes\":[],\"edges\":[]}", "[]");
         Assert.Contains("<html lang=\"uk\">", ukHtml);
         Assert.Contains("КИНУТИ ДЛЯ ВИДАЛЕННЯ", ukHtml);
         Assert.Contains("#FFD166", ukHtml);
@@ -152,12 +163,52 @@ public sealed class Phase42SpatialAndAcousticTests
     }
 
     [Fact]
-    public void SpatialWorkspaceProtocol_DefaultBindingsCoverAllFourPostures()
+    public void SpatialWorkspaceProtocol_DefaultBindingsCoverAllEightPostures()
     {
         var b = SpatialWorkspaceProtocol.DefaultGestureBindings();
-        Assert.Equal(4, b.Count);
+        Assert.Equal(8, b.Count);
         foreach (var g in SpatialWorkspaceProtocol.SupportedGestures)
             Assert.True(b.ContainsKey(g));
+    }
+
+    [Fact]
+    public void AcousticActions_SupportsCustomKeysAndSayAndBlocksDangerousCombos()
+    {
+        Assert.Equal("vol_up", AcousticActions.Normalize("VOL_UP"));
+        Assert.Equal("vol_mute", AcousticActions.Normalize("vol_mute"));
+        Assert.Equal("media_next", AcousticActions.Normalize("media_next"));
+        Assert.Equal("toggle_live", AcousticActions.Normalize("toggle_live"));
+        Assert.Equal("keys:ctrl+shift+t", AcousticActions.Normalize("keys:Ctrl + Shift + T"));
+        Assert.Equal("say:summarize this page", AcousticActions.Normalize("say:  summarize this page  "));
+
+        // Dangerous OS combos must be rejected back to fallback.
+        Assert.Equal(AcousticActions.Off, AcousticActions.Normalize("keys:win+r", AcousticActions.Off));
+        Assert.Equal(AcousticActions.Off, AcousticActions.Normalize("keys:ctrl+alt+delete", AcousticActions.Off));
+        Assert.False(AcousticActions.TryParseKeyCombo("keys:win+x", out _));
+        Assert.True(AcousticActions.TryParseKeyCombo("keys:ctrl+z", out var keys));
+        Assert.Equal(new[] { "ctrl", "z" }, keys);
+    }
+
+    [Fact]
+    public void CustomGestureRules_SerializeAndPreferAppSpecificOverWildcard()
+    {
+        var vec = Enumerable.Range(0, SpatialWorkspaceProtocol.PoseVectorLength).Select(i => i * 0.1).ToArray();
+        var rules = new List<CustomGestureRule>
+        {
+            new("r-global", "Global Fist", "snip", "*", SpatialWorkspaceProtocol.GestureFist, null),
+            new("r-ps", "Photoshop Undo", "keys:ctrl+z", "Photoshop.exe", SpatialWorkspaceProtocol.GestureFist, null),
+            new("r-pose", "My Pose", "say:status report", "chrome.exe", null, vec),
+        };
+
+        var json = SpatialWorkspaceProtocol.SerializeCustomGestures(rules);
+        var loaded = SpatialWorkspaceProtocol.DeserializeCustomGestures(json);
+        Assert.Equal(3, loaded.Count);
+
+        // App-specific rule beats wildcard.
+        Assert.Equal("keys:ctrl+z", SpatialWorkspaceProtocol.ResolveCustomGestureAction(loaded, "fist", null, "C:\\Apps\\Photoshop.exe"));
+        Assert.Equal("snip", SpatialWorkspaceProtocol.ResolveCustomGestureAction(loaded, "fist", null, "notepad.exe"));
+        Assert.Equal("say:status report", SpatialWorkspaceProtocol.ResolveCustomGestureAction(loaded, null, "r-pose", "chrome.exe"));
+        Assert.Null(SpatialWorkspaceProtocol.ResolveCustomGestureAction(loaded, null, "r-pose", "notepad.exe"));
     }
 
     [Fact]

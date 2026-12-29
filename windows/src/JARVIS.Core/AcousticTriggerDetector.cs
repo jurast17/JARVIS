@@ -15,8 +15,16 @@ public static class AcousticActions
     public const string ToggleSpatial = "toggle_spatial";
     public const string ToggleMuteOthers = "toggle_mute_others";
     public const string MediaPlayPause = "media_play_pause";
+    public const string MediaNext = "media_next";
+    public const string MediaPrev = "media_prev";
+    public const string VolUp = "vol_up";
+    public const string VolDown = "vol_down";
+    public const string VolMute = "vol_mute";
     public const string Snip = "snip";
     public const string Radial = "radial";
+    public const string AltTab = "alt_tab";
+    public const string ToggleLive = "toggle_live";
+    public const string CloseTab = "close_tab";
     public const string DesktopLeft = "desktop_left";
     public const string DesktopRight = "desktop_right";
 
@@ -27,15 +35,77 @@ public static class AcousticActions
         ToggleSpatial,
         ToggleMuteOthers,
         MediaPlayPause,
+        MediaNext,
+        MediaPrev,
+        VolUp,
+        VolDown,
+        VolMute,
         Snip,
         Radial,
+        AltTab,
+        ToggleLive,
+        CloseTab,
         DesktopLeft,
         DesktopRight,
     };
 
+    private static readonly HashSet<string> BlockedCombos = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "win+r",
+        "win+x",
+        "ctrl+alt+delete",
+        "ctrl+shift+escape",
+    };
+
+    /// <summary>
+    /// Validates a <c>keys:&lt;combo&gt;</c> binding (e.g. <c>keys:ctrl+shift+t</c> or <c>ctrl+z</c>).
+    /// Enforces 1..4 keys and blocks dangerous OS combos.
+    /// </summary>
+    public static bool TryParseKeyCombo(string? spec, out IReadOnlyList<string> keys)
+    {
+        keys = Array.Empty<string>();
+        if (string.IsNullOrWhiteSpace(spec)) return false;
+
+        var raw = spec.Trim();
+        if (raw.StartsWith("keys:", StringComparison.OrdinalIgnoreCase))
+            raw = raw[5..].Trim();
+        if (raw.Length == 0 || raw.Length > 64) return false;
+
+        var parts = raw.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(p => p.ToLowerInvariant())
+            .ToArray();
+        if (parts.Length is < 1 or > 4) return false;
+        if (parts.Any(p => p.Length == 0 || p.Any(ch => char.IsWhiteSpace(ch) || char.IsControl(ch))))
+            return false;
+
+        var normalized = string.Join("+", parts);
+        if (BlockedCombos.Contains(normalized)) return false;
+
+        keys = parts;
+        return true;
+    }
+
     public static string Normalize(string? raw, string fallback = Off)
     {
-        var key = (raw ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        var trimmed = raw.Trim();
+
+        if (trimmed.StartsWith("keys:", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseKeyCombo(trimmed, out var keys))
+                return "keys:" + string.Join("+", keys);
+            return fallback;
+        }
+
+        if (trimmed.StartsWith("say:", StringComparison.OrdinalIgnoreCase))
+        {
+            var directive = trimmed[4..].Trim();
+            if (directive.Length == 0) return fallback;
+            if (directive.Length > 160) directive = directive[..160].Trim();
+            return "say:" + directive;
+        }
+
+        var key = trimmed.ToLowerInvariant();
         return All.Contains(key) ? key : fallback;
     }
 }

@@ -156,8 +156,16 @@ internal sealed class Settings
     [JsonPropertyName("acousticDoubleClapAction")] public string AcousticDoubleClapAction { get; set; } = AcousticActions.ToggleMic;
     /// <summary>Action ID triggered by a crisp finger snap.</summary>
     [JsonPropertyName("acousticFingerSnapAction")] public string AcousticFingerSnapAction { get; set; } = AcousticActions.ToggleSpatial;
-    /// <summary>Configurable posture macro bindings (thumbs_up, victory_peace, open_palm, fist).</summary>
+    /// <summary>Configurable posture macro bindings (8 built-in gestures, supporting keys: / say: actions).</summary>
     [JsonPropertyName("spatialGestureMacros")] public Dictionary<string, string> SpatialGestureMacros { get; set; } = SpatialWorkspaceProtocol.DefaultGestureBindings();
+    [JsonPropertyName("spatialFullLeft")] public double SpatialFullLeft { get; set; } = double.NaN;
+    [JsonPropertyName("spatialFullTop")] public double SpatialFullTop { get; set; } = double.NaN;
+    [JsonPropertyName("spatialFullWidth")] public double SpatialFullWidth { get; set; } = double.NaN;
+    [JsonPropertyName("spatialFullHeight")] public double SpatialFullHeight { get; set; } = double.NaN;
+    [JsonPropertyName("spatialMiniLeft")] public double SpatialMiniLeft { get; set; } = double.NaN;
+    [JsonPropertyName("spatialMiniTop")] public double SpatialMiniTop { get; set; } = double.NaN;
+    [JsonPropertyName("spatialMiniWidth")] public double SpatialMiniWidth { get; set; } = double.NaN;
+    [JsonPropertyName("spatialMiniHeight")] public double SpatialMiniHeight { get; set; } = double.NaN;
     /// <summary>Monthly spend cap in USD for optional Gemini Live API sessions.</summary>
     [JsonPropertyName("liveBudgetUsd")] public double LiveMonthlyBudgetUsd { get; set; } = 8.0;
     /// <summary>Auto-stop idle Gemini Live sessions after this many seconds (60..1800).</summary>
@@ -212,6 +220,14 @@ internal sealed class Settings
                 s.AcousticDoubleClapAction = AcousticActions.Normalize(s.AcousticDoubleClapAction, AcousticActions.ToggleMic);
                 s.AcousticFingerSnapAction = AcousticActions.Normalize(s.AcousticFingerSnapAction, AcousticActions.ToggleSpatial);
                 s.SpatialGestureMacros = SpatialWorkspaceProtocol.NormalizeBindings(s.SpatialGestureMacros);
+                if (!double.IsFinite(s.SpatialFullLeft)) s.SpatialFullLeft = double.NaN;
+                if (!double.IsFinite(s.SpatialFullTop)) s.SpatialFullTop = double.NaN;
+                if (!double.IsFinite(s.SpatialFullWidth) || s.SpatialFullWidth < 500) s.SpatialFullWidth = double.NaN;
+                if (!double.IsFinite(s.SpatialFullHeight) || s.SpatialFullHeight < 400) s.SpatialFullHeight = double.NaN;
+                if (!double.IsFinite(s.SpatialMiniLeft)) s.SpatialMiniLeft = double.NaN;
+                if (!double.IsFinite(s.SpatialMiniTop)) s.SpatialMiniTop = double.NaN;
+                if (!double.IsFinite(s.SpatialMiniWidth) || s.SpatialMiniWidth < 260) s.SpatialMiniWidth = double.NaN;
+                if (!double.IsFinite(s.SpatialMiniHeight) || s.SpatialMiniHeight < 200) s.SpatialMiniHeight = double.NaN;
                 if (string.IsNullOrWhiteSpace(s.KokoroVoice)) s.KokoroVoice = PiperTts.DefaultKokoroVoice;
                 s.VoiceLockThreshold = Math.Clamp(float.IsFinite(s.VoiceLockThreshold) ? s.VoiceLockThreshold : VoiceBiometrics.DefaultThreshold, 0.25f, 0.95f);
                 if (s.WakeWordGuard is not ("off" or "auto" or "always")) s.WakeWordGuard = "auto";

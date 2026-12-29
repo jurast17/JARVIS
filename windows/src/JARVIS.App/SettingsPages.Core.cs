@@ -1106,17 +1106,21 @@ internal sealed partial class SettingsWindow
             main.Save();
         }));
 
-        spatialCard.Children.Add(new TextBlock { Text = L.T("Posture macro bindings (hold 0.55s inside Spatial Lab)", "Макроси жестів руки (утримувати 0.55с у Spatial Lab)"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 5) });
+        spatialCard.Children.Add(new TextBlock { Text = L.T("Posture macro bindings (hold 0.55s — built-in action, keys:ctrl+z, or say:...)", "Макроси жестів руки (0.55с — дія, keys:ctrl+z або say:...)"), Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 5) });
         var macroBoxes = new Dictionary<string, TextBox>();
         var macroGrid = new Grid();
-        macroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        macroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132) });
         macroGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var macroRows = new[]
         {
             (SpatialWorkspaceProtocol.GestureThumbsUp, "👍 Thumbs Up"),
+            (SpatialWorkspaceProtocol.GestureThumbsDown, "👎 Thumbs Down"),
             (SpatialWorkspaceProtocol.GestureVictoryPeace, "✌ Peace"),
             (SpatialWorkspaceProtocol.GestureOpenPalm, "✋ Open Palm"),
             (SpatialWorkspaceProtocol.GestureFist, "✊ Fist"),
+            (SpatialWorkspaceProtocol.GestureOkSign, "👌 OK Sign"),
+            (SpatialWorkspaceProtocol.GestureRockOn, "🤘 Rock On"),
+            (SpatialWorkspaceProtocol.GestureShakaCall, "🤙 Shaka"),
         };
         for (int r = 0; r < macroRows.Length; r++)
         {
@@ -1124,21 +1128,16 @@ internal sealed partial class SettingsWindow
             var (gid, glabel) = macroRows[r];
             var lbl = new TextBlock { Text = glabel, Foreground = Look.Ink, FontFamily = Look.Mono, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 4, 8, 4) };
             Grid.SetRow(lbl, r); Grid.SetColumn(lbl, 0);
-            var tb = new TextBox
-            {
-                Text = settings.SpatialGestureMacros.TryGetValue(gid, out var mv) ? mv : AcousticActions.Off,
-                FontFamily = Look.Mono,
-                FontSize = 11,
-                Margin = new Thickness(0, 3, 0, 3),
-                Padding = new Thickness(7, 4, 7, 4),
-            };
+            var tb = SettingsWindow.GlassTextBox("action / keys:ctrl+z / say:...", multiLine: false, minHeight: 0, monospace: true);
+            tb.Text = settings.SpatialGestureMacros.TryGetValue(gid, out var mv) ? mv : AcousticActions.Off;
+            tb.Margin = new Thickness(0, 3, 0, 3);
             Grid.SetRow(tb, r); Grid.SetColumn(tb, 1);
             macroBoxes[gid] = tb;
             macroGrid.Children.Add(lbl);
             macroGrid.Children.Add(tb);
         }
         spatialCard.Children.Add(macroGrid);
-        var saveMacrosNote = new TextBlock { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 0) };
+        var saveMacrosNote = new TextBlock { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0) };
         var saveMacrosBtn = new Button { Content = L.T("Save Macro Bindings", "Зберегти макроси жестів"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
         saveMacrosBtn.Click += (_, _) =>
         {
@@ -1146,14 +1145,16 @@ internal sealed partial class SettingsWindow
                 settings.SpatialGestureMacros[gid] = AcousticActions.Normalize(tb.Text, AcousticActions.Off);
             main.Save();
             main.SpatialWorkspace?.RefreshThemeAndSettings();
-            saveMacrosNote.Text = L.T("Saved. Allowed: off, toggle_mic, toggle_spatial, toggle_mute_others, media_play_pause, snip, radial, desktop_left, desktop_right.", "Збережено.");
+            saveMacrosNote.Text = L.T(
+                "Saved. Built-in: off, toggle_mic, toggle_spatial, toggle_mute_others, media_play_pause, media_next, media_prev, vol_up, vol_down, vol_mute, snip, radial, alt_tab, toggle_live, close_tab, desktop_left, desktop_right — or custom keys:ctrl+z / say:prompt.",
+                "Збережено. Доступні дії: off, toggle_mic, toggle_spatial, toggle_mute_others, media_play_pause, media_next, media_prev, vol_up, vol_down, vol_mute, snip, radial, alt_tab, toggle_live, close_tab, desktop_left, desktop_right — або keys:ctrl+z / say:запит.");
             saveMacrosNote.Foreground = Look.Good;
         };
         spatialCard.Children.Add(saveMacrosBtn);
         spatialCard.Children.Add(saveMacrosNote);
         spatialCard.Children.Add(Note(L.T(
-            "Uses MediaPipe 21-point dual-hand tracking in an isolated WebView2 Secure Context with graceful mouse fallback if offline or without a webcam.",
-            "Використовує MediaPipe (21 точка, 2 руки) у WebView2 із безпечним переходом на режим миші, якщо немає вебкамери або інтернету.")));
+            "Open Spatial Lab → '+ Gestures' to record your own custom hand poses & per-app shortcut overrides (e.g., Photoshop undo, Chrome tab). Spin your index finger clockwise/counter-clockwise for BMW i7 Air-Dial volume control.",
+            "Відкрийте Spatial Lab → «+ Жести», щоб записати власні пози рук і правила для окремих програм. Обертайте вказівний палець за/проти годинникової стрілки для керування гучністю (Air-Dial).")));
         pageCore.Children.Add(spatialCard.Parent as UIElement);
 
         return pageCore;

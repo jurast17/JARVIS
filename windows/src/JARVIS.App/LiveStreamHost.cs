@@ -284,6 +284,7 @@ internal sealed class LiveStreamHost : IDisposable
             if (outPcmSamples.Count < ChunkSamples) return;
 
             var rms = monoCount > 0 ? (float)Math.Sqrt(sumSq / monoCount) : 0f;
+            var visionSpeaking = playBuffer is { BufferedBytes: > 1600 };
             while (outPcmSamples.Count >= ChunkSamples)
             {
                 var bytes = new byte[ChunkBytes];
@@ -298,14 +299,25 @@ internal sealed class LiveStreamHost : IDisposable
 
                 if (isDuplex)
                 {
-                    if (rms >= SpeechRmsThreshold) lastActivityUtc = DateTimeOffset.UtcNow;
-                    if (duplexAudioQueue.Count < 8)
-                        duplexAudioQueue.Enqueue(bytes);
+                    // Gate faint speaker bleed while Vision is speaking so it doesn't loop on its own voice without headphones;
+                    // real overlapping human speech (rms >= 0.032f) passes straight through for full-duplex barge-in.
+                    if (visionSpeaking && rms < 0.032f)
+                    {
+                        if (duplexAudioQueue.Count < 8)
+                            duplexAudioQueue.Enqueue(new byte[ChunkBytes]);
+                    }
+                    else
+                    {
+                        if (rms >= SpeechRmsThreshold) lastActivityUtc = DateTimeOffset.UtcNow;
+                        if (duplexAudioQueue.Count < 8)
+                            duplexAudioQueue.Enqueue(bytes);
+                    }
                 }
                 else
                 {
                     var now = DateTimeOffset.UtcNow;
-                    if (rms >= SpeechRmsThreshold)
+                    var onsetThreshold = visionSpeaking ? 0.055f : SpeechRmsThreshold;
+                    if (rms >= onsetThreshold)
                     {
                         lastSpeechUtc = now;
                         lastActivityUtc = now;

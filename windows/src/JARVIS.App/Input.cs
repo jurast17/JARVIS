@@ -747,6 +747,37 @@ internal static class SystemControls
         return uk ? $"Гучність {p} відсотків." : $"Volume set to {p} percent.";
     }
 
+    /// <summary>Smoothly steps master Windows volume by <paramref name="deltaPercent"/> (-25..+25) and returns the new 0..100% level.</summary>
+    public static int AdjustVolumeStep(int deltaPercent)
+    {
+        try
+        {
+            using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            using var device = enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+            var delta = Math.Clamp(deltaPercent, -25, 25) / 100f;
+            var next = Math.Clamp(device.AudioEndpointVolume.MasterVolumeLevelScalar + delta, 0f, 1f);
+            device.AudioEndpointVolume.MasterVolumeLevelScalar = next;
+            if (delta > 0 && device.AudioEndpointVolume.Mute)
+                device.AudioEndpointVolume.Mute = false;
+            return (int)Math.Round(next * 100);
+        }
+        catch { return -1; }
+    }
+
+    /// <summary>Toggles master Windows audio mute. Returns -1 when muted, or the current 0..100% level when unmuted.</summary>
+    public static int ToggleMuteSystem()
+    {
+        try
+        {
+            using var enumerator = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            using var device = enumerator.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+            var nextMuted = !device.AudioEndpointVolume.Mute;
+            device.AudioEndpointVolume.Mute = nextMuted;
+            return nextMuted ? -1 : (int)Math.Round(device.AudioEndpointVolume.MasterVolumeLevelScalar * 100);
+        }
+        catch { return -1; }
+    }
+
     private static string SetDarkMode(bool? dark, bool uk)
     {
         using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ThemeKey, writable: true)

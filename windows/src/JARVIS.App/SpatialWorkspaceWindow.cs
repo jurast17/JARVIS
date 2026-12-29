@@ -3,10 +3,13 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using Path = System.IO.Path;
 using JARVIS.Core;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -14,11 +17,10 @@ using Microsoft.Web.WebView2.Wpf;
 namespace JARVIS.App;
 
 /// <summary>
-/// Stark Spatial Lab — WebView2-hosted holographic workspace with dual 21-point MediaPipe hand tracking,
-/// liquid-glass Obsidian-style mind-map cards, interactive SVG charts, two-hand pull-apart AI expansion,
-/// bottom vortex trash, configurable posture macros, OS scroll/zoom/swipe gestures, and optional FaceLandmarker
-/// attention tracking. Uses <c>spatial.jarvis.local</c> virtual host mapping so Chromium grants Secure Context
-/// webcam access without any local HTTP server.
+/// Stark Spatial Lab v2 — WebView2-hosted holographic workspace with real draggable/resizable native WPF chrome
+/// (both Full Spatial Lab and Compact Corner Gesture HUD), WacOS-safe work-area clamping, persistent window bounds,
+/// zero-idle webcam stop when hidden, BMW i7 CW/CCW Air-Dial volume feedback, 8 built-in postures,
+/// and user-recorded custom hand gestures with per-app shortcut overrides.
 /// </summary>
 internal sealed class SpatialWorkspaceWindow : IDisposable
 {
@@ -27,6 +29,7 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
     private static readonly string ProfileDir = Path.Combine(Settings.LocalFolder, "spatial-profile");
     private static readonly string WwwDir = Path.Combine(Settings.LocalFolder, "spatial-www");
     private static readonly string GraphPath = Path.Combine(Settings.Folder, "spatial-workspace.json");
+    private static readonly string CustomGesturesPath = Path.Combine(Settings.Folder, "custom-gestures.json");
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -44,11 +47,20 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
 
     private Window? host;
     private WebView2? web;
+    private TextBlock? titleLabel;
+    private TextBlock? appBadgeText;
+    private Button? modeBtn;
+    private Button? pinBtn;
+    private Button? maxBtn;
     private bool ready;
     private bool open;
     private bool compactMode;
+    private bool userPinned;
+    private bool applyingGeometry;
+    private string lastForegroundExe = "";
     private volatile bool disposing;
     private SpatialGraph graph;
+    private List<CustomGestureRule> customGestures;
 
     private long lastScrollMs;
     private long lastZoomMs;
@@ -74,6 +86,7 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
         this.onAttentionChanged = onAttentionChanged;
         this.onSettingsChanged = onSettingsChanged;
         graph = LoadGraph();
+        customGestures = LoadCustomGestures();
     }
 
     public void Toggle(bool compactHud = false)
@@ -89,7 +102,11 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
     public async Task ShowWorkspaceAsync(bool compactHud = false)
     {
         if (disposing) return;
+        var modeChanged = compactMode != compactHud;
+        if (open && ready && modeChanged)
+            SaveCurrentBounds();
         compactMode = compactHud;
+        userPinned = compactHud;
         try
         {
             await EnsureReadyAsync().ConfigureAwait(false);
@@ -97,6 +114,7 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
             {
                 if (host is null || disposing) return;
                 ApplyWindowGeometry(compactMode);
+                SyncChromeLabels();
                 if (!host.IsVisible) host.Show();
                 if (!compactMode)
                 {
@@ -106,6 +124,9 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                 open = true;
                 _ = PushCompactStateAsync(compactMode);
                 _ = PushConfigAsync();
+                if (lastForegroundExe.Length > 0)
+                    _ = ExecJsAsync($"window.__jarvisSpatial?.setActiveApp({JsonSerializer.Serialize(lastForegroundExe)});");
+                _ = ExecJsAsync("window.__jarvisSpatial?.setCameraActive(true);");
                 StateChanged?.Invoke();
             });
         }
@@ -121,10 +142,27 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
         ui.BeginInvoke(() =>
         {
             if (host is null) return;
+            SaveCurrentBounds();
             open = false;
+            _ = ExecJsAsync("window.__jarvisSpatial?.setCameraActive(false);");
             try { host.Hide(); } catch { }
             StateChanged?.Invoke();
         });
+    }
+
+    public void NotifyForegroundApp(string? exeName)
+    {
+        var leaf = Desktop.FileName((exeName ?? "").Trim()).ToLowerInvariant();
+        if (leaf.Length == 0 || string.Equals(leaf, "jarvis.exe", StringComparison.OrdinalIgnoreCase))
+            return;
+        lastForegroundExe = leaf;
+        ui.BeginInvoke(() =>
+        {
+            if (appBadgeText is not null)
+                appBadgeText.Text = leaf;
+        });
+        if (ready && open && !disposing)
+            _ = ExecJsAsync($"window.__jarvisSpatial?.setActiveApp({JsonSerializer.Serialize(leaf)});");
     }
 
     public async Task SpawnTopicAsync(string topic)
@@ -160,12 +198,21 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                         DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 4, 8, 17),
                     };
 
+                    var topBar = BuildTopChrome();
+                    var layout = new DockPanel { LastChildFill = true };
+                    DockPanel.SetDock(topBar, Dock.Top);
+                    layout.Children.Add(topBar);
+                    layout.Children.Add(web);
+
+                    // 5 px outer padding keeps WindowChrome's ResizeBorderThickness exposed around WebView2 airspace.
                     var frame = new Border
                     {
                         BorderThickness = new Thickness(1),
                         BorderBrush = Look.Accent,
+                        CornerRadius = new CornerRadius(10),
                         Background = new SolidColorBrush(Color.FromRgb(0x04, 0x08, 0x11)),
-                        Child = web,
+                        Padding = new Thickness(5, 0, 5, 5),
+                        Child = layout,
                     };
 
                     host = new Window
@@ -182,21 +229,24 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                     WindowChrome.SetWindowChrome(host, new WindowChrome
                     {
                         CaptionHeight = 0,
-                        ResizeBorderThickness = new Thickness(6),
+                        ResizeBorderThickness = new Thickness(7),
                         GlassFrameThickness = new Thickness(0),
-                        CornerRadius = new CornerRadius(12),
+                        CornerRadius = new CornerRadius(10),
                     });
                     host.SourceInitialized += (_, _) =>
                     {
                         var hwnd = new WindowInteropHelper(host).Handle;
                         Native.GlassWindow(hwnd, translucent: false);
                     };
+                    host.LocationChanged += (_, _) => CaptureBoundsIfReady();
+                    host.SizeChanged += (_, _) => CaptureBoundsIfReady();
                     host.Closing += (_, e) =>
                     {
                         if (!disposing) { e.Cancel = true; HideWorkspace(); }
                     };
 
                     ApplyWindowGeometry(compactMode);
+                    SyncChromeLabels();
                     host.Show();
 
                     Directory.CreateDirectory(ProfileDir);
@@ -210,7 +260,6 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                     core.Settings.AreDefaultContextMenusEnabled = false;
                     core.SetVirtualHostNameToFolderMapping(VirtualHost, WwwDir, CoreWebView2HostResourceAccessKind.Allow);
 
-                    // Auto-grant camera strictly to our isolated virtual host origin.
                     core.PermissionRequested += (_, e) =>
                     {
                         if (e.PermissionKind == CoreWebView2PermissionKind.Camera
@@ -267,36 +316,245 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
         }
     }
 
+    private Border BuildTopChrome()
+    {
+        var bar = new DockPanel { LastChildFill = true };
+
+        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        modeBtn = ChromeBtn("Mini", () => ToggleCompactMode());
+        pinBtn = ChromeBtn("Pin", () =>
+        {
+            userPinned = !userPinned;
+            if (host is not null) host.Topmost = userPinned;
+            SyncChromeLabels();
+        });
+        maxBtn = ChromeBtn("□", () =>
+        {
+            if (host is null || compactMode) return;
+            host.WindowState = host.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            SyncChromeLabels();
+        });
+        var closeBtn = ChromeBtn("×", HideWorkspace);
+        closeBtn.Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0x9A, 0xB0));
+
+        rightBtns.Children.Add(modeBtn);
+        rightBtns.Children.Add(pinBtn);
+        rightBtns.Children.Add(maxBtn);
+        rightBtns.Children.Add(closeBtn);
+        DockPanel.SetDock(rightBtns, Dock.Right);
+        bar.Children.Add(rightBtns);
+
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(new Ellipse
+        {
+            Width = 7,
+            Height = 7,
+            Fill = Look.Accent,
+            Margin = new Thickness(4, 0, 7, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        titleLabel = new TextBlock
+        {
+            Text = "J.A.R.V.I.S // SPATIAL LAB",
+            FontFamily = Look.Mono,
+            FontSize = 10.5,
+            FontWeight = FontWeights.Bold,
+            Foreground = Look.Accent,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        };
+        left.Children.Add(titleLabel);
+
+        appBadgeText = new TextBlock
+        {
+            Text = lastForegroundExe.Length > 0 ? lastForegroundExe : "*",
+            FontFamily = Look.Mono,
+            FontSize = 9.5,
+            Foreground = Look.Soft,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        left.Children.Add(new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x55, 0x0A, 0x22, 0x36)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(6, 1, 6, 1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = appBadgeText,
+        });
+        bar.Children.Add(left);
+
+        var chrome = new Border
+        {
+            Height = 32,
+            Background = new SolidColorBrush(Color.FromArgb(0xE8, 0x05, 0x0E, 0x1B)),
+            BorderBrush = Look.Line,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(6, 0, 4, 0),
+            Cursor = Cursors.SizeAll,
+            Child = bar,
+        };
+        chrome.MouseLeftButtonDown += (_, e) =>
+        {
+            if (host is null || e.ButtonState != MouseButtonState.Pressed) return;
+            if (e.ClickCount == 2 && !compactMode)
+            {
+                host.WindowState = host.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+                SyncChromeLabels();
+                return;
+            }
+            try { host.DragMove(); SaveCurrentBounds(); } catch { }
+        };
+        return chrome;
+    }
+
+    private static Button ChromeBtn(string text, Action onClick)
+    {
+        var b = new Button
+        {
+            Content = text,
+            FontFamily = Look.Mono,
+            FontSize = 10,
+            Padding = new Thickness(7, 2, 7, 2),
+            Margin = new Thickness(3, 0, 0, 0),
+            MinWidth = 24,
+            Height = 22,
+            Cursor = Cursors.Hand,
+            BorderBrush = Look.Line,
+            Background = new SolidColorBrush(Color.FromArgb(0x66, 0x0A, 0x1D, 0x33)),
+            Foreground = Look.Ink,
+        };
+        b.Click += (_, _) => onClick();
+        return b;
+    }
+
+    private void SyncChromeLabels()
+    {
+        if (titleLabel is not null)
+            titleLabel.Text = compactMode ? "SPATIAL HUD" : "J.A.R.V.I.S // SPATIAL LAB";
+        if (modeBtn is not null)
+            modeBtn.Content = compactMode ? L.T("Full", "Повний") : L.T("Mini", "Міні");
+        if (pinBtn is not null)
+        {
+            pinBtn.Content = userPinned ? "📌" : "Pin";
+            pinBtn.BorderBrush = userPinned ? Look.Good : Look.Line;
+        }
+        if (maxBtn is not null)
+        {
+            maxBtn.Visibility = compactMode ? Visibility.Collapsed : Visibility.Visible;
+            maxBtn.Content = host?.WindowState == WindowState.Maximized ? "❐" : "□";
+        }
+    }
+
+    private void ToggleCompactMode()
+    {
+        if (host is null) return;
+        SaveCurrentBounds();
+        compactMode = !compactMode;
+        userPinned = compactMode;
+        host.WindowState = WindowState.Normal;
+        ApplyWindowGeometry(compactMode);
+        SyncChromeLabels();
+        _ = PushCompactStateAsync(compactMode);
+        StateChanged?.Invoke();
+    }
+
     private void ApplyWindowGeometry(bool compact)
     {
         if (host is null) return;
-        var wa = SystemParameters.WorkArea;
-        if (compact)
+        applyingGeometry = true;
+        try
         {
-            host.Width = 360;
-            host.Height = 250;
-            host.MinWidth = 280;
-            host.MinHeight = 190;
-            host.Left = Math.Max(wa.Left + 8, wa.Right - 376);
-            host.Top = Math.Max(wa.Top + 8, wa.Bottom - 266);
-            host.Topmost = true;
-            host.ShowInTaskbar = false;
-            host.ShowActivated = false;
+            var wa = SystemParameters.WorkArea;
+            if (compact)
+            {
+                const double minW = 280, minH = 210;
+                var w = double.IsFinite(settings.SpatialMiniWidth) ? settings.SpatialMiniWidth : 380;
+                var h = double.IsFinite(settings.SpatialMiniHeight) ? settings.SpatialMiniHeight : 272;
+                w = Math.Clamp(w, minW, Math.Max(minW, wa.Width - 24));
+                h = Math.Clamp(h, minH, Math.Max(minH, wa.Height - 40));
+
+                // Default sits cleanly above the WacOS dock (104 px bottom clearance) and 18 px from right edge.
+                var defLeft = wa.Right - w - 18;
+                var defTop = Math.Max(wa.Top + 16, wa.Bottom - h - 104);
+                var left = double.IsFinite(settings.SpatialMiniLeft) ? settings.SpatialMiniLeft : defLeft;
+                var top = double.IsFinite(settings.SpatialMiniTop) ? settings.SpatialMiniTop : defTop;
+
+                left = Math.Clamp(left, wa.Left + 4, Math.Max(wa.Left + 4, wa.Right - w - 4));
+                top = Math.Clamp(top, wa.Top + 4, Math.Max(wa.Top + 4, wa.Bottom - h - 4));
+
+                host.MinWidth = minW;
+                host.MinHeight = minH;
+                host.Width = w;
+                host.Height = h;
+                host.Left = left;
+                host.Top = top;
+                host.Topmost = userPinned;
+                host.ShowInTaskbar = false;
+                host.ShowActivated = false;
+            }
+            else
+            {
+                const double minW = 640, minH = 460;
+                var defW = Math.Max(780, Math.Min(1320, wa.Width * 0.86));
+                var defH = Math.Max(520, Math.Min(820, wa.Height * 0.84));
+                var w = double.IsFinite(settings.SpatialFullWidth) ? settings.SpatialFullWidth : defW;
+                var h = double.IsFinite(settings.SpatialFullHeight) ? settings.SpatialFullHeight : defH;
+                w = Math.Clamp(w, minW, Math.Max(minW, wa.Width - 16));
+                h = Math.Clamp(h, minH, Math.Max(minH, wa.Height - 16));
+
+                var defLeft = wa.Left + (wa.Width - w) * 0.5;
+                var defTop = wa.Top + (wa.Height - h) * 0.5;
+                var left = double.IsFinite(settings.SpatialFullLeft) ? settings.SpatialFullLeft : defLeft;
+                var top = double.IsFinite(settings.SpatialFullTop) ? settings.SpatialFullTop : defTop;
+
+                left = Math.Clamp(left, wa.Left + 4, Math.Max(wa.Left + 4, wa.Right - w - 4));
+                top = Math.Clamp(top, wa.Top + 4, Math.Max(wa.Top + 4, wa.Bottom - h - 4));
+
+                host.MinWidth = minW;
+                host.MinHeight = minH;
+                host.Width = w;
+                host.Height = h;
+                host.Left = left;
+                host.Top = top;
+                host.Topmost = userPinned;
+                host.ShowInTaskbar = true;
+                host.ShowActivated = true;
+            }
+        }
+        finally
+        {
+            applyingGeometry = false;
+        }
+    }
+
+    private void CaptureBoundsIfReady()
+    {
+        if (applyingGeometry || host is null || !host.IsVisible || host.WindowState != WindowState.Normal) return;
+        if (!double.IsFinite(host.Left) || !double.IsFinite(host.Top) || !double.IsFinite(host.Width) || !double.IsFinite(host.Height))
+            return;
+
+        if (compactMode)
+        {
+            settings.SpatialMiniLeft = host.Left;
+            settings.SpatialMiniTop = host.Top;
+            settings.SpatialMiniWidth = host.Width;
+            settings.SpatialMiniHeight = host.Height;
         }
         else
         {
-            var w = Math.Max(780, Math.Min(1380, wa.Width * 0.90));
-            var h = Math.Max(540, Math.Min(880, wa.Height * 0.90));
-            host.Width = w;
-            host.Height = h;
-            host.MinWidth = 640;
-            host.MinHeight = 460;
-            host.Left = wa.Left + (wa.Width - w) * 0.5;
-            host.Top = wa.Top + (wa.Height - h) * 0.5;
-            host.Topmost = false;
-            host.ShowInTaskbar = true;
-            host.ShowActivated = true;
+            settings.SpatialFullLeft = host.Left;
+            settings.SpatialFullTop = host.Top;
+            settings.SpatialFullWidth = host.Width;
+            settings.SpatialFullHeight = host.Height;
         }
+    }
+
+    private void SaveCurrentBounds()
+    {
+        CaptureBoundsIfReady();
+        onSettingsChanged();
     }
 
     private void HandleWebMessage(string json)
@@ -315,10 +573,7 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                 break;
 
             case "toggle_mini_hud":
-                compactMode = !compactMode;
-                ApplyWindowGeometry(compactMode);
-                _ = PushCompactStateAsync(compactMode);
-                StateChanged?.Invoke();
+                ToggleCompactMode();
                 break;
 
             case "set_os_control":
@@ -355,6 +610,15 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                 _ = ExecJsAsync($"window.__jarvisSpatial?.setGraph({SpatialWorkspaceProtocol.SerializeGraph(graph)});");
                 break;
 
+            case "save_custom_gestures":
+                if (root.TryGetProperty("rules", out var rulesEl))
+                {
+                    customGestures = SpatialWorkspaceProtocol.DeserializeCustomGestures(rulesEl.GetRawText());
+                    SaveCustomGestures(customGestures);
+                    _ = ExecJsAsync($"window.__jarvisSpatial?.setCustomGestures({SpatialWorkspaceProtocol.SerializeCustomGestures(customGestures)});");
+                }
+                break;
+
             case "expand_node":
             {
                 var id = root.TryGetProperty("id", out var iEl) ? iEl.GetString() ?? "" : "";
@@ -387,15 +651,43 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
                 break;
 
             case "gesture_macro":
-                if (nowMs - lastMacroMs < 1200) return;
+                if (nowMs - lastMacroMs < 1100) return;
                 if (root.TryGetProperty("gesture", out var geEl) && geEl.ValueKind == JsonValueKind.String)
                 {
                     var g = geEl.GetString() ?? "";
-                    if (settings.SpatialGestureMacros.TryGetValue(g, out var act) && act != AcousticActions.Off)
+                    var resolved = SpatialWorkspaceProtocol.ResolveCustomGestureAction(customGestures, g, null, lastForegroundExe)
+                                   ?? (settings.SpatialGestureMacros.TryGetValue(g, out var act) ? act : AcousticActions.Off);
+                    if (resolved != AcousticActions.Off)
                     {
                         lastMacroMs = nowMs;
-                        runAction(act);
+                        runAction(resolved);
                     }
+                }
+                break;
+
+            case "custom_gesture_macro":
+                if (nowMs - lastMacroMs < 1000) return;
+                if (root.TryGetProperty("id", out var cidEl) && cidEl.ValueKind == JsonValueKind.String)
+                {
+                    var cid = cidEl.GetString() ?? "";
+                    var rawAct = root.TryGetProperty("action", out var caEl) && caEl.ValueKind == JsonValueKind.String ? caEl.GetString() : null;
+                    var resolved = SpatialWorkspaceProtocol.ResolveCustomGestureAction(customGestures, null, cid, lastForegroundExe)
+                                   ?? AcousticActions.Normalize(rawAct, AcousticActions.Off);
+                    if (resolved != AcousticActions.Off)
+                    {
+                        lastMacroMs = nowMs;
+                        runAction(resolved);
+                    }
+                }
+                break;
+
+            case "os_volume":
+                if (!settings.SpatialOsControlEnabled) return;
+                if (root.TryGetProperty("delta", out var volEl) && volEl.TryGetInt32(out var delta) && delta != 0)
+                {
+                    var pct = SystemControls.AdjustVolumeStep(Math.Clamp(delta, -10, 10));
+                    if (pct >= 0)
+                        _ = ExecJsAsync($"window.__jarvisSpatial?.setVolumeFeedback({pct});");
                 }
                 break;
 
@@ -412,11 +704,11 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
 
             case "os_zoom":
                 if (!settings.SpatialOsControlEnabled || nowMs - lastZoomMs < 120 || IsOwnWindowForeground()) return;
-                if (root.TryGetProperty("delta", out var dEl) && dEl.TryGetInt32(out var delta) && delta != 0)
+                if (root.TryGetProperty("delta", out var dEl) && dEl.TryGetInt32(out var zoomDelta) && zoomDelta != 0)
                 {
                     lastZoomMs = nowMs;
                     var pt = Input.Pointer;
-                    var dir = delta > 0 ? 1 : -1;
+                    var dir = zoomDelta > 0 ? 1 : -1;
                     _ = Task.Run(() => Input.WheelAt(pt, dir * 2, new[] { "ctrl" }, CancellationToken.None));
                 }
                 break;
@@ -508,6 +800,7 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
             osControlEnabled = settings.SpatialOsControlEnabled,
             eyeTrackingEnabled = settings.SpatialEyeTrackingEnabled,
             bindings = settings.SpatialGestureMacros,
+            customGestures,
         }, JsonOpts);
         return ExecJsAsync($"window.__jarvisSpatial?.setConfig({cfg});");
     }
@@ -531,13 +824,15 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
         Directory.CreateDirectory(WwwDir);
         var bindingsJson = JsonSerializer.Serialize(SpatialWorkspaceProtocol.NormalizeBindings(settings.SpatialGestureMacros));
         var graphJson = SpatialWorkspaceProtocol.SerializeGraph(graph);
+        var customJson = SpatialWorkspaceProtocol.SerializeCustomGestures(customGestures);
         var html = SpatialWorkspaceProtocol.BuildSpatialHtml(
             settings.UiLanguage,
             settings.HudTheme,
             settings.SpatialOsControlEnabled,
             settings.SpatialEyeTrackingEnabled,
             bindingsJson,
-            graphJson);
+            graphJson,
+            customJson);
         File.WriteAllText(Path.Combine(WwwDir, "index.html"), html, Encoding.UTF8);
     }
 
@@ -567,10 +862,34 @@ internal sealed class SpatialWorkspaceWindow : IDisposable
         catch (Exception e) { Native.Log("spatial save", e); }
     }
 
+    private static List<CustomGestureRule> LoadCustomGestures()
+    {
+        try
+        {
+            if (File.Exists(CustomGesturesPath))
+                return SpatialWorkspaceProtocol.DeserializeCustomGestures(File.ReadAllText(CustomGesturesPath, Encoding.UTF8));
+        }
+        catch (Exception e) { Native.Log("spatial gestures load", e); }
+        return new List<CustomGestureRule>();
+    }
+
+    private static void SaveCustomGestures(IReadOnlyList<CustomGestureRule> rules)
+    {
+        try
+        {
+            Directory.CreateDirectory(Settings.Folder);
+            var tmp = CustomGesturesPath + ".tmp";
+            File.WriteAllText(tmp, SpatialWorkspaceProtocol.SerializeCustomGestures(rules), Encoding.UTF8);
+            File.Move(tmp, CustomGesturesPath, overwrite: true);
+        }
+        catch (Exception e) { Native.Log("spatial gestures save", e); }
+    }
+
     public void Dispose()
     {
         disposing = true;
         open = false;
+        try { SaveCurrentBounds(); } catch { }
         try { SaveGraph(graph); } catch { }
         try { web?.Dispose(); } catch { }
         try { host?.Close(); } catch { }
