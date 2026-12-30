@@ -39,8 +39,11 @@ internal sealed class ChildSessionSeatHost : IDisposable
     private const uint VK_RETURN = 0x0D;
     private const int WHEEL_DELTA = 120;
 
-    private const string RdpClientV10Clsid = "301B94BA-5D25-4A12-BFFE-3B6E7A616585";
-    private const string RdpClientV9Clsid = "A3BC03A0-041D-42E3-AD22-882B7865C9C5";
+    // Desktop NotSafeForScripting CLSIDs (Safe-for-Scripting MsRDP.MsRDP.9 throws E_NOTIMPL on ConnectToChildSession).
+    private const string RdpClientV9NotSafeClsid = "8B918B82-7985-4C24-89DF-C33AD2BBFBCD";  // MsTscAx.MsTscAx.10 (live-verified CONNECT OK)
+    private const string RdpClientV10NotSafeClsid = "A0C63C30-F08D-4AB4-907C-34905D770C7D"; // MsTscAx.MsTscAx.11
+    private const string RdpClientV11NotSafeClsid = "1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8"; // MsTscAx.MsTscAx.12
+    private const string RdpClientV8NotSafeClsid = "A3BC03A0-041D-42E3-AD22-882B7865C9C5";  // MsTscAx.MsTscAx.9
 
     [ComImport]
     [Guid("302D8188-0052-4807-806A-362B628F9AC5")]
@@ -323,7 +326,7 @@ internal sealed class ChildSessionSeatHost : IDisposable
                 var form = BuildPipForm();
                 RdpClientAxHost? host = null;
                 Exception? lastAxErr = null;
-                foreach (var clsid in new[] { RdpClientV10Clsid, RdpClientV9Clsid })
+                foreach (var clsid in new[] { RdpClientV9NotSafeClsid, RdpClientV10NotSafeClsid, RdpClientV11NotSafeClsid, RdpClientV8NotSafeClsid })
                 {
                     try
                     {
@@ -372,8 +375,17 @@ internal sealed class ChildSessionSeatHost : IDisposable
                 SetComProperty(ocx, "ColorDepth", 32);
                 TrySetAdvancedProperty(ocx, "SmartSizing", true);
                 TrySetAdvancedProperty(ocx, "DisplayConnectionBar", false);
-                TrySetAdvancedProperty(ocx, "EnableCredSspSupport", true);
                 TrySetAdvancedProperty(ocx, "AuthenticationLevel", 0);
+                // Required for local Child Session loopback (without CredSSP, Connect() throws E_INVALIDARG).
+                try
+                {
+                    var adv9 = ocx.GetType().InvokeMember("AdvancedSettings9", BindingFlags.GetProperty, null, ocx, Array.Empty<object>());
+                    adv9?.GetType().InvokeMember("EnableCredSspSupport", BindingFlags.SetProperty, null, adv9, new object[] { true });
+                }
+                catch
+                {
+                    TrySetAdvancedProperty(ocx, "EnableCredSspSupport", true);
+                }
 
                 pipForm = form;
                 rdpHost = host;
@@ -391,9 +403,27 @@ internal sealed class ChildSessionSeatHost : IDisposable
 
                 connected = true;
                 pipVisible = showPip;
-                statusText = $"Connected (Session {CurrentChildSessionId})";
-                if (statusLabel is not null) statusLabel.Text = "● SEAT 1 LIVE";
+                var initialId = CurrentChildSessionId;
+                statusText = initialId > 0 ? $"Connected (Session {initialId})" : "Connecting...";
+                if (statusLabel is not null) statusLabel.Text = initialId > 0 ? "● SEAT 1 LIVE" : "● CONNECTING";
                 StateChanged?.Invoke();
+
+                _ = Task.Delay(1500).ContinueWith(_ =>
+                {
+                    if (disposed || !connected) return;
+                    var cid = CurrentChildSessionId;
+                    if (cid > 0)
+                    {
+                        ui.BeginInvoke(() =>
+                        {
+                            if (disposed || !connected) return;
+                            statusText = $"Connected (Session {cid})";
+                            if (statusLabel is not null) statusLabel.Text = "● SEAT 1 LIVE";
+                            StateChanged?.Invoke();
+                        });
+                    }
+                }, TaskScheduler.Default);
+
                 return $"Seat 1 started via Windows Child Session (1280×720, PiP {(showPip ? "visible" : "hidden")}).";
             }
             catch (Miss)
@@ -405,7 +435,9 @@ internal sealed class ChildSessionSeatHost : IDisposable
             {
                 Native.Log("seat start", ex);
                 StopSeatCore();
-                throw new Miss($"Failed to start Seat 1: {ex.Message}");
+                var real = ex is TargetInvocationException tie && tie.InnerException is not null ? tie.InnerException : ex;
+                var code = real is COMException or NotImplementedException ? $" (0x{real.HResult:X8})" : "";
+                throw new Miss($"Failed to start Seat 1: {real.Message}{code}");
             }
         });
     }
