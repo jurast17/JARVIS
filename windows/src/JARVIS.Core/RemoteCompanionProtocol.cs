@@ -296,9 +296,11 @@ public static class RemoteCompanionProtocol
           </div>
           <div class="row" style="margin-top:8px">
             <button id="shotBtn" onclick="loadShot()"></button>
+            <button id="liveScreenBtn" onclick="toggleLivePcScreen()"></button>
             <button id="dropBtn" onclick="pickDropFile()" style="border-color:var(--cyan)"></button>
             <button id="stopBtn" onclick="sendStop()" style="border-color:var(--err)"></button>
           </div>
+          <audio id="icPlayer" playsinline preload="none" style="display:none"></audio>
           <input id="fileIn" type="file" class="hidden" onchange="uploadDropFile(this)">
           <img id="shotImg" class="shot" alt="PC Screenshot">
         </div>
@@ -340,7 +342,7 @@ public static class RemoteCompanionProtocol
         camOff:'Cam On',camOn:'Cam Off',camFlip:'Flip Cam',snapAsk:'Snap & Ask',camErr:'Camera unavailable.',
         intercomUnavail:'Stark Intercom requires Tailscale HTTPS or is not enabled on PC yet.',
         httpHint:'Browser microphone is blocked on plain HTTP LAN. For live voice calls, enable Tailscale Serve HTTPS (Settings → 06 Connectors) — or tap here to dictate instantly with your phone keyboard mic.',
-        cmdPh:'Type or dictate command for PC...',send:'Send',shot:'Screenshot',drop:'Photo / File Drop',stop:'Stop',
+        cmdPh:'Type or dictate command for PC...',send:'Send',shot:'Screenshot',liveScreenOff:'📺 Live PC',liveScreenOn:'🔴 Live PC',drop:'Photo / File Drop',stop:'Stop',
         quickHdr:'QUICK CONTROLS',volDown:'Vol −',volUp:'Vol +',mute:'Mute',media:'Play/Pause',undo:'Undo Last',subs:'Subtitles',meet:'Meeting Start/Stop',
         wfHdr:'SAVED WORKFLOWS',replyHdr:'LATEST REPLY & MISSIONS',noReplies:'(no replies yet)',
         shotBlocked:'Screenshot blocked (sensitive app or unavailable).',netErr:'Connection error with PC.',
@@ -357,7 +359,7 @@ public static class RemoteCompanionProtocol
         camOff:'Камера',camOn:'Вимк. кам.',camFlip:'Повернути',snapAsk:'Знімок + Запит',camErr:'Камера недоступна.',
         intercomUnavail:'Stark Intercom потребує Tailscale HTTPS або ще не активований на ПК.',
         httpHint:'Браузер блокує мікрофон по звичайному HTTP у LAN. Для живого дзвінка увімкніть Tailscale Serve HTTPS (Налаштування → 06) — або натисніть тут для миттєвого диктування клавіатурою телефону.',
-        cmdPh:'Введіть або продиктуйте команду...',send:'Надіслати',shot:'Скріншот',drop:'Фото / Файл на ПК',stop:'Стоп',
+        cmdPh:'Введіть або продиктуйте команду...',send:'Надіслати',shot:'Скріншот',liveScreenOff:'📺 Екран Live',liveScreenOn:'🔴 Екран Live',drop:'Фото / Файл на ПК',stop:'Стоп',
         quickHdr:'ШВИДКЕ КЕРУВАННЯ',volDown:'Гучн. −',volUp:'Гучн. +',mute:'Тиша',media:'Пауза/Пуск',undo:'Скасувати',subs:'Субтитри',meet:'Зустріч Старт/Стоп',
         wfHdr:'ЗБЕРЕЖЕНІ СЦЕНАРІЇ',replyHdr:'ОСТАННЯ ВІДПОВІДЬ ТА МІСІЇ',noReplies:'(відповідей ще немає)',
         shotBlocked:'Скріншот заблоковано (захищена програма або недоступно).',netErr:'Помилка зʼєднання з ПК.',
@@ -367,9 +369,9 @@ public static class RemoteCompanionProtocol
     };
     let lang='__INIT_LANG__',manualLang=false;
     let token=localStorage.getItem('jarvis_token')||'';
-    let pollTimer=null,pollInFlight=false,lastShotUrl=null;
+    let pollTimer=null,pollInFlight=false,lastShotUrl=null,liveScreenOn=false,liveScreenTimer=null,liveScreenInFlight=false;
     let audioCtx=null,stream=null,proc=null,chunks=[],recording=false;
-    let icWs=null,icCtx=null,icStream=null,icProc=null,icActive=false;
+    let icWs=null,icCtx=null,icStream=null,icProc=null,icActive=false,icAudioMime='audio/mpeg',icAudioUrl=null;
     let icCamStream=null,icCamOn=false,icFacing='environment',icFrameTimer=null;
 
     function t(k){return (I18N[lang]||I18N.en)[k]||I18N.en[k]||k;}
@@ -389,6 +391,7 @@ public static class RemoteCompanionProtocol
       document.getElementById('cmdIn').placeholder=t('cmdPh');
       document.getElementById('sendBtn').textContent=t('send');
       document.getElementById('shotBtn').textContent=t('shot');
+      const lsb=document.getElementById('liveScreenBtn');if(lsb){lsb.textContent=liveScreenOn?t('liveScreenOn'):t('liveScreenOff');lsb.style.borderColor=liveScreenOn?'var(--err)':'';}
       document.getElementById('dropBtn').textContent=t('drop');
       document.getElementById('stopBtn').textContent=t('stop');
       document.getElementById('quickHdr').textContent=t('quickHdr');
@@ -433,6 +436,36 @@ public static class RemoteCompanionProtocol
       const img=document.getElementById('shotImg');
       if(img){img.removeAttribute('src');img.style.display='none';}
     }
+    function stopLivePcScreen(){
+      liveScreenOn=false;
+      if(liveScreenTimer){clearTimeout(liveScreenTimer);liveScreenTimer=null;}
+      const lsb=document.getElementById('liveScreenBtn');
+      if(lsb){lsb.textContent=t('liveScreenOff');lsb.style.borderColor='';}
+    }
+    function scheduleNextPcScreen(delayMs){
+      if(liveScreenTimer){clearTimeout(liveScreenTimer);liveScreenTimer=null;}
+      if(!liveScreenOn||document.hidden)return;
+      liveScreenTimer=setTimeout(async()=>{
+        liveScreenTimer=null;
+        if(!liveScreenOn||document.hidden)return;
+        if(!liveScreenInFlight){
+          liveScreenInFlight=true;
+          try{await loadShot();}finally{liveScreenInFlight=false;}
+        }
+        scheduleNextPcScreen(650);
+      },delayMs);
+    }
+    function toggleLivePcScreen(){
+      if(liveScreenOn){stopLivePcScreen();return;}
+      liveScreenOn=true;
+      const lsb=document.getElementById('liveScreenBtn');
+      if(lsb){lsb.textContent=t('liveScreenOn');lsb.style.borderColor='var(--err)';}
+      loadShot().finally(()=>scheduleNextPcScreen(650));
+    }
+    document.addEventListener('visibilitychange',()=>{
+      if(document.hidden){if(liveScreenTimer){clearTimeout(liveScreenTimer);liveScreenTimer=null;}}
+      else if(liveScreenOn){scheduleNextPcScreen(120);}
+    });
 
     function resetAuth(){
       stopPolling();
@@ -669,6 +702,46 @@ public static class RemoteCompanionProtocol
       try{if(icWs&&icWs.readyState<=1)icWs.close();}catch{}icWs=null;
     }
 
+    function unlockPhoneAudio(){
+      try{
+        if(!icCtx)icCtx=new (window.AudioContext||window.webkitAudioContext)();
+        if(icCtx.state==='suspended')icCtx.resume().catch(()=>{});
+      }catch{}
+      try{
+        const pl=document.getElementById('icPlayer');
+        if(pl){
+          pl.muted=false;
+          pl.volume=1.0;
+          if(!pl.src){
+            pl.src='data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+            pl.play().catch(()=>{});
+          }
+        }
+      }catch{}
+    }
+    async function playIntercomAudioBytes(buf){
+      const pl=document.getElementById('icPlayer');
+      if(pl){
+        try{
+          if(icAudioUrl){try{URL.revokeObjectURL(icAudioUrl);}catch{}icAudioUrl=null;}
+          const blob=new Blob([buf],{type:icAudioMime||'audio/mpeg'});
+          icAudioUrl=URL.createObjectURL(blob);
+          pl.src=icAudioUrl;
+          pl.muted=false;
+          pl.volume=1.0;
+          await pl.play();
+          return;
+        }catch{}
+      }
+      if(icCtx){
+        try{
+          if(icCtx.state==='suspended')await icCtx.resume();
+          const decoded=await icCtx.decodeAudioData(buf.slice(0));
+          const src=icCtx.createBufferSource();src.buffer=decoded;src.connect(icCtx.destination);src.start();
+        }catch{}
+      }
+    }
+
     async function toggleIntercom(){
       if(icActive){stopIntercom();return;}
       if(!window.isSecureContext||!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
@@ -676,6 +749,8 @@ public static class RemoteCompanionProtocol
         focusDictation();
         return;
       }
+      // Must unlock iOS Safari audio synchronously inside the tap gesture before any await!
+      unlockPhoneAudio();
       const btn=document.getElementById('intercomBtn');
       btn.textContent=t('intercomWait');
       try{
@@ -683,7 +758,8 @@ public static class RemoteCompanionProtocol
         if(!tk||!tk.ok||!tk.ticket){btn.textContent=t('intercomIdle');setStatus(t('intercomUnavail'));return;}
         const proto=location.protocol==='https:'?'wss:':'ws:';
         icStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
-        icCtx=new (window.AudioContext||window.webkitAudioContext)();
+        if(!icCtx)icCtx=new (window.AudioContext||window.webkitAudioContext)();
+        if(icCtx.state==='suspended')icCtx.resume().catch(()=>{});
         const ws=new WebSocket(proto+'//'+location.host+'/ws/intercom',['jarvis-intercom','jarvis-ticket.'+tk.ticket]);
         ws.binaryType='arraybuffer';
         icWs=ws;
@@ -702,13 +778,14 @@ public static class RemoteCompanionProtocol
           src.connect(icProc);icProc.connect(icCtx.destination);
         };
         ws.onmessage=async ev=>{
-          if(ev.data instanceof ArrayBuffer&&icCtx){
-            try{
-              const decoded=await icCtx.decodeAudioData(ev.data.slice(0));
-              const src=icCtx.createBufferSource();src.buffer=decoded;src.connect(icCtx.destination);src.start();
-            }catch{}
+          if(ev.data instanceof ArrayBuffer){
+            await playIntercomAudioBytes(ev.data);
           }else if(typeof ev.data==='string'){
-            try{const m=JSON.parse(ev.data);if(m.text)setStatus(m.text);}catch{}
+            try{
+              const m=JSON.parse(ev.data);
+              if(m.type==='audio_start'&&m.mime)icAudioMime=m.mime;
+              else if(m.text)setStatus(m.text);
+            }catch{}
           }
         };
         ws.onerror=()=>{setStatus(t('intercomUnavail'));stopIntercom();};

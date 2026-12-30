@@ -105,16 +105,17 @@ internal sealed class AudioFocus : IDisposable
 
     public void SetVoiceMute(bool on)
     {
-        bool changed;
+        bool shouldSweep;
         lock (gate)
         {
             if (disposed) return;
             var before = state.IsMutingOthers;
             var after = state.SetVoiceMute(on);
-            changed = before != after;
+            // Always re-sweep when enabling voice mute so newly active media apps are muted immediately.
+            shouldSweep = (on && after) || (before != after);
             UpdateTimerLocked(after);
         }
-        if (changed) TriggerTransition();
+        if (shouldSweep) TriggerTransition();
         Changed?.Invoke();
     }
 
@@ -290,6 +291,7 @@ internal sealed class AudioFocus : IDisposable
                             session = sessions[i];
                             var pid = (int)session.GetProcessID;
                             if (pid == selfPid) continue; // Keep J.A.R.V.I.S. audible!
+                            if (onlyNew && session.State != AudioSessionState.AudioSessionStateActive) continue;
                             var instKey = InstanceKey(device, session, pid);
                             if (onlyNew && seenInstanceKeys.Contains(instKey)) continue;
                             seenInstanceKeys.Add(instKey);
@@ -335,60 +337,69 @@ internal sealed class AudioFocus : IDisposable
             return;
         }
         int restoredCount = 0;
-        try
+        bool hadTransientError = false;
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            using var enumerator = new MMDeviceEnumerator();
-            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-            foreach (var device in devices)
+            hadTransientError = false;
+            try
             {
-                try
+                using var enumerator = new MMDeviceEnumerator();
+                var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+                foreach (var device in devices)
                 {
-                    var sessions = device.AudioSessionManager.Sessions;
-                    for (int i = 0; i < sessions.Count; i++)
+                    try
                     {
-                        AudioSessionControl? session = null;
-                        try
+                        var sessions = device.AudioSessionManager.Sessions;
+                        for (int i = 0; i < sessions.Count; i++)
                         {
-                            session = sessions[i];
-                            var pid = (int)session.GetProcessID;
-                            if (pid == selfPid) continue;
-                            var instKey = InstanceKey(device, session, pid);
-                            var grpKey = GroupKey(device, session);
-                            var match = mutedInstanceKeys.Contains(instKey)
-                                || (grpKey is not null && mutedGroupKeys.Contains(grpKey));
-                            if (match)
+                            AudioSessionControl? session = null;
+                            try
                             {
-                                var vol = session.SimpleAudioVolume;
-                                if (vol.Mute)
+                                session = sessions[i];
+                                var pid = (int)session.GetProcessID;
+                                if (pid == selfPid) continue;
+                                var instKey = InstanceKey(device, session, pid);
+                                var grpKey = GroupKey(device, session);
+                                var match = mutedInstanceKeys.Contains(instKey)
+                                    || (grpKey is not null && mutedGroupKeys.Contains(grpKey));
+                                if (match)
                                 {
-                                    vol.Mute = false;
-                                    restoredCount++;
+                                    var vol = session.SimpleAudioVolume;
+                                    if (vol.Mute)
+                                    {
+                                        vol.Mute = false;
+                                        restoredCount++;
+                                    }
                                 }
                             }
-                        }
-                        catch { }
-                        finally
-                        {
-                            try { session?.Dispose(); } catch { }
+                            catch { hadTransientError = true; }
+                            finally
+                            {
+                                try { session?.Dispose(); } catch { }
+                            }
                         }
                     }
+                    catch (Exception e) { hadTransientError = true; Native.Log("audio focus restore device", e); }
+                    finally
+                    {
+                        try { device.Dispose(); } catch { }
+                    }
                 }
-                catch (Exception e) { Native.Log("audio focus restore device", e); }
-                finally
-                {
-                    try { device.Dispose(); } catch { }
-                }
+                if (!hadTransientError) break;
+                if (attempt == 0) Thread.Sleep(60);
             }
-            AppLog.Info("audio-focus", $"restored {restoredCount} session(s)");
+            catch (Exception e)
+            {
+                hadTransientError = true;
+                Native.Log("audio focus restore", e);
+                if (attempt == 0) Thread.Sleep(60);
+            }
         }
-        catch (Exception e) { Native.Log("audio focus restore", e); }
-        finally
-        {
-            mutedInstanceKeys.Clear();
-            mutedGroupKeys.Clear();
-            seenInstanceKeys.Clear();
-            DeleteLedger();
-        }
+        AppLog.Info("audio-focus", $"restored {restoredCount} session(s)");
+        mutedInstanceKeys.Clear();
+        mutedGroupKeys.Clear();
+        seenInstanceKeys.Clear();
+        DeleteLedger();
     }
 
     public void Dispose()

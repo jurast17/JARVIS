@@ -142,6 +142,7 @@ internal static class SystemDiagnosticsBridge
     public static (string? TailscaleIp, string? LanIp, IReadOnlyList<string> All) DetectNetworkAddresses()
     {
         var all = new List<string>();
+        var adapters = new List<(string Name, string Description, string Ip)>();
         try
         {
             foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -151,12 +152,16 @@ internal static class SystemDiagnosticsBridge
                 foreach (var ua in ni.GetIPProperties().UnicastAddresses)
                 {
                     if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
-                        all.Add(ua.Address.ToString());
+                    {
+                        var ip = ua.Address.ToString();
+                        all.Add(ip);
+                        adapters.Add((ni.Name ?? "", ni.Description ?? "", ip));
+                    }
                 }
             }
         }
         catch { }
-        var (ts, lan) = SystemTelemetryRules.SelectPreferredRemoteAddresses(all);
+        var (ts, lan) = SystemTelemetryRules.SelectPreferredRemoteAddresses(adapters);
         return (ts, lan, all);
     }
 

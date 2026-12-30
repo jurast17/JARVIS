@@ -410,7 +410,24 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 annotations?.ClearAll();
                 DismissAllShownBackgroundApprovals();
             };
-            Engine.Spoken += text => { if (!VisionLiveOwnsAudio) voiceOut?.Speak(text); };
+            Engine.Spoken += text =>
+            {
+                if (VisionLiveOwnsAudio) return;
+                voiceOut?.Speak(text);
+                if (StarkIntercom.HasActiveSessions && voiceOut is not null && !string.IsNullOrWhiteSpace(text))
+                {
+                    var replyCopy = text;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var audio = await voiceOut.SynthesizeAudioBytesAsync(replyCopy, CancellationToken.None).ConfigureAwait(false);
+                            await StarkIntercom.BroadcastSpokenAsync(replyCopy, audio, CancellationToken.None).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) { Log("intercom broadcast", ex); }
+                    });
+                }
+            };
             Engine.ClauseSpoken += clause => { if (!VisionLiveOwnsAudio) voiceOut?.EnqueueClause(clause); };
             Engine.TurnSpeechReset += () => voiceOut?.ResetClauseDedupe();
             Engine.HighlightBoxRequested += (rect, label, color) => annotations?.AddBox(rect, label, color);
@@ -1248,6 +1265,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private void SyncOverlayMissionProgress()
     {
         if (Engine is null || overlay is null) return;
+        if (!ui.CheckAccess())
+        {
+            ui.BeginInvoke(SyncOverlayMissionProgress);
+            return;
+        }
         var activeMissions = Engine.Missions.SnapshotActive();
         int bgCount = Engine.BackgroundActiveCount;
         var primary = activeMissions.FirstOrDefault(m => m.Lane == MissionLane.Foreground) ?? activeMissions.FirstOrDefault();

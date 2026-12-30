@@ -120,16 +120,18 @@ public sealed class AcousticTriggerDetector
     private const float FloorAlpha = 0.06f;
     private const float MinFloorRms = 0.004f;
     private const float MaxFloorRms = 0.14f;
-    private const float BurstEnterPeak = 0.20f;
-    private const float BurstFloorMultiplier = 7.0f;
+    private const float BurstEnterPeak = 0.36f;
+    private const float BurstFloorMultiplier = 9.0f;
     private const float BurstEndMinPeak = 0.08f;
     private const float BurstEndPeakFraction = 0.28f;
-    private const float ValidBurstMinPeak = 0.22f;
-    private const float ValidBurstMinHf = 0.16f;
-    private const double MaxClapDurationMs = 90.0;
-    private const double MaxSnapDurationMs = 42.0;
-    private const float MinSnapHf = 0.42f;
-    private const float MinSnapPeak = 0.24f;
+    private const float ValidBurstMinPeak = 0.40f;
+    private const float ValidBurstMinHf = 0.28f;
+    private const float MinCrestFactor = 2.2f;
+    private const float MinDoubleClapSymmetry = 0.40f;
+    private const double MaxClapDurationMs = 65.0;
+    private const double MaxSnapDurationMs = 34.0;
+    private const float MinSnapHf = 0.55f;
+    private const float MinSnapPeak = 0.42f;
     private const long DoubleClapMinGapMs = 130;
     private const long DoubleClapMaxGapMs = 520;
     private const long SnapSettleMs = 540;
@@ -139,7 +141,9 @@ public sealed class AcousticTriggerDetector
     private bool inBurst;
     private double burstMs;
     private float burstPeak;
+    private float burstMaxRms;
     private float burstMaxHf;
+    private float lastImpulsePeak;
     private long lastImpulseMs = long.MinValue / 4;
     private bool pendingSnap;
     private long refractoryUntilMs = long.MinValue / 4;
@@ -150,7 +154,9 @@ public sealed class AcousticTriggerDetector
         inBurst = false;
         burstMs = 0;
         burstPeak = 0;
+        burstMaxRms = 0;
         burstMaxHf = 0;
+        lastImpulsePeak = 0;
         lastImpulseMs = long.MinValue / 4;
         pendingSnap = false;
         refractoryUntilMs = long.MinValue / 4;
@@ -228,6 +234,7 @@ public sealed class AcousticTriggerDetector
                     inBurst = true;
                     burstMs = len * 1000.0 / sampleRate;
                     burstPeak = peak;
+                    burstMaxRms = rms;
                     burstMaxHf = hfRatio;
                 }
                 else
@@ -239,6 +246,7 @@ public sealed class AcousticTriggerDetector
             {
                 burstMs += len * 1000.0 / sampleRate;
                 if (peak > burstPeak) burstPeak = peak;
+                if (rms > burstMaxRms) burstMaxRms = rms;
                 if (hfRatio > burstMaxHf) burstMaxHf = hfRatio;
 
                 var endThreshold = MathF.Max(BurstEndMinPeak, burstPeak * BurstEndPeakFraction);
@@ -246,18 +254,24 @@ public sealed class AcousticTriggerDetector
                 {
                     var dur = burstMs;
                     var pk = burstPeak;
+                    var maxRms = burstMaxRms;
                     var hf = burstMaxHf;
+                    var crest = pk / MathF.Max(0.01f, maxRms);
                     inBurst = false;
                     burstMs = 0;
                     burstPeak = 0;
+                    burstMaxRms = 0;
                     burstMaxHf = 0;
 
-                    if (dur <= MaxClapDurationMs && pk >= ValidBurstMinPeak && hf >= ValidBurstMinHf)
+                    if (dur <= MaxClapDurationMs && pk >= ValidBurstMinPeak && hf >= ValidBurstMinHf && crest >= MinCrestFactor)
                     {
                         var gap = frameTimeMs - lastImpulseMs;
-                        if (gap >= DoubleClapMinGapMs && gap <= DoubleClapMaxGapMs)
+                        var symOk = lastImpulsePeak <= 0f
+                            || (MathF.Min(lastImpulsePeak, pk) / MathF.Max(lastImpulsePeak, pk)) >= MinDoubleClapSymmetry;
+                        if (gap >= DoubleClapMinGapMs && gap <= DoubleClapMaxGapMs && symOk)
                         {
                             pendingSnap = false;
+                            lastImpulsePeak = 0;
                             lastImpulseMs = long.MinValue / 4;
                             refractoryUntilMs = frameTimeMs + RefractoryMs;
                             triggered = AcousticTriggerKind.DoubleClap;
@@ -265,6 +279,7 @@ public sealed class AcousticTriggerDetector
                         else
                         {
                             lastImpulseMs = frameTimeMs;
+                            lastImpulsePeak = pk;
                             pendingSnap = dur <= MaxSnapDurationMs && hf >= MinSnapHf && pk >= MinSnapPeak;
                         }
                     }

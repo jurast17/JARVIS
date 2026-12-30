@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net.WebSockets;
@@ -26,6 +27,43 @@ internal static class StarkIntercom
     private const float VadSpeechRms = 0.014f;
     private const double VadSilenceEndSeconds = 1.05;
     private static readonly TimeSpan TailscaleCliTimeout = TimeSpan.FromSeconds(10);
+    private static readonly ConcurrentDictionary<Guid, (WebSocket Ws, SemaphoreSlim Gate)> ActiveSessions = new();
+
+    /// <summary>True when at least one authenticated phone Intercom WebSocket is currently open.</summary>
+    public static bool HasActiveSessions => !ActiveSessions.IsEmpty;
+
+    /// <summary>Forwards a PC JARVIS spoken reply (text + synthesized audio bytes) to every connected Intercom phone.</summary>
+    public static async Task BroadcastSpokenAsync(string text, byte[]? audioBytes, CancellationToken ct = default)
+    {
+        if (ActiveSessions.IsEmpty) return;
+        var clean = (text ?? "").Trim();
+        if (clean.Length == 0 && (audioBytes is null || audioBytes.Length == 0)) return;
+
+        foreach (var (id, sess) in ActiveSessions.ToArray())
+        {
+            if (sess.Ws.State != WebSocketState.Open)
+            {
+                ActiveSessions.TryRemove(id, out _);
+                continue;
+            }
+            try
+            {
+                if (clean.Length > 0)
+                    await SendJsonAsync(sess.Ws, sess.Gate, new { type = "reply", text = clean }, ct).ConfigureAwait(false);
+                if (audioBytes is { Length: > 0 })
+                {
+                    var mime = DetectAudioMime(audioBytes);
+                    await SendJsonAsync(sess.Ws, sess.Gate, new { type = "audio_start", mime }, ct).ConfigureAwait(false);
+                    await SendBinaryMessageAsync(sess.Ws, sess.Gate, audioBytes, ct).ConfigureAwait(false);
+                    await SendJsonAsync(sess.Ws, sess.Gate, new { type = "audio_end" }, ct).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                ActiveSessions.TryRemove(id, out _);
+            }
+        }
+    }
 
     // ---- Tailscale Serve HTTPS Helper --------------------------------------------------------------------------
 
@@ -44,6 +82,10 @@ internal static class StarkIntercom
         return dns is not null ? $"https://{dns}" : null;
     }
 
+    private static readonly System.Text.RegularExpressions.Regex TailscaleApprovalUrlRx = new(
+        @"https://login\.tailscale\.com/[^\s""'<>]+",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.Compiled);
+
     public static async Task<(bool Ok, string? HttpsUrl, string Message)> EnableTailscaleServeAsync(
         int localPort,
         CancellationToken ct = default)
@@ -53,16 +95,55 @@ internal static class StarkIntercom
         if (exe is null)
             return (false, null, L.T("Tailscale CLI not found on this PC.", "Tailscale CLI не знайдено на цьому ПК."));
 
+        // Fast pre-flight: avoid blocking inside `tailscale serve` when disconnected or when HTTPS certs aren't enabled yet.
+        var statusRes = await RunTailscaleAsync(exe, new[] { "status", "--json" }, ct).ConfigureAwait(false);
+        string? preflightDns = null;
+        if (statusRes.Ok && !string.IsNullOrWhiteSpace(statusRes.StdOut))
+        {
+            var readiness = ParseTailscaleServeReadiness(statusRes.StdOut);
+            preflightDns = readiness.DnsName;
+            if (!string.Equals(readiness.State, "Running", StringComparison.OrdinalIgnoreCase))
+            {
+                var stMsg = string.IsNullOrWhiteSpace(readiness.State) ? "Unknown" : readiness.State;
+                return (false, null, L.T(
+                    $"Tailscale is not connected yet (state: {stMsg}). Open Tailscale, sign in, and toggle HTTPS again.",
+                    $"Tailscale ще не підключено (стан: {stMsg}). Відкрийте Tailscale, увійдіть і натисніть HTTPS ще раз."));
+            }
+            if (!readiness.HasHttpsCerts)
+            {
+                var enableUrl = !string.IsNullOrWhiteSpace(readiness.NodeId)
+                    ? $"https://login.tailscale.com/f/serve?node={Uri.EscapeDataString(readiness.NodeId)}"
+                    : "https://login.tailscale.com/admin/dns";
+                try { Apps.Shell(enableUrl); } catch { }
+                AppLog.Info("stark-intercom", $"tailscale HTTPS certs missing; opened {enableUrl}");
+                return (false, null, L.T(
+                    $"Tailscale HTTPS/Serve is not enabled yet. Opened {enableUrl} — click Enable in your browser, then toggle Tailscale HTTPS again.",
+                    $"Tailscale HTTPS/Serve ще не увімкнено. Відкрито {enableUrl} — натисніть Enable у браузері й увімкніть HTTPS ще раз."));
+            }
+        }
+
         var target = $"http://127.0.0.1:{port}";
         var res = await RunTailscaleAsync(exe, new[] { "serve", "--bg", target }, ct).ConfigureAwait(false);
         if (!res.Ok)
         {
+            var combined = (res.StdErr + "\n" + res.StdOut).Trim();
+            var urlMatch = TailscaleApprovalUrlRx.Match(combined);
+            if (urlMatch.Success)
+            {
+                var approveUrl = urlMatch.Value.TrimEnd('.', ',', ')');
+                try { Apps.Shell(approveUrl); } catch { }
+                return (false, null, L.T(
+                    $"Tailscale Serve needs one-time approval. Opened {approveUrl} — click Enable, then retry.",
+                    $"Tailscale Serve потребує одноразового підтвердження. Відкрито {approveUrl} — натисніть Enable і повторіть."));
+            }
             var err = FirstNonEmpty(res.StdErr, res.StdOut, $"tailscale serve exited with code {res.ExitCode}");
             AppLog.Info("stark-intercom", $"tailscale serve failed: {err}");
             return (false, null, err);
         }
 
-        var url = await GetTailscaleHttpsUrlAsync(port, ct).ConfigureAwait(false);
+        var url = preflightDns is not null
+            ? $"https://{preflightDns}"
+            : await GetTailscaleHttpsUrlAsync(port, ct).ConfigureAwait(false);
         var msg = url is not null
             ? L.T($"Tailscale HTTPS active: {url}", $"Tailscale HTTPS активний: {url}")
             : L.T("Tailscale Serve enabled.", "Tailscale Serve увімкнено.");
@@ -134,25 +215,39 @@ internal static class StarkIntercom
         foreach (var a in args) psi.ArgumentList.Add(a);
 
         Process? proc = null;
+        var outBuf = new StringBuilder();
+        var errBuf = new StringBuilder();
+        var bufGate = new object();
         try
         {
-            proc = Process.Start(psi);
-            if (proc is null)
+            proc = new Process { StartInfo = psi };
+            proc.OutputDataReceived += (_, e) =>
+            {
+                if (e.Data is null) return;
+                lock (bufGate) outBuf.AppendLine(e.Data);
+            };
+            proc.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data is null) return;
+                lock (bufGate) errBuf.AppendLine(e.Data);
+            };
+            if (!proc.Start())
                 return (false, -1, "", "Failed to start tailscale process.");
 
-            // Drain stdout and stderr concurrently to avoid pipe deadlocks.
-            var outTask = proc.StandardOutput.ReadToEndAsync(token);
-            var errTask = proc.StandardError.ReadToEndAsync(token);
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
             await proc.WaitForExitAsync(token).ConfigureAwait(false);
-            var stdout = await outTask.ConfigureAwait(false);
-            var stderr = await errTask.ConfigureAwait(false);
-            return (proc.ExitCode == 0, proc.ExitCode, stdout.Trim(), stderr.Trim());
+            string stdout, stderr;
+            lock (bufGate) { stdout = outBuf.ToString().Trim(); stderr = errBuf.ToString().Trim(); }
+            return (proc.ExitCode == 0, proc.ExitCode, stdout, stderr);
         }
         catch (OperationCanceledException)
         {
             try { proc?.Kill(entireProcessTree: true); } catch { }
             if (ct.IsCancellationRequested) throw;
-            return (false, -1, "", "Tailscale CLI timed out.");
+            string partialOut, partialErr;
+            lock (bufGate) { partialOut = outBuf.ToString().Trim(); partialErr = errBuf.ToString().Trim(); }
+            return (false, -1, partialOut, string.IsNullOrWhiteSpace(partialErr) ? "Tailscale CLI timed out." : partialErr);
         }
         catch (Exception e)
         {
@@ -162,6 +257,33 @@ internal static class StarkIntercom
         finally
         {
             proc?.Dispose();
+        }
+    }
+
+    private static (string State, bool HasHttpsCerts, string? NodeId, string? DnsName) ParseTailscaleServeReadiness(string statusJson)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(statusJson);
+            var root = doc.RootElement;
+            var state = root.TryGetProperty("BackendState", out var stEl) && stEl.ValueKind == JsonValueKind.String
+                ? (stEl.GetString() ?? "").Trim()
+                : "";
+            var hasCerts = root.TryGetProperty("CertDomains", out var cdEl)
+                           && cdEl.ValueKind == JsonValueKind.Array
+                           && cdEl.GetArrayLength() > 0;
+            string? nodeId = null;
+            if (root.TryGetProperty("Self", out var selfEl) && selfEl.ValueKind == JsonValueKind.Object)
+            {
+                if (selfEl.TryGetProperty("ID", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                    nodeId = idEl.GetString()?.Trim();
+            }
+            var dns = ParseTailscaleDnsName(statusJson);
+            return (state, hasCerts, nodeId, dns);
+        }
+        catch
+        {
+            return ("", false, null, null);
         }
     }
 
@@ -246,6 +368,8 @@ internal static class StarkIntercom
 
         using var ws = WebSocket.CreateFromStream(stream, opts);
         using var sendGate = new SemaphoreSlim(1, 1);
+        var sessionId = Guid.NewGuid();
+        ActiveSessions[sessionId] = (ws, sendGate);
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var utteranceBuf = new MemoryStream(32 * 1024);
 
@@ -442,6 +566,7 @@ internal static class StarkIntercom
         }
         finally
         {
+            ActiveSessions.TryRemove(sessionId, out _);
             try { sessionCts.Cancel(); } catch { }
             CancelActiveTurn(notifyBargeIn: false);
             Task waitTask;

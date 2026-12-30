@@ -842,8 +842,8 @@ internal sealed class OpenMic : IDisposable
             if (!activeFlag || mutedFlag || frame.SessionId != Volatile.Read(ref sessionId) || rate <= 0)
                 return;
 
-            // Hands-free Double-Clap / Finger-Snap classifier runs in BOTH active & standby modes (never during playback).
-            if (AcousticTriggersEnabled && !playbackActive && !mutedFlag)
+            // Hands-free Double-Clap / Finger-Snap classifier runs in active & standby modes (never during playback or speech).
+            if (AcousticTriggersEnabled && !playbackActive && !mutedFlag && !open && !vadSpeech)
             {
                 acousticHit = acousticDetector.Process(samples, rate, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             }

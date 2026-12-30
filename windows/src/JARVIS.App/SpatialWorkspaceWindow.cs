@@ -19,7 +19,7 @@ namespace JARVIS.App;
 /// <summary>
 /// Stark Spatial Lab v2 — WebView2-hosted holographic workspace with real draggable/resizable native WPF chrome
 /// (both Full Spatial Lab and Compact Corner Gesture HUD), WacOS-safe work-area clamping, persistent window bounds,
-/// zero-idle webcam stop when hidden, BMW i7 CW/CCW Air-Dial volume feedback, 8 built-in postures,
+/// zero-idle webcam stop when hidden, Air-Dial CW/CCW volume feedback, 8 built-in postures,
 /// and user-recorded custom hand gestures with per-app shortcut overrides.
 /// </summary>
 internal sealed class SpatialWorkspaceWindow : IDisposable

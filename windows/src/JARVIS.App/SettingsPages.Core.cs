@@ -1153,7 +1153,7 @@ internal sealed partial class SettingsWindow
         spatialCard.Children.Add(saveMacrosBtn);
         spatialCard.Children.Add(saveMacrosNote);
         spatialCard.Children.Add(Note(L.T(
-            "Open Spatial Lab → '+ Gestures' to record your own custom hand poses & per-app shortcut overrides (e.g., Photoshop undo, Chrome tab). Spin your index finger clockwise/counter-clockwise for BMW i7 Air-Dial volume control.",
+            "Open Spatial Lab → '+ Gestures' to record your own custom hand poses & per-app shortcut overrides (e.g., Photoshop undo, Chrome tab). Spin your index finger clockwise/counter-clockwise for Air-Dial volume control.",
             "Відкрийте Spatial Lab → «+ Жести», щоб записати власні пози рук і правила для окремих програм. Обертайте вказівний палець за/проти годинникової стрілки для керування гучністю (Air-Dial).")));
         pageCore.Children.Add(spatialCard.Parent as UIElement);
 

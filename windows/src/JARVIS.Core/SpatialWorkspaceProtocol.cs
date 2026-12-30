@@ -48,8 +48,8 @@ public sealed record CustomGestureRule(
 
 /// <summary>
 /// Pure protocol, prompt builder, JSON/bullet parser, custom-gesture matcher, and self-contained HTML5/MediaPipe HUD generator
-/// for the Stark Spatial Lab (dual 21-point hand tracking, BMW i7 Air-Dial volume ring, 8 built-in postures + custom pose recorder,
-/// per-app shortcut overrides, liquid-glass Obsidian mind-map cards, interactive SVG charts, and optional FaceLandmarker attention tracking).
+/// for the Stark Spatial Lab (dual 21-point hand tracking, Air-Dial volume ring, 8 built-in postures + custom pose recorder,
+/// holographic Air-Guitar / Synth music mode, per-app shortcut overrides, liquid-glass Obsidian mind-map cards, interactive SVG charts, and optional FaceLandmarker attention tracking).
 /// </summary>
 public static class SpatialWorkspaceProtocol
 {
@@ -192,7 +192,7 @@ public static class SpatialWorkspaceProtocol
                 "root-core",
                 uk ? "J.A.R.V.I.S // ПРОСТОРОВЕ ЯДРО" : "J.A.R.V.I.S // SPATIAL CORE",
                 uk
-                    ? "Щипок — перетягнути картку.\nДві руки в сторони — розкрити через AI.\nОбертання пальцем — гучність (BMW Air-Dial)."
+                    ? "Щипок — перетягнути картку.\nДві руки в сторони — розкрити через AI.\nОбертання пальцем — гучність (Air-Dial)."
                     : "Pinch to drag cards.\nPull apart with two hands to AI-expand.\nSpin index finger CW/CCW for Volume Air-Dial.",
                 0,
                 0,
@@ -522,10 +522,14 @@ public static class SpatialWorkspaceProtocol
   .ruleMeta{color:var(--soft);font-size:9.5px}
   #toast{position:fixed;top:56px;left:50%;transform:translateX(-50%);padding:5px 13px;border-radius:999px;background:rgba(6,22,38,0.92);border:1px solid var(--accent);font-family:var(--mono);font-size:10.5px;color:var(--ink);opacity:0;pointer-events:none;transition:opacity .2s;z-index:35;max-width:92vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #toast.show{opacity:1}
-  body.compact #hudTop,body.compact #hudBottomLeft,body.compact #trashVortex,body.compact #viewport,body.compact #gridBg{display:none}
+  body.compact #hudTop,body.compact #hudBottomLeft,body.compact #trashVortex,body.compact #viewport,body.compact #gridBg,body.compact #musicBar{display:none}
   body.compact #camVideo{opacity:0.62}
   body.compact #miniStatusPill{display:flex}
   body.compact #toast{top:10px;font-size:9.5px;padding:4px 10px}
+  #musicBar{position:fixed;top:54px;left:50%;transform:translateX(-50%);display:none;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px;border-radius:12px;background:rgba(14,8,28,0.88);backdrop-filter:blur(16px);border:1px solid rgba(232,121,249,0.52);box-shadow:0 0 24px rgba(232,121,249,0.22);z-index:24}
+  #musicBar.open{display:flex}
+  body.music-on #viewport{opacity:0.18;pointer-events:none}
+  body.music-on #handCanvas{pointer-events:auto}
 </style>
 </head>
 <body>
@@ -538,6 +542,7 @@ public static class SpatialWorkspaceProtocol
   <button class="hudBtn" id="btnAddTopic">{{(uk ? "+ Тема" : "+ Topic")}}</button>
   <button class="hudBtn" id="btnAddWeb">{{(uk ? "+ Веб" : "+ Web")}}</button>
   <button class="hudBtn accent" id="btnGestures">{{(uk ? "+ Жести" : "+ Gestures")}}</button>
+  <button class="hudBtn" id="btnMusicMode">{{(uk ? "🎸 Музика" : "🎸 Music")}}</button>
   <button class="hudBtn" id="btnLayout">{{(uk ? "Авто" : "Auto-Layout")}}</button>
   <button class="hudBtn" id="btnFit">{{(uk ? "Фокус" : "Fit")}}</button>
   <button class="hudBtn" id="btnOsMode">{{(uk ? "ОС Жести" : "OS Control")}}</button>
@@ -546,6 +551,16 @@ public static class SpatialWorkspaceProtocol
   <button class="hudBtn warn" id="btnReset">{{(uk ? "Скинути" : "Reset")}}</button>
   <div class="hudSep"></div>
   <div id="statusBadge">{{(uk ? "Ініціалізація..." : "Initializing...")}}</div>
+</div>
+
+<div id="musicBar">
+  <button class="hudBtn on" data-snd="1">1 Acoustic</button>
+  <button class="hudBtn" data-snd="2">2 Electric</button>
+  <button class="hudBtn" data-snd="3">3 Cyber Synth</button>
+  <button class="hudBtn" data-snd="4">4 Sub Bass</button>
+  <button class="hudBtn" data-snd="5">5 Heavy Metal</button>
+  <button class="hudBtn accent" id="btnSpawnGuitar">{{(uk ? "+ 6 струн (EADGBE)" : "+ 6-String Guitar")}}</button>
+  <button class="hudBtn danger" id="btnClearStrings">{{(uk ? "Очистити" : "Clear")}}</button>
 </div>
 
 <div id="trashVortex">⊗ {{(uk ? "КИНУТИ ДЛЯ ВИДАЛЕННЯ" : "DROP TO DELETE")}}</div>
@@ -1127,7 +1142,7 @@ resizeHandCanvas();
 syncHudButtons();
 renderNodes();
 
-// ---- MediaPipe Hand + Optional Face Attention Tracking + BMW i7 Air-Dial Volume ----
+// ---- MediaPipe Hand + Optional Face Attention Tracking + Air-Dial Volume ----
 const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
 let handLandmarker = null, faceLandmarker = null;
 let grabbedNodeId = null, pinchSmooth = null, lastTwoHandDist = null, pullApartCooldown = 0;
@@ -1136,11 +1151,284 @@ let lastWristX = null, lastWristT = 0, swipeCooldown = 0;
 let lastPointY = null, scrollCooldown = 0, lastZoomSent = 0;
 let lastFaceCheck = 0, wasLooking = true;
 
-// BMW i7 Air-Dial ring buffer state
+// Air-Dial ring buffer state
 const airDialPts = [];
 let dialAccumTheta = 0;
 let dialEngagedUntil = 0;
 let dialCenter = null;
+
+// ---- Holographic Air-Guitar & Air-Synth Studio (Karplus-Strong + Web Audio Overdrive) ----
+let musicMode = false;
+let musicSound = 1; // 1=Acoustic, 2=Electric Clean, 3=Cyber Synth, 4=Sub Bass, 5=Heavy Metal
+let audioOut = null, distCurve = null;
+let holoStrings = []; // { id, x1, y1, x2, y2, freq, note, vib, phase, hue, lastHit }
+let prevTips = new Map();
+let previewString = null;
+let draggingPeg = null; // { id, end: 1|2 }
+let mouseStrumLast = null;
+const SCALE_NOTES = [
+  ['E2',82.41],['G2',98.00],['A2',110.00],['B2',123.47],['D3',146.83],
+  ['E3',164.81],['G3',196.00],['A3',220.00],['B3',246.94],['D4',293.66],
+  ['E4',329.63],['G4',392.00],['A4',440.00],['B4',493.88],['D5',587.33],['E5',659.25]
+];
+const SOUND_HUES = { 1:'#00E5FF', 2:'#38BDF8', 3:'#E879F9', 4:'#2CE59B', 5:'#FF4D6D' };
+
+function ensureMusicAudio() {
+  if (!audioOut) audioOut = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioOut.state === 'suspended') audioOut.resume().catch(() => {});
+  if (!distCurve) {
+    distCurve = new Float32Array(256);
+    for (let i = 0; i < 256; i++) {
+      const x = (i * 2) / 255 - 1;
+      distCurve[i] = Math.tanh(x * 7.5);
+    }
+  }
+  return audioOut;
+}
+
+function quantizeStringPitch(lenPx) {
+  const norm = Math.max(0, Math.min(1, 1 - (lenPx - 110) / 560));
+  const idx = Math.round(norm * (SCALE_NOTES.length - 1));
+  return { note: SCALE_NOTES[idx][0], freq: SCALE_NOTES[idx][1] };
+}
+
+function synthesizeKarplusStrong(ctx, freq, decay, bright) {
+  const sr = ctx.sampleRate;
+  const n = Math.max(2, Math.round(sr / Math.max(45, freq)));
+  const len = Math.floor(sr * 1.9);
+  const buf = ctx.createBuffer(1, len, sr);
+  const out = buf.getChannelData(0);
+  const ring = new Float32Array(n);
+  for (let i = 0; i < n; i++) ring[i] = (Math.random() * 2 - 1) * (bright ? 1.0 : 0.8);
+  let pos = 0;
+  const damp = bright ? 0.56 : 0.48;
+  for (let i = 0; i < len; i++) {
+    const next = (pos + 1) % n;
+    const val = ring[pos];
+    out[i] = val;
+    ring[pos] = decay * ((1 - damp) * val + damp * ring[next]);
+    pos = next;
+  }
+  return buf;
+}
+
+function playStringSound(freq, velocity = 0.8) {
+  const ctx = ensureMusicAudio();
+  const now = ctx.currentTime;
+  const vel = Math.max(0.2, Math.min(1.0, velocity));
+  const gain = ctx.createGain();
+  gain.connect(ctx.destination);
+
+  if (musicSound === 3) {
+    const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), flt = ctx.createBiquadFilter();
+    o1.type = 'sawtooth'; o2.type = 'sawtooth';
+    o1.frequency.setValueAtTime(freq, now);
+    o2.frequency.setValueAtTime(freq * 1.007, now);
+    flt.type = 'lowpass';
+    flt.frequency.setValueAtTime(freq * 6, now);
+    flt.frequency.exponentialRampToValueAtTime(Math.max(180, freq * 1.5), now + 0.55);
+    flt.Q.value = 6.5;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.22 * vel, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+    o1.connect(flt); o2.connect(flt); flt.connect(gain);
+    o1.start(now); o2.start(now); o1.stop(now + 0.75); o2.stop(now + 0.75);
+    return;
+  }
+  if (musicSound === 4) {
+    const o = ctx.createOscillator(), flt = ctx.createBiquadFilter();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(freq * 0.5, now);
+    flt.type = 'lowpass'; flt.frequency.value = 420;
+    gain.gain.setValueAtTime(0.36 * vel, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+    o.connect(flt); flt.connect(gain); o.start(now); o.stop(now + 0.68);
+    return;
+  }
+  const bright = musicSound === 2 || musicSound === 5;
+  const decay = musicSound === 5 ? 0.996 : 0.993;
+  const src = ctx.createBufferSource();
+  src.buffer = synthesizeKarplusStrong(ctx, freq, decay, bright);
+  if (musicSound === 5) {
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = distCurve;
+    shaper.oversample = '2x';
+    const cab = ctx.createBiquadFilter();
+    cab.type = 'lowpass'; cab.frequency.value = 3400;
+    const pre = ctx.createGain(); pre.gain.value = 2.6 * vel;
+    gain.gain.setValueAtTime(0.24 * vel, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.5);
+    src.connect(pre); pre.connect(shaper); shaper.connect(cab); cab.connect(gain);
+  } else {
+    gain.gain.setValueAtTime((musicSound === 2 ? 0.30 : 0.34) * vel, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 1.45);
+    src.connect(gain);
+  }
+  src.start(now);
+}
+
+function spawnSixStringGuitar() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const x1 = W * 0.14, x2 = W * 0.86;
+  const top = H * 0.28, span = H * 0.48;
+  const tuning = [['E4',329.63],['B3',246.94],['G3',196.00],['D3',146.83],['A2',110.00],['E2',82.41]];
+  holoStrings = tuning.map((n, i) => ({
+    id: 'str-' + i + '-' + Date.now().toString(36),
+    x1, y1: top + (span * i) / 5,
+    x2, y2: top + (span * i) / 5,
+    note: n[0], freq: n[1], vib: 0, phase: 0, hue: SOUND_HUES[musicSound] || '#00E5FF', lastHit: 0
+  }));
+}
+
+function segCross(ax, ay, bx, by, cx, cy, dx, dy) {
+  const d = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx);
+  if (Math.abs(d) < 1e-4) return false;
+  const u = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / d;
+  const v = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / d;
+  return u >= 0 && u <= 1 && v >= 0 && v <= 1;
+}
+
+function setMusicSoundMode(n) {
+  musicSound = Math.max(1, Math.min(5, n));
+  document.querySelectorAll('#musicBar [data-snd]').forEach(b => b.classList.toggle('on', Number(b.dataset.snd) === musicSound));
+  const col = SOUND_HUES[musicSound] || '#00E5FF';
+  holoStrings.forEach(s => s.hue = col);
+  showToast(['','Acoustic Guitar','Electric Clean','Cyber Synth','Sub Bass','Heavy Metal'][musicSound]);
+}
+
+function drawHoloStrings(nowMs) {
+  if (!musicMode && !holoStrings.length) return;
+  for (const s of holoStrings) {
+    const mx = (s.x1 + s.x2) * 0.5, my = (s.y1 + s.y2) * 0.5;
+    const dx = s.x2 - s.x1, dy = s.y2 - s.y1, len = Math.max(1, Math.hypot(dx, dy));
+    const nx = -dy / len, ny = dx / len;
+    const amp = s.vib * Math.sin(s.phase);
+    if (s.vib > 0.2) { s.phase += 0.9; s.vib *= 0.92; } else { s.vib = 0; }
+    hctx.save();
+    hctx.strokeStyle = s.hue;
+    hctx.lineWidth = s.vib > 2 ? 3.8 : 2.2;
+    hctx.shadowColor = s.hue;
+    hctx.shadowBlur = s.vib > 2 ? 22 : 10;
+    hctx.beginPath();
+    hctx.moveTo(s.x1, s.y1);
+    hctx.quadraticCurveTo(mx + nx * amp, my + ny * amp, s.x2, s.y2);
+    hctx.stroke();
+    hctx.fillStyle = '#FFFFFF';
+    hctx.beginPath(); hctx.arc(s.x1, s.y1, 5.5, 0, Math.PI * 2); hctx.arc(s.x2, s.y2, 5.5, 0, Math.PI * 2); hctx.fill();
+    hctx.font = 'bold 10px Consolas, monospace';
+    hctx.fillStyle = '#E8F7FF';
+    hctx.fillText(s.note, s.x1 - 24, s.y1 + 4);
+    hctx.restore();
+  }
+  if (previewString) {
+    hctx.save();
+    hctx.strokeStyle = SOUND_HUES[musicSound] || '#00E5FF';
+    hctx.setLineDash([6, 6]);
+    hctx.lineWidth = 2.5;
+    hctx.beginPath();
+    hctx.moveTo(previewString.x1, previewString.y1);
+    hctx.lineTo(previewString.x2, previewString.y2);
+    hctx.stroke();
+    hctx.fillStyle = '#FFD166';
+    hctx.font = 'bold 11px Consolas, monospace';
+    hctx.fillText(previewString.note, (previewString.x1 + previewString.x2) * 0.5, (previewString.y1 + previewString.y2) * 0.5 - 10);
+    hctx.restore();
+  }
+  if (musicMode) requestAnimationFrame(t => drawMusicFrame(t));
+}
+let musicRafId = 0;
+function drawMusicFrame(nowMs) {
+  if (!musicMode) { musicRafId = 0; return; }
+  if (!camStream || !handLandmarker) {
+    hctx.clearRect(0, 0, handCanvas.width, handCanvas.height);
+  }
+  for (const s of holoStrings) {
+    if (s.vib > 0.2 || !camStream || !handLandmarker) { /* rendered below */ }
+  }
+  // Only self-loop when webcam vision loop is idle so frames never double-clear.
+  if (!visionLoopRunning) {
+    hctx.clearRect(0, 0, handCanvas.width, handCanvas.height);
+    for (const s of holoStrings) {
+      const mx = (s.x1 + s.x2) * 0.5, my = (s.y1 + s.y2) * 0.5;
+      const dx = s.x2 - s.x1, dy = s.y2 - s.y1, len = Math.max(1, Math.hypot(dx, dy));
+      const nx = -dy / len, ny = dx / len;
+      const amp = s.vib * Math.sin(s.phase);
+      if (s.vib > 0.2) { s.phase += 0.85; s.vib *= 0.92; } else s.vib = 0;
+      hctx.save();
+      hctx.strokeStyle = s.hue; hctx.lineWidth = s.vib > 2 ? 3.8 : 2.2;
+      hctx.shadowColor = s.hue; hctx.shadowBlur = s.vib > 2 ? 22 : 10;
+      hctx.beginPath(); hctx.moveTo(s.x1, s.y1); hctx.quadraticCurveTo(mx + nx * amp, my + ny * amp, s.x2, s.y2); hctx.stroke();
+      hctx.fillStyle = '#FFF';
+      hctx.beginPath(); hctx.arc(s.x1, s.y1, 5.5, 0, Math.PI * 2); hctx.arc(s.x2, s.y2, 5.5, 0, Math.PI * 2); hctx.fill();
+      hctx.fillStyle = '#E8F7FF'; hctx.font = 'bold 10px Consolas, monospace'; hctx.fillText(s.note, s.x1 - 24, s.y1 + 4);
+      hctx.restore();
+    }
+    musicRafId = requestAnimationFrame(drawMusicFrame);
+  } else {
+    musicRafId = 0;
+  }
+}
+
+document.getElementById('btnMusicMode').onclick = () => {
+  musicMode = !musicMode;
+  document.body.classList.toggle('music-on', musicMode);
+  document.getElementById('musicBar').classList.toggle('open', musicMode);
+  document.getElementById('btnMusicMode').classList.toggle('on', musicMode);
+  if (musicMode) {
+    ensureMusicAudio();
+    if (!holoStrings.length) spawnSixStringGuitar();
+    if (!visionLoopRunning && !musicRafId) musicRafId = requestAnimationFrame(drawMusicFrame);
+  } else {
+    previewString = null;
+    hctx.clearRect(0, 0, handCanvas.width, handCanvas.height);
+  }
+};
+document.querySelectorAll('#musicBar [data-snd]').forEach(btn => {
+  btn.onclick = () => setMusicSoundMode(Number(btn.dataset.snd));
+});
+document.getElementById('btnSpawnGuitar').onclick = () => { ensureMusicAudio(); spawnSixStringGuitar(); };
+document.getElementById('btnClearStrings').onclick = () => { holoStrings = []; };
+window.addEventListener('keydown', e => {
+  if (musicMode && e.key >= '1' && e.key <= '5') setMusicSoundMode(Number(e.key));
+});
+handCanvas.addEventListener('pointerdown', e => {
+  if (!musicMode) return;
+  for (const s of holoStrings) {
+    if (Math.hypot(e.clientX - s.x1, e.clientY - s.y1) < 16) { draggingPeg = { id: s.id, end: 1 }; return; }
+    if (Math.hypot(e.clientX - s.x2, e.clientY - s.y2) < 16) { draggingPeg = { id: s.id, end: 2 }; return; }
+  }
+  mouseStrumLast = { x: e.clientX, y: e.clientY };
+});
+handCanvas.addEventListener('pointermove', e => {
+  if (!musicMode) return;
+  if (draggingPeg) {
+    const s = holoStrings.find(x => x.id === draggingPeg.id);
+    if (s) {
+      if (draggingPeg.end === 1) { s.x1 = e.clientX; s.y1 = e.clientY; } else { s.x2 = e.clientX; s.y2 = e.clientY; }
+      const q = quantizeStringPitch(Math.hypot(s.x2 - s.x1, s.y2 - s.y1));
+      s.note = q.note; s.freq = q.freq;
+      trashEl.classList.toggle('hot', isOverTrash(e.clientX, e.clientY));
+    }
+    return;
+  }
+  if (!mouseStrumLast) return;
+  const now = performance.now();
+  for (const s of holoStrings) {
+    if (now - s.lastHit > 110 && segCross(mouseStrumLast.x, mouseStrumLast.y, e.clientX, e.clientY, s.x1, s.y1, s.x2, s.y2)) {
+      s.lastHit = now; s.vib = 24; s.phase = 0;
+      playStringSound(s.freq, 0.85);
+    }
+  }
+  mouseStrumLast = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener('pointerup', e => {
+  if (draggingPeg) {
+    if (isOverTrash(e.clientX, e.clientY)) holoStrings = holoStrings.filter(x => x.id !== draggingPeg.id);
+    trashEl.classList.remove('hot');
+    draggingPeg = null;
+  }
+  mouseStrumLast = null;
+});
 
 function dist2(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 function dist3(a, b) { return Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0)); }
@@ -1334,6 +1622,68 @@ function processHands(results, nowMs) {
 
   lastLiveLandmarks = hands[0];
 
+  // Music Mode: two-hand pinch-stretch spawns a string; fingertip crossings strum; trash clears.
+  if (musicMode && !compact) {
+    if (hands.length >= 2) {
+      const h0 = hands[0], h1 = hands[1];
+      const p0 = { x: (1 - h0[8].x) * W, y: h0[8].y * H };
+      const p1 = { x: (1 - h1[8].x) * W, y: h1[8].y * H };
+      if (dist2(h0[4], h0[8]) < 0.06 && dist2(h1[4], h1[8]) < 0.06) {
+        const len = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+        const q = quantizeStringPitch(len);
+        previewString = { x1: p0.x, y1: p0.y, x2: p1.x, y2: p1.y, note: q.note, freq: q.freq };
+      } else if (previewString) {
+        if (Math.hypot(previewString.x2 - previewString.x1, previewString.y2 - previewString.y1) > 90) {
+          holoStrings.push({ id: 'str-' + Date.now().toString(36), ...previewString, vib: 14, phase: 0, hue: SOUND_HUES[musicSound] || '#00E5FF', lastHit: 0 });
+        }
+        previewString = null;
+      }
+    }
+    const fingerTips = [8, 12, 16, 20];
+    hands.forEach((lm, hi) => {
+      for (const fi of fingerTips) {
+        const key = hi + ':' + fi;
+        const cur = { x: (1 - lm[fi].x) * W, y: lm[fi].y * H };
+        const prev = prevTips.get(key);
+        if (prev) {
+          const speed = Math.hypot(cur.x - prev.x, cur.y - prev.y);
+          if (speed > 4) {
+            for (const s of holoStrings) {
+              if (nowMs - s.lastHit > 110 && segCross(prev.x, prev.y, cur.x, cur.y, s.x1, s.y1, s.x2, s.y2)) {
+                s.lastHit = nowMs; s.vib = Math.min(30, 12 + speed * 0.55); s.phase = 0;
+                playStringSound(s.freq, Math.min(1, speed / 34));
+              }
+            }
+          }
+        }
+        prevTips.set(key, cur);
+      }
+    });
+    for (const s of holoStrings) {
+      const mx = (s.x1 + s.x2) * 0.5, my = (s.y1 + s.y2) * 0.5;
+      const dx = s.x2 - s.x1, dy = s.y2 - s.y1, len = Math.max(1, Math.hypot(dx, dy));
+      const nx = -dy / len, ny = dx / len;
+      const amp = s.vib * Math.sin(s.phase);
+      if (s.vib > 0.2) { s.phase += 0.85; s.vib *= 0.92; } else s.vib = 0;
+      hctx.save();
+      hctx.strokeStyle = s.hue; hctx.lineWidth = s.vib > 2 ? 3.8 : 2.2;
+      hctx.shadowColor = s.hue; hctx.shadowBlur = s.vib > 2 ? 22 : 10;
+      hctx.beginPath(); hctx.moveTo(s.x1, s.y1); hctx.quadraticCurveTo(mx + nx * amp, my + ny * amp, s.x2, s.y2); hctx.stroke();
+      hctx.fillStyle = '#FFF';
+      hctx.beginPath(); hctx.arc(s.x1, s.y1, 5.5, 0, Math.PI * 2); hctx.arc(s.x2, s.y2, 5.5, 0, Math.PI * 2); hctx.fill();
+      hctx.fillStyle = '#E8F7FF'; hctx.font = 'bold 10px Consolas, monospace'; hctx.fillText(s.note, s.x1 - 24, s.y1 + 4);
+      hctx.restore();
+    }
+    if (previewString) {
+      hctx.save(); hctx.strokeStyle = SOUND_HUES[musicSound] || '#00E5FF'; hctx.setLineDash([6, 6]); hctx.lineWidth = 2.5;
+      hctx.beginPath(); hctx.moveTo(previewString.x1, previewString.y1); hctx.lineTo(previewString.x2, previewString.y2); hctx.stroke();
+      hctx.fillStyle = '#FFD166'; hctx.font = 'bold 11px Consolas, monospace';
+      hctx.fillText(previewString.note, (previewString.x1 + previewString.x2) * 0.5, (previewString.y1 + previewString.y2) * 0.5 - 10);
+      hctx.restore();
+    }
+    return;
+  }
+
   // Two-hand pull-apart (expand node or zoom canvas / OS zoom)
   if (hands.length >= 2) {
     const h0 = hands[0], h1 = hands[1];
@@ -1390,7 +1740,7 @@ function processHands(results, nowMs) {
   }
   lastWristX = wx; lastWristT = nowMs;
 
-  // BMW i7 Air-Dial Volume (CW = +, CCW = -) OR OS point-up vertical scroll
+  // Air-Dial Volume (CW = +, CCW = -) OR OS point-up vertical scroll
   if (posture === 'point_up' && !pinch) {
     const dialActive = processAirDial(lm, nowMs, W, H);
     if (!dialActive && osControlEnabled && (compact || !hitNodeAt(tipX, tipY))) {

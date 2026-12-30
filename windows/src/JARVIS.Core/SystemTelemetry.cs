@@ -91,4 +91,66 @@ public static class SystemTelemetryRules
         }
         return (tailscale, lan);
     }
+
+    private static readonly string[] VirtualAdapterTokens =
+    {
+        "vmware", "vmnet", "virtualbox", "vbox", "hyper-v", "vethernet", "wsl",
+        "radmin", "zerotier", "hamachi", "loopback", "docker", "nordlynx",
+        "wireguard", "openvpn", "proton",
+    };
+
+    private static bool IsTailscaleAdapter(string name, string description) =>
+        name.Contains("tailscale", StringComparison.OrdinalIgnoreCase)
+        || description.Contains("tailscale", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsVirtualAdapter(string name, string description)
+    {
+        if (IsTailscaleAdapter(name, description)) return false;
+        foreach (var tok in VirtualAdapterTokens)
+        {
+            if (name.Contains(tok, StringComparison.OrdinalIgnoreCase)
+                || description.Contains(tok, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Adapter-aware IPv4 picker that guarantees ISP CGNAT Ethernet addresses (<c>100.64.x.x</c>) never hijack
+    /// the Tailscale slot and virtual adapters (VMware VMnet, Radmin, Hyper-V, WSL) never hijack the LAN slot.
+    /// </summary>
+    public static (string? TailscaleIp, string? LanIp) SelectPreferredRemoteAddresses(
+        IEnumerable<(string Name, string Description, string Ip)> adapters)
+    {
+        string? tailscale = null;
+        string? lan192 = null, lan10 = null, lan172 = null, lanCgnat = null;
+
+        foreach (var (rawName, rawDesc, rawIp) in adapters)
+        {
+            var name = (rawName ?? "").Trim();
+            var desc = (rawDesc ?? "").Trim();
+            var ip = (rawIp ?? "").Trim();
+            var parts = ip.Split('.');
+            if (parts.Length != 4) continue;
+            if (!int.TryParse(parts[0], out var a) || !int.TryParse(parts[1], out var b)) continue;
+            if (a == 127 || (a == 169 && b == 254) || a == 0) continue;
+
+            if (IsTailscaleAdapter(name, desc))
+            {
+                if (a == 100 && b is >= 64 and <= 127)
+                    tailscale ??= ip;
+                continue;
+            }
+
+            if (IsVirtualAdapter(name, desc))
+                continue;
+
+            if (a == 192 && b == 168) lan192 ??= ip;
+            else if (a == 10) lan10 ??= ip;
+            else if (a == 172 && b is >= 16 and <= 31) lan172 ??= ip;
+            else if (a == 100 && b is >= 64 and <= 127) lanCgnat ??= ip;
+        }
+
+        return (tailscale, lan192 ?? lan10 ?? lan172 ?? lanCgnat);
+    }
 }

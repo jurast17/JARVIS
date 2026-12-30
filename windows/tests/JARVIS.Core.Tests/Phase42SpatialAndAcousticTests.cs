@@ -13,7 +13,10 @@ public sealed class Phase42SpatialAndAcousticTests
     {
         var buf = new float[Sr * ms / 1000];
         for (int i = 0; i < buf.Length; i++)
-            buf[i] = (i % 2 == 0 ? 1f : -1f) * amp * (1f - i / (float)Math.Max(1, buf.Length) * 0.4f);
+        {
+            var env = MathF.Exp(-i / MathF.Max(1f, buf.Length * 0.14f));
+            buf[i] = (i % 2 == 0 ? 1f : -1f) * amp * env;
+        }
         return buf;
     }
 
@@ -47,11 +50,24 @@ public sealed class Phase42SpatialAndAcousticTests
         long t = 0;
 
         Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(100), ref t));
-        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.78f), ref t));
         Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(235), ref t));
-        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t));
-        var second = Feed(det, MakeSilence(40), ref t);
-        Assert.Equal(AcousticTriggerKind.DoubleClap, second);
+        var clap = Feed(det, MakeHighFreqImpulse(25, 0.78f), ref t);
+        if (clap == AcousticTriggerKind.None) clap = Feed(det, MakeSilence(40), ref t);
+        Assert.Equal(AcousticTriggerKind.DoubleClap, clap);
+    }
+
+    [Fact]
+    public void AcousticDetector_RejectsModerateKeyboardLikeDoubleTaps()
+    {
+        var det = new AcousticTriggerDetector();
+        long t = 0;
+
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(100), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.25f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(235), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.25f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(40), ref t));
     }
 
     [Fact]
@@ -61,7 +77,7 @@ public sealed class Phase42SpatialAndAcousticTests
         long t = 0;
 
         Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(80), ref t));
-        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(20, 0.55f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(20, 0.72f), ref t));
         Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(120), ref t));
         var snap = Feed(det, MakeSilence(560), ref t);
         Assert.Equal(AcousticTriggerKind.FingerSnap, snap);
@@ -85,16 +101,17 @@ public sealed class Phase42SpatialAndAcousticTests
         long t = 0;
 
         Feed(det, MakeSilence(80), ref t);
-        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
+        Feed(det, MakeHighFreqImpulse(25, 0.78f), ref t);
         Feed(det, MakeSilence(220), ref t);
-        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
-        Assert.Equal(AcousticTriggerKind.DoubleClap, Feed(det, MakeSilence(40), ref t));
+        var firstClap = Feed(det, MakeHighFreqImpulse(25, 0.78f), ref t);
+        if (firstClap == AcousticTriggerKind.None) firstClap = Feed(det, MakeSilence(40), ref t);
+        Assert.Equal(AcousticTriggerKind.DoubleClap, firstClap);
 
         // Repeat within 1800 ms cooldown -> must be ignored.
         Feed(det, MakeSilence(400), ref t);
-        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
-        Feed(det, MakeSilence(220), ref t);
-        Feed(det, MakeHighFreqImpulse(25, 0.65f), ref t);
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.78f), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(220), ref t));
+        Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeHighFreqImpulse(25, 0.78f), ref t));
         Assert.Equal(AcousticTriggerKind.None, Feed(det, MakeSilence(40), ref t));
     }
 
@@ -122,6 +139,12 @@ public sealed class Phase42SpatialAndAcousticTests
         Assert.Contains("custom_gesture_macro", enHtml);
         Assert.Contains("expand_node", enHtml);
         Assert.Contains("attention_state", enHtml);
+        Assert.Contains("btnMusicMode", enHtml);
+        Assert.Contains("synthesizeKarplusStrong", enHtml);
+        Assert.Contains("Heavy Metal", enHtml);
+        Assert.Contains("Air-Dial", enHtml);
+        Assert.DoesNotContain("BMW", enHtml, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("i7", enHtml, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Mouse & Touch Mode", enHtml);
         Assert.DoesNotContain("setInterval(", enHtml);
 
@@ -129,6 +152,17 @@ public sealed class Phase42SpatialAndAcousticTests
         Assert.Contains("<html lang=\"uk\">", ukHtml);
         Assert.Contains("КИНУТИ ДЛЯ ВИДАЛЕННЯ", ukHtml);
         Assert.Contains("#FFD166", ukHtml);
+        Assert.DoesNotContain("BMW", ukHtml, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RemoteCompanionProtocol_IncludesAudioUnlockAndLiveScreenMirror()
+    {
+        var html = RemoteCompanionProtocol.BuildMobileHtml("en");
+        Assert.Contains("icPlayer", html);
+        Assert.Contains("unlockPhoneAudio", html);
+        Assert.Contains("liveScreenBtn", html);
+        Assert.DoesNotContain("setInterval(", html);
     }
 
     [Fact]
@@ -224,5 +258,28 @@ public sealed class Phase42SpatialAndAcousticTests
 
         var ukCard = IntentToolSelector.SelectToolCards("відкрий просторовий інтерфейс і жести", "explorer.exe", "Desktop");
         Assert.Contains("toggle_spatial", ukCard);
+    }
+
+    [Fact]
+    public void SystemTelemetryRules_AdapterAwarePickerIgnoresCgnatAndVirtualAdapters()
+    {
+        var realWorld = new[]
+        {
+            ("VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter", "192.168.93.1"),
+            ("VMware Network Adapter VMnet1", "VMware Virtual Ethernet Adapter", "192.168.210.1"),
+            ("Radmin VPN", "Famatech Radmin VPN Ethernet Adapter", "26.90.248.199"),
+            ("Ethernet", "Realtek PCIe GbE Family Controller", "100.64.10.90"),
+            ("Tailscale", "Tailscale Tunnel", "100.66.152.103"),
+        };
+        var (ts1, lan1) = SystemTelemetryRules.SelectPreferredRemoteAddresses(realWorld);
+        Assert.Equal("100.66.152.103", ts1);
+        Assert.NotEqual("192.168.210.1", lan1);
+        Assert.NotEqual("192.168.93.1", lan1);
+        Assert.Equal("100.64.10.90", lan1); // fallback only when no non-virtual RFC1918 exists
+
+        var withWifi = realWorld.Append(("Wi-Fi", "Intel Wi-Fi 6", "192.168.1.42")).ToArray();
+        var (ts2, lan2) = SystemTelemetryRules.SelectPreferredRemoteAddresses(withWifi);
+        Assert.Equal("100.66.152.103", ts2);
+        Assert.Equal("192.168.1.42", lan2);
     }
 }
