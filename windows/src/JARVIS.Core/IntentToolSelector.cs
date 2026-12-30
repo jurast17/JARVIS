@@ -20,12 +20,12 @@ public static class IntentToolSelector
         Regex? TitleRx,
         bool IsSpecialist = false);
 
-    /// <summary>All 23 native <c>apptool</c> domain identifiers.</summary>
+    /// <summary>All 24 native <c>apptool</c> domain identifiers.</summary>
     public static readonly IReadOnlyList<string> AllDomains = new[]
     {
         "photo", "video", "3d", "draw", "office", "ai", "game", "web", "audio", "dev", "files",
         "jarvis", "knowledge", "clipboard", "workflow", "browser", "undo", "meeting", "timeline",
-        "translate", "subtitles", "system", "automation",
+        "translate", "subtitles", "system", "automation", "seat",
     };
 
     /// <summary>Specialist GUI cards injected only when visual drawing, overlay annotation, watch mode, or held inputs apply.</summary>
@@ -37,7 +37,7 @@ public static class IntentToolSelector
     /// <summary>Compact 1-line index embedded in the immutable Tier-1 system prompt.</summary>
     public const string DomainDirectoryLine =
         "Native domains (apptool <domain> <action> \"args\"; run apptool <domain> presets or discover_tools \"<query>\" for syntax): " +
-        "photo, video, 3d, draw, office, ai, game, web, audio, dev, files, jarvis, knowledge, clipboard, workflow, browser, undo, meeting, timeline, translate, subtitles, system, automation.";
+        "photo, video, 3d, draw, office, ai, game, web, audio, dev, files, jarvis, knowledge, clipboard, workflow, browser, undo, meeting, timeline, translate, subtitles, system, automation, seat.";
 
     // Requests that are purely trivial OS/chat commands should NOT pull in active-app domain cards by exe alone.
     private static readonly Regex TrivialNoDomainRx = new(
@@ -403,6 +403,17 @@ public static class IntentToolSelector
             "[automation] Event-Driven Automations. " +
             "Syntax: apptool automation list | presets | add \"name=... trigger=app_open|folder_drop|notification|battery_low|high_ram match=... action=directive|announce|mute_others|reindex_knowledge payload=...\" | remove \"name=...\" | toggle \"name=... enabled=true|false\".",
             new Regex(@"\b(automation|automations|automate\s+when|trigger\s+when|whenever\s+(?:i\s+open|a\s+file|battery|ram|notification)|if\s+battery\s+(?:drops|is\s+low)|when\s+i\s+open\s+\w+\s+(?:always|automatically|mute|run)|folder\s+drop\s+rule)\b|автоматизац|правил[оа]\s+автомат|кожного\s+разу\s+коли|щоразу\s+як|автоматично\s+(?:приглуш|запускай|сповіщай)", RxOpts),
+            Array.Empty<string>(),
+            null),
+
+        new DomainRule(
+            "seat",
+            "[seat] Stark Multi-Seat parallel background control (never steals user's mouse/focus). " +
+            "Use window=<title|exe|hwnd> for Tier 1 background windows (all PCs) or seat=1 for isolated Windows Child Session desktop. " +
+            "Syntax: apptool seat status | windows | inspect \"window=Spotify query=Play\" | screenshot \"window=Spotify\" (or \"seat=1\") | " +
+            "click \"window=Spotify element=Play\" (or \"x=320 y=180\") | type \"window=Notepad text=Hello submit=true\" | key \"seat=1 key=enter\" | " +
+            "scroll \"window=Chrome lines=-4\" | start | stop | show_pip | hide_pip.",
+            new Regex(@"\b(multi[- ]?seat|child\s*session|seat\s*1|second\s+(?:cursor|desktop|seat)|background\s+(?:window|click|type|scroll|app)|don'?t\s+steal\s+(?:my\s+)?(?:mouse|cursor|focus)|without\s+(?:stealing|moving)\s+(?:my\s+)?(?:mouse|cursor|focus)|parallel\s+(?:cursor|desktop|app))\b|у\s+фоні\s+(?:клікн|натисн|напиш|відкрий|прокрут)|другий\s+курсор|не\s+забирай\s+(?:миш|курсор|фокус)|паралельн\w*\s+(?:курсор|сесі|робоч)", RxOpts),
             Array.Empty<string>(),
             null),
 

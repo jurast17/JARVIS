@@ -66,6 +66,7 @@ internal static class JarvisControlBridge
         sb.AppendLine($"  Appearance: hud_theme={s.HudTheme} | transparency={s.UiTransparency}% | animations={s.UiAnimations} | hud_widget={s.ShowHudWidget}");
         sb.AppendLine($"  System: memory={s.MemoryEnabled} | clipboard_history={s.ClipboardHistoryEnabled} | timeline={s.TimelineEnabled} ({s.TimelineRetention}) | subtitle_translate={s.SubtitleTranslate} | remote_web={s.RemoteWebEnabled}:{s.RemoteWebPort} | widget_telemetry={s.WidgetShowTelemetry} | mcp={s.McpEnabled} | live_notifications={s.LiveNotifEnabled} ({s.LiveAlertsMode}) | boot_with_pc={s.BootWithPc} | asks={s.Asks}");
         sb.AppendLine($"  Gemini Live: model={s.LiveModel} | voice={s.LiveVoice} | video={s.LiveVideoEnabled} | budget=${s.LiveMonthlyBudgetUsd:0.##}/mo");
+        sb.AppendLine($"  Multi-Seat: enabled={s.MultiSeatEnabled} | mode={s.MultiSeatMode} | pip={s.MultiSeatShowPip}");
         sb.Append($"  Spatial/Acoustic: os_control={s.SpatialOsControlEnabled} | eye_track={s.SpatialEyeTrackingEnabled} | acoustic={s.AcousticTriggersEnabled} (clap={s.AcousticDoubleClapAction}, snap={s.AcousticFingerSnapAction})");
         return sb.ToString();
     }
@@ -263,6 +264,21 @@ internal static class JarvisControlBridge
                 case "asks":
                     if (TryBool(low, out var ak)) { s.Asks = ak; save = true; changed.Add($"asks={ak}"); }
                     break;
+                case "multi_seat":
+                    if (TryBool(low, out var ms)) { s.MultiSeatEnabled = ms; save = true; changed.Add($"multi_seat={ms}"); }
+                    break;
+                case "multi_seat_mode":
+                    if (low is "auto" or "background" or "bg" or "uia" or "child" or "seat" or "rdp")
+                    {
+                        s.MultiSeatMode = MultiSeatProtocol.NormalizeMode(low);
+                        save = true;
+                        changed.Add($"multi_seat_mode={s.MultiSeatMode}");
+                    }
+                    else unknown.Add("multi_seat_mode (use auto|background|child)");
+                    break;
+                case "multi_seat_pip":
+                    if (TryBool(low, out var msp)) { s.MultiSeatShowPip = msp; save = true; changed.Add($"multi_seat_pip={msp}"); }
+                    break;
                 default:
                     unknown.Add(rawKey);
                     break;
@@ -345,6 +361,7 @@ internal static class JarvisControlBridge
         sb.AppendLine($"Voice: tts={s.TtsMode} | kokoro={s.KokoroEnabled} ({s.KokoroVoice}) | elevenlabs_model={s.ElevenLabsModel} | voice_lock={s.VoiceLockEnabled}");
         sb.AppendLine($"Vision Live: active={liveActive} | model={s.LiveModel} | voice={s.LiveVoice} | duplex={s.LiveDuplexStyle} | hd720={s.LiveHighResVideo} | decision_sidecar={s.LiveDecisionSidecar}");
         sb.AppendLine($"Spatial/Acoustic: os_control={s.SpatialOsControlEnabled} | eye_track={s.SpatialEyeTrackingEnabled} | acoustic={s.AcousticTriggersEnabled} (clap={s.AcousticDoubleClapAction}, snap={s.AcousticFingerSnapAction})");
+        sb.AppendLine($"Multi-Seat: enabled={s.MultiSeatEnabled} | mode={s.MultiSeatMode} | pip={s.MultiSeatShowPip}");
         sb.AppendLine($"Connectors: {connectedConnectors} | RemoteWeb={s.RemoteWebEnabled}:{s.RemoteWebPort} | Tailscale={s.TailscaleHttpsEnabled} | Timeline={s.TimelineEnabled} | Semantic={s.SemanticSearchEnabled}");
 
         var logPath = Path.Combine(Settings.LocalFolder, "logs", "app.log");

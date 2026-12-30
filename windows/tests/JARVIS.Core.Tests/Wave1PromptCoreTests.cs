@@ -181,7 +181,7 @@ public sealed class Wave1PromptCoreTests
     [Fact]
     public void IntentToolSelectorCoversAll23DomainsAndStaysSilentOnTrivialRequests()
     {
-        Assert.Equal(23, IntentToolSelector.AllDomains.Count);
+        Assert.Equal(24, IntentToolSelector.AllDomains.Count);
         foreach (var d in IntentToolSelector.AllDomains)
         {
             Assert.Contains(d, IntentToolSelector.DomainDirectoryLine);

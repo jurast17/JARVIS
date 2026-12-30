@@ -11,7 +11,7 @@ internal sealed class Tray : IDisposable
     private readonly Drawing.Icon idleIcon, listeningIcon;
     private readonly Forms.ToolStripMenuItem hint, stopAnyHint, problem;
     private readonly Forms.ToolStripMenuItem listenItem, liveItem, muteOthersItem, stopItem, watchItem;
-    private readonly Forms.ToolStripMenuItem snipItem, radialItem, spatialItem, translateItem, subtitlesItem, meetingItem, browserItem, undoItem;
+    private readonly Forms.ToolStripMenuItem snipItem, radialItem, spatialItem, translateItem, subtitlesItem, meetingItem, browserItem, seatPipItem, undoItem;
     private readonly Forms.ToolStripMenuItem widgetItem, typeItem, settingsItem, logsItem, quitItem;
     private readonly Forms.ToolStripMenuItem update = new("") { Visible = false };
     private readonly Forms.ToolStripSeparator updateGap = new() { Visible = false };
@@ -22,6 +22,7 @@ internal sealed class Tray : IDisposable
     private string? lastTypeCombo, lastMuteCombo, lastStopCombo, lastSnipCombo, lastRadialCombo, lastSpatialCombo, lastTrouble;
     private bool lastToggleMode = true, lastListening, lastStandby, lastWatching, lastManualMuteOthers, lastLiveActive;
     private bool lastSubtitlesActive, lastMeetingActive, lastBrowserVisible, lastSpatialOpen;
+    private bool lastMultiSeatEnabled, lastSeatConnected, lastSeatPipVisible;
 
     /// <summary>Optional v4.0 quick-action callbacks (settable directly or passed to constructor).</summary>
     public Action? OnSnip { get; set; }
@@ -31,6 +32,7 @@ internal sealed class Tray : IDisposable
     public Action? OnToggleSubtitles { get; set; }
     public Action? OnToggleMeeting { get; set; }
     public Action? OnToggleBrowser { get; set; }
+    public Action? OnToggleSeatPip { get; set; }
     public Action? OnUndoLast { get; set; }
 
     public Tray(
@@ -100,6 +102,8 @@ internal sealed class Tray : IDisposable
         menu.Items.Add(meetingItem);
         browserItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnToggleBrowser?.Invoke());
         menu.Items.Add(browserItem);
+        seatPipItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnToggleSeatPip?.Invoke()) { Visible = false };
+        menu.Items.Add(seatPipItem);
         undoItem = new Forms.ToolStripMenuItem("", null, (_, _) => OnUndoLast?.Invoke());
         menu.Items.Add(undoItem);
         menu.Items.Add(new Forms.ToolStripSeparator());
@@ -142,7 +146,10 @@ internal sealed class Tray : IDisposable
         bool meetingActive = false,
         bool browserVisible = false,
         string? spatialCombo = null,
-        bool spatialOpen = false)
+        bool spatialOpen = false,
+        bool multiSeatEnabled = false,
+        bool seatConnected = false,
+        bool seatPipVisible = false)
     {
         lastTalkName = talkName;
         lastTypeCombo = typeCombo;
@@ -162,6 +169,9 @@ internal sealed class Tray : IDisposable
         lastMeetingActive = meetingActive;
         lastBrowserVisible = browserVisible;
         lastSpatialOpen = spatialOpen;
+        lastMultiSeatEnabled = multiSeatEnabled;
+        lastSeatConnected = seatConnected;
+        lastSeatPipVisible = seatPipVisible;
         RefreshLocale();
     }
 
@@ -234,6 +244,11 @@ internal sealed class Tray : IDisposable
             ? L.T("Hide Autonomous Browser", "Сховати фоновий браузер")
             : L.T("Show Autonomous Browser", "Показати фоновий браузер");
         browserItem.Visible = OnToggleBrowser is not null;
+
+        seatPipItem.Text = lastSeatConnected
+            ? (lastSeatPipVisible ? L.T("Hide Seat 1 PiP", "Сховати PiP Seat 1") : L.T("Show Seat 1 PiP", "Показати PiP Seat 1"))
+            : L.T("Start Seat 1", "Запустити Seat 1");
+        seatPipItem.Visible = lastMultiSeatEnabled && OnToggleSeatPip is not null;
 
         undoItem.Text = L.T("Undo Last JARVIS Action", "Скасувати останню дію JARVIS");
         undoItem.Visible = OnUndoLast is not null;

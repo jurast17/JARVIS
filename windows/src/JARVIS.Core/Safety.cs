@@ -344,6 +344,13 @@ public static class Safety
                     if (at.Action is "clear")
                         return new Verdict.Confirm("Clear JARVIS clipboard history?");
                 }
+                if (at.Domain == "seat")
+                {
+                    if (at.Action is "status" or "windows" or "inspect" or "screenshot" or "show_pip" or "hide_pip"
+                        or "start" or "stop" or "click" or "type" or "key" or "scroll")
+                        return new Verdict.Allow();
+                    return new Verdict.Confirm($"Run seat {Shown(at.Action)}?");
+                }
                 if (at.Domain == "browser")
                 {
                     if (at.Action is "open" or "state" or "scroll" or "extract" or "screenshot" or "back" or "forward" or "reload" or "show" or "hide" or "close")

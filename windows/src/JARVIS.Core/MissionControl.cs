@@ -67,7 +67,7 @@ public static class MissionPlanParser
 public static class BackgroundTaskClassifier
 {
     private static readonly Regex ExplicitBgRx = new(
-        @"(?i)\b(in the background|in background|silently|without stealing focus|background browser|off[- ]?screen)\b|у\s+фоні|в\s+фоні|фоново|тихо",
+        @"(?i)\b(in the background|in background|silently|without stealing focus|background browser|off[- ]?screen|multi[- ]?seat|seat\s*1|second\s+cursor|don'?t\s+steal\s+(?:my\s+)?mouse|without\s+moving\s+(?:my\s+)?mouse)\b|у\s+фоні|в\s+фоні|фоново|тихо|у\s+другому\s+робочому\s+місці|другий\s+курсор|не\s+забирай\s+миш|без\s+захоплення\s+миш",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     private static readonly Regex ForegroundGuiRx = new(
@@ -85,13 +85,18 @@ public static class BackgroundTaskClassifier
     public static bool IsExplicitBackground(string? request) =>
         !string.IsNullOrWhiteSpace(request) && ExplicitBgRx.IsMatch(request);
 
-    public static bool CanRunInBackground(string? request)
+    public static bool CanRunInBackground(string? request) =>
+        CanRunInBackground(request, multiSeatEnabled: false);
+
+    public static bool CanRunInBackground(string? request, bool multiSeatEnabled)
     {
         if (string.IsNullOrWhiteSpace(request)) return false;
         if (NeverBgRx.IsMatch(request)) return false;
+        var explicitBg = IsExplicitBackground(request);
+        if (multiSeatEnabled && explicitBg) return true;
         var hasGui = ForegroundGuiRx.IsMatch(request);
         if (hasGui) return false;
-        if (IsExplicitBackground(request)) return true;
+        if (explicitBg) return true;
         return BgIntentRx.IsMatch(request);
     }
 }

@@ -170,6 +170,12 @@ internal sealed class Settings
     [JsonPropertyName("liveBudgetUsd")] public double LiveMonthlyBudgetUsd { get; set; } = 8.0;
     /// <summary>Auto-stop idle Gemini Live sessions after this many seconds (60..1800).</summary>
     [JsonPropertyName("liveIdleSec")] public int LiveIdleTimeoutSec { get; set; } = 180;
+    /// <summary>Enable Stark Multi-Seat Hybrid (Tier 1 background windows + Tier 2 Windows Child Session seat). Off by default.</summary>
+    [JsonPropertyName("multiSeatEnabled")] public bool MultiSeatEnabled { get; set; } = false;
+    /// <summary>Multi-Seat routing mode: "auto" (Child Seat + Bg UIA), "background" (Tier 1 UIA only), or "child" (Child Seat only).</summary>
+    [JsonPropertyName("multiSeatMode")] public string MultiSeatMode { get; set; } = MultiSeatProtocol.ModeAuto;
+    /// <summary>Show the floating dark Arc-Reactor Seat 1 PiP preview window when connected.</summary>
+    [JsonPropertyName("multiSeatShowPip")] public bool MultiSeatShowPip { get; set; } = true;
     /// <summary>Checks GitHub Releases (jurast17/JARVIS) once a day for newer versions.</summary>
     [JsonPropertyName("checkUpdates")] public bool CheckUpdates { get; set; } = true;
     /// <summary>Disabled in this fork so it never sends telemetry to upstream PostHog.</summary>
@@ -242,6 +248,7 @@ internal sealed class Settings
                 if (string.IsNullOrWhiteSpace(s.LiveVoice)) s.LiveVoice = GeminiLiveClient.DefaultVoice;
                 s.LiveMonthlyBudgetUsd = Math.Clamp(double.IsFinite(s.LiveMonthlyBudgetUsd) ? s.LiveMonthlyBudgetUsd : 8.0, 0.5, 500.0);
                 s.LiveIdleTimeoutSec = Math.Clamp(s.LiveIdleTimeoutSec, 60, 1800);
+                s.MultiSeatMode = MultiSeatProtocol.NormalizeMode(s.MultiSeatMode);
                 s.KnowledgeFolders ??= new List<string>();
                 s.Model ??= new ModelChoice(ModelKind.Antigravity, "", AntigravitySession.DefaultFastModel, AntigravitySession.DefaultStrongModel);
                 switch (s.Model.Kind)

@@ -100,6 +100,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
     private ClipboardMonitor? clipboardMonitor;
     public AutonomousBrowser? Browser { get; private set; }
     public SpatialWorkspaceWindow? SpatialWorkspace { get; private set; }
+    public MultiSeatManager? MultiSeat { get; private set; }
     public AudioCaptureHub? AudioHub { get; private set; }
     public VoiceBiometrics? Biometrics { get; private set; }
     public OnnxEmbedder? Embedder { get; private set; }
@@ -280,6 +281,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             tray.OnSnip = () => ui.BeginInvoke(OpenSnipLasso);
             tray.OnRadial = () => ui.BeginInvoke(OpenRadialWheel);
             tray.OnToggleSpatial = () => ui.BeginInvoke(() => ToggleSpatialWorkspace(compactHud: false));
+            tray.OnToggleSeatPip = () => ui.BeginInvoke(ToggleSeatPip);
             tray.OnTranslate = () => ui.BeginInvoke(() => _ = TranslateFrontWindowAsync(null, Settings.Language == "uk" ? "uk" : "en"));
             tray.OnToggleSubtitles = () => ui.BeginInvoke(ToggleSubtitles);
             tray.OnToggleMeeting = () => ui.BeginInvoke(() => ToggleMeetingNotes());
@@ -356,6 +358,9 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             Engine.BrowserHandler = (act, args, ct) => Browser is not null
                 ? Browser.RunToolAsync(act, args, ct)
                 : Task.FromException<string>(new Miss("Autonomous browser is unavailable."));
+            Engine.SeatHandler = (act, args, ct) => MultiSeat is not null
+                ? MultiSeat.RunToolAsync(act, args, ct)
+                : Task.FromException<(string, Glimpse?)>(new Miss("Stark Multi-Seat is unavailable."));
             Engine.MeetingHandler = (act, args, ct) => AudioHub is not null
                 ? AudioHub.RunMeetingToolAsync(act, args, Engine.TodosStore, ct)
                 : Task.FromException<string>(new Miss("Meeting co-pilot is unavailable."));
@@ -508,6 +513,11 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 looking => ui.BeginInvoke(() => HandleSpatialAttentionChanged(looking)),
                 () => ui.BeginInvoke(() => Save()));
             SpatialWorkspace.StateChanged += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
+        });
+        Try("multiseat", () =>
+        {
+            MultiSeat = new MultiSeatManager(ui, Settings);
+            MultiSeat.StateChanged += () => ui.BeginInvoke(() => { UpdateTray(); window?.Refresh(); });
         });
         Try("widget", () =>
         {
@@ -819,7 +829,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         AudioHub?.MeetingActive == true,
         Browser?.IsVisibleToUser == true,
         spatialCombo?.Name,
-        SpatialWorkspace?.IsOpen == true);
+        SpatialWorkspace?.IsOpen == true,
+        Settings.MultiSeatEnabled,
+        MultiSeat?.ChildSeatConnected == true,
+        MultiSeat?.PipVisible == true);
 
     private nint OnMessage(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
@@ -1778,6 +1791,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                     {
                         Save();
                     }
+                    if (!Settings.MultiSeatEnabled)
+                        MultiSeat?.StopChildSeat();
                     Timeline?.SetEnabled(Settings.TimelineEnabled);
                     SyncRemoteServices();
                     if (res.ModelChanged) ReloadModel();
@@ -1816,6 +1831,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                         case "open_spatial": SpatialWorkspace?.ShowWorkspace(compactHud: false); return "Opened Spatial Lab.";
                         case "close_spatial": SpatialWorkspace?.HideWorkspace(); return "Closed Spatial Lab.";
                         case "spatial_compact": ToggleSpatialWorkspace(compactHud: true); return "Toggled Compact OS Gesture HUD.";
+                        case "toggle_seat": SetMultiSeatEnabled(!Settings.MultiSeatEnabled); return $"Multi-Seat={(Settings.MultiSeatEnabled ? "on" : "off")}.";
+                        case "start_seat": _ = StartChildSeatFromControlAsync(); return "Starting Seat 1.";
+                        case "stop_seat": MultiSeat?.StopChildSeat(); return "Stopped Seat 1.";
+                        case "toggle_seat_pip": ToggleSeatPip(); return $"Seat 1 PiP toggled (visible={MultiSeat?.PipVisible == true}).";
                         case "meeting_start": ToggleMeetingNotes(forceStart: true); return "Meeting notes started.";
                         case "meeting_stop": ToggleMeetingNotes(forceStop: true); return "Meeting notes stopped.";
                         case "subtitles_toggle": ToggleSubtitles(); return $"Live subtitles={(AudioHub?.SubtitlesActive == true ? "on" : "off")}.";
@@ -1888,6 +1907,41 @@ internal sealed class Main(Dispatcher ui) : IDisposable
 
     public void ToggleSpatialWorkspace(bool compactHud = false) =>
         SpatialWorkspace?.Toggle(compactHud);
+
+    public void SetMultiSeatEnabled(bool enabled)
+    {
+        Settings.MultiSeatEnabled = enabled;
+        if (!enabled) MultiSeat?.StopChildSeat();
+        Save();
+    }
+
+    public void ToggleSeatPip()
+    {
+        if (MultiSeat is null) return;
+        if (MultiSeat.ChildSeatConnected)
+        {
+            MultiSeat.TogglePip();
+            Save();
+        }
+        else if (Settings.MultiSeatEnabled && MultiSeat.ChildSessionsSupported && MultiSeat.ChildSessionsEnabled)
+        {
+            _ = StartChildSeatFromControlAsync();
+        }
+    }
+
+    private async Task StartChildSeatFromControlAsync()
+    {
+        if (MultiSeat is null) return;
+        try
+        {
+            var msg = await MultiSeat.StartChildSeatAsync(Settings.MultiSeatShowPip);
+            _ = ui.BeginInvoke(() => { Engine?.Finish(msg); UpdateTray(); window?.Refresh(); });
+        }
+        catch (Exception ex)
+        {
+            _ = ui.BeginInvoke(() => { Engine?.Finish(ex.Message, longer: true); UpdateTray(); window?.Refresh(); });
+        }
+    }
 
     private void HandleAcousticTrigger(AcousticTriggerKind kind)
     {
@@ -2556,6 +2610,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         try { WebViewFetcher.Shutdown(); } catch { }
         try { Browser?.Dispose(); } catch (Exception e) { Log("browser dispose", e); }
         try { SpatialWorkspace?.Dispose(); } catch (Exception e) { Log("spatial dispose", e); }
+        try { MultiSeat?.Dispose(); } catch (Exception e) { Log("multiseat dispose", e); }
         try { Automations?.Dispose(); } catch (Exception e) { Log("automations dispose", e); }
         try { RemoteWeb?.Dispose(); } catch (Exception e) { Log("remoteweb dispose", e); }
         try { TelegramBridge?.Dispose(); } catch (Exception e) { Log("telegram dispose", e); }

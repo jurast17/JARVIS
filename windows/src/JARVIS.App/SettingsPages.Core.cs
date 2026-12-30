@@ -383,6 +383,11 @@ internal sealed partial class SettingsWindow
     private readonly TextBlock spatialStatusText = new() { FontFamily = Look.Mono, FontSize = 11, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 6) };
     private readonly Button spatialOpenBtn = new() { Content = L.T("Open Spatial Lab", "Відкрити просторовий HUD"), Margin = new Thickness(0, 4, 8, 6), BorderBrush = Look.Accent };
     private readonly Button spatialCompactBtn = new() { Content = L.T("Compact OS Gesture HUD", "Компактний HUD жестів"), Margin = new Thickness(0, 4, 0, 6) };
+    private readonly TextBlock seatStatusText = new() { FontFamily = Look.Mono, FontSize = 11, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 6) };
+    private readonly TextBlock seatFeedbackText = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly Button seatEnableAdminBtn = new() { Content = L.T("Enable Child Sessions (1-Time Admin)", "Увімкнути Child Sessions (1× адмін)"), Margin = new Thickness(0, 4, 8, 4), BorderBrush = Look.Warn };
+    private readonly Button seatStartBtn = new() { Content = L.T("Start Seat 1", "Запустити Seat 1"), Margin = new Thickness(0, 4, 8, 4), BorderBrush = Look.Accent };
+    private readonly Button seatPipBtn = new() { Content = L.T("Show PiP", "Показати PiP"), Margin = new Thickness(0, 4, 0, 4) };
 
     private readonly TextBlock lastAnswerText = new() { Foreground = Look.Ink, FontSize = 13, TextWrapping = TextWrapping.Wrap };
     private readonly StackPanel historyList = new();
@@ -1157,6 +1162,106 @@ internal sealed partial class SettingsWindow
             "Відкрийте Spatial Lab → «+ Жести», щоб записати власні пози рук і правила для окремих програм. Обертайте вказівний палець за/проти годинникової стрілки для керування гучністю (Air-Dial).")));
         pageCore.Children.Add(spatialCard.Parent as UIElement);
 
+        // 01.x Stark Multi-Seat Hybrid (Tier 1 Background UIA + Tier 2 Windows Child Session Seat 1)
+        var seatCard = Card(
+            L.T("STARK MULTI-SEAT // PARALLEL BACKGROUND CONTROL", "STARK MULTI-SEAT // ПАРАЛЕЛЬНЕ ФОНОВЕ КЕРУВАННЯ"),
+            1,
+            "multi seat parallel cursor child session rdp background window pip другий курсор фоновий режим сесія");
+        var seatMasterCb = new CheckBox
+        {
+            Content = L.T("Enable Stark Multi-Seat (parallel cursor & background control)", "Увімкнути Stark Multi-Seat (другий курсор і фонове керування)"),
+            IsChecked = settings.MultiSeatEnabled,
+            Foreground = Look.Ink,
+            Margin = new Thickness(0, 2, 0, 6),
+        };
+        seatMasterCb.Checked += (_, _) => { main.SetMultiSeatEnabled(true); RefreshCorePage(); };
+        seatMasterCb.Unchecked += (_, _) => { main.SetMultiSeatEnabled(false); RefreshCorePage(); };
+        seatCard.Children.Add(seatMasterCb);
+
+        var seatModes = new[] { MultiSeatProtocol.ModeAuto, MultiSeatProtocol.ModeBackground, MultiSeatProtocol.ModeChild };
+        var seatModeLabels = new[]
+        {
+            L.T("Auto (Child Seat + Bg UIA)", "Авто (Seat 1 + фонові вікна)"),
+            L.T("Bg UIA Only", "Лише фонові вікна"),
+            L.T("Child Seat (Win Pro/Ent)", "Лише Seat 1 (Win Pro/Ent)"),
+        };
+        seatCard.Children.Add(new TextBlock { Text = L.T("Routing mode", "Режим маршрутизації"), Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 5) });
+        seatCard.Children.Add(Chips("seat-mode", seatModeLabels, Math.Max(0, Array.IndexOf(seatModes, MultiSeatProtocol.NormalizeMode(settings.MultiSeatMode))), i =>
+        {
+            settings.MultiSeatMode = seatModes[i];
+            main.Save();
+            RefreshCorePage();
+        }));
+
+        var seatPipCb = new CheckBox
+        {
+            Content = L.T("Show Seat 1 PiP preview window when connected", "Показувати міні-вікно PiP для Seat 1"),
+            IsChecked = settings.MultiSeatShowPip,
+            Foreground = Look.Ink,
+            Margin = new Thickness(0, 8, 0, 4),
+        };
+        seatPipCb.Checked += (_, _) => { settings.MultiSeatShowPip = true; main.MultiSeat?.SetPipVisible(true); main.Save(); };
+        seatPipCb.Unchecked += (_, _) => { settings.MultiSeatShowPip = false; main.MultiSeat?.SetPipVisible(false); main.Save(); };
+        seatCard.Children.Add(seatPipCb);
+
+        seatCard.Children.Add(seatStatusText);
+        var seatBtns = new WrapPanel();
+        seatEnableAdminBtn.Click += async (_, _) =>
+        {
+            if (main.MultiSeat is null) return;
+            seatEnableAdminBtn.IsEnabled = false;
+            seatFeedbackText.Text = L.T("Launching elevated setup...", "Запуск одноразового налаштування...");
+            seatFeedbackText.Foreground = Look.Soft;
+            var (ok, msg) = await main.MultiSeat.EnableChildSessionsElevatedAsync();
+            seatFeedbackText.Text = msg;
+            seatFeedbackText.Foreground = ok ? Look.Good : Look.Warn;
+            seatEnableAdminBtn.IsEnabled = true;
+            RefreshCorePage();
+        };
+        seatStartBtn.Click += async (_, _) =>
+        {
+            if (main.MultiSeat is null) return;
+            if (main.MultiSeat.ChildSeatConnected)
+            {
+                main.MultiSeat.StopChildSeat();
+                seatFeedbackText.Text = L.T("Seat 1 stopped.", "Seat 1 зупинено.");
+                seatFeedbackText.Foreground = Look.Soft;
+                RefreshCorePage();
+                return;
+            }
+            seatStartBtn.IsEnabled = false;
+            try
+            {
+                var msg = await main.MultiSeat.StartChildSeatAsync(settings.MultiSeatShowPip);
+                seatFeedbackText.Text = msg;
+                seatFeedbackText.Foreground = Look.Good;
+            }
+            catch (Exception ex)
+            {
+                seatFeedbackText.Text = ex.Message;
+                seatFeedbackText.Foreground = Look.Warn;
+            }
+            finally
+            {
+                seatStartBtn.IsEnabled = true;
+                RefreshCorePage();
+            }
+        };
+        seatPipBtn.Click += (_, _) =>
+        {
+            main.ToggleSeatPip();
+            RefreshCorePage();
+        };
+        seatBtns.Children.Add(seatEnableAdminBtn);
+        seatBtns.Children.Add(seatStartBtn);
+        seatBtns.Children.Add(seatPipBtn);
+        seatCard.Children.Add(seatBtns);
+        seatCard.Children.Add(seatFeedbackText);
+        seatCard.Children.Add(Note(L.T(
+            "Tier 1 controls background windows immediately on all Windows editions without admin or stealing your mouse. Tier 2 opens an isolated Windows Child Session (Seat 1) with its own cursor & keyboard on Pro/Enterprise/Education.",
+            "Tier 1 працює на будь-якій Windows одразу без прав адміна й не забирає мишу. Tier 2 відкриває ізольовану сесію Windows Child Session (Seat 1) зі своїм курсором і клавіатурою на Pro/Enterprise/Education.")));
+        pageCore.Children.Add(seatCard.Parent as UIElement);
+
         return pageCore;
     }
 
@@ -1240,6 +1345,31 @@ internal sealed partial class SettingsWindow
             : L.T($"Ready · Hotkey: {Desktop.SpatialCombo(main.Settings.SpatialHotkey).Name} · Acoustic: {(main.Settings.AcousticTriggersEnabled ? "ON" : "off")}",
                   $"Готово · Клавіша: {Desktop.SpatialCombo(main.Settings.SpatialHotkey).Name} · Акустика: {(main.Settings.AcousticTriggersEnabled ? "УВІМК." : "вимк.")}");
         spatialStatusText.Foreground = spOpen ? Look.Good : Look.Soft;
+
+        // Stark Multi-Seat status & buttons
+        var msMgr = main.MultiSeat;
+        var msOn = main.Settings.MultiSeatEnabled;
+        var msSup = msMgr?.ChildSessionsSupported == true;
+        var msEn = msMgr?.ChildSessionsEnabled == true;
+        var msConn = msMgr?.ChildSeatConnected == true;
+        var msPip = msMgr?.PipVisible == true;
+        seatEnableAdminBtn.Visibility = msSup && !msEn ? Visibility.Visible : Visibility.Collapsed;
+        seatStartBtn.Content = msConn ? L.T("Stop Seat 1", "Зупинити Seat 1") : L.T("Start Seat 1", "Запустити Seat 1");
+        seatStartBtn.IsEnabled = msOn && msSup && msEn;
+        seatStartBtn.BorderBrush = msConn ? Look.Warn : Look.Accent;
+        seatPipBtn.Content = msPip ? L.T("Hide PiP", "Сховати PiP") : L.T("Show PiP", "Показати PiP");
+        seatPipBtn.IsEnabled = msConn;
+        if (msMgr is not null)
+        {
+            var snap = msMgr.GetSnapshot();
+            seatStatusText.Text = MultiSeatProtocol.BuildStatusSummary(snap, L.IsUk);
+            seatStatusText.Foreground = msConn ? Look.Good : (msOn ? Look.Accent : Look.Soft);
+        }
+        else
+        {
+            seatStatusText.Text = L.T("Multi-Seat unavailable.", "Multi-Seat недоступний.");
+            seatStatusText.Foreground = Look.Soft;
+        }
 
         // Command Deck live telemetry
         var micTag = main.ContinuousActive ? L.T("MIC ACTIVE", "МІКР. АКТИВНИЙ")

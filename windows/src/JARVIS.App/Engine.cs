@@ -296,6 +296,8 @@ internal sealed class Engine
     private BgApprovalItem? activeBgApproval;
     /// <summary>Callback allowing <c>apptool browser</c> to drive the persistent off-screen WebView2 browser.</summary>
     public Func<string, string, CancellationToken, Task<string>>? BrowserHandler { get; set; }
+    /// <summary>Callback allowing <c>apptool seat</c> to drive Stark Multi-Seat Hybrid (background windows &amp; Seat 1).</summary>
+    public Func<string, string, CancellationToken, Task<(string Text, Glimpse? Picture)>>? SeatHandler { get; set; }
     /// <summary>Callbacks for Phase 2 meeting co-pilot, local visual timeline, screen translator, and live subtitles.</summary>
     public Func<string, string, CancellationToken, Task<string>>? MeetingHandler { get; set; }
     public Func<string, string, CancellationToken, Task<string>>? TimelineHandler { get; set; }
@@ -497,6 +499,14 @@ internal sealed class Engine
 
     /// <summary>Callback allowing <c>apptool clipboard</c> to access the local clipboard history ring.</summary>
     public Func<string, string, CancellationToken, Task<string>>? ClipboardHandler { get; set; }
+
+    private async Task<string> InvokeSeatToolAsync(string action, string args, CancellationToken ct, Action<Glimpse> onPicture)
+    {
+        if (SeatHandler is null) throw new Miss("Stark Multi-Seat is unavailable.");
+        var (resText, pic) = await SeatHandler(action, args, ct).ConfigureAwait(false);
+        if (pic is not null) onPicture(pic);
+        return resText;
+    }
 
     public KnowledgeStore Knowledge => knowledge;
     public WorkflowStore Workflows => workflows;
@@ -1667,8 +1677,8 @@ internal sealed class Engine
                 SteerActiveJob(text);
                 return;
             }
-            // Parallel Multi-Agent Engine: dispatch non-GUI tasks concurrently on background workers without queuing!
-            if (BackgroundTaskClassifier.CanRunInBackground(text) && BackgroundActiveCount < MaxBackgroundJobs)
+            // Parallel Multi-Agent Engine: dispatch non-GUI tasks (or Multi-Seat background GUI tasks) concurrently without queuing!
+            if (BackgroundTaskClassifier.CanRunInBackground(text, settings.MultiSeatEnabled) && BackgroundActiveCount < MaxBackgroundJobs)
             {
                 BeginBackground(text, fromAutomation);
                 return;
@@ -1958,6 +1968,7 @@ internal sealed class Engine
         int bgLookups = 0;
         int sentTextCount = 0;
         bool sentStatic = false;
+        Glimpse? pendingBgPic = null;
         MaybePrimeMentionedMcpServers(bg.Text);
         try
         {
@@ -1985,12 +1996,14 @@ internal sealed class Engine
                 var bgLedger = CombineLedgerWithMission(bg.Ledger, bg.Id);
 
                 var turn = Prompt.Turn(
-                    "Background Worker (headless — no desktop GUI; do NOT use click/point/drag/type/key/see/look; emit handoff_foreground \"summary\" if live GUI is needed)",
+                    settings.MultiSeatEnabled
+                        ? "Background Worker (parallel lane — use apptool seat for background windows or Seat 1 without stealing mouse/focus; do NOT use foreground click/point/drag/type/key/see/look; emit handoff_foreground \"summary\" if live foreground GUI is needed)"
+                        : "Background Worker (headless — no desktop GUI; do NOT use click/point/drag/type/key/see/look; emit handoff_foreground \"summary\" if live GUI is needed)",
                     Array.Empty<Target>(),
                     bg.Text,
                     Prompt.Recent(history),
                     text: textBuf,
-                    pictures: false,
+                    pictures: pendingBgPic is not null,
                     memory: settings.MemoryEnabled && !sentStatic ? memory.FactsForPrompt() : null,
                     now: DateTimeOffset.Now,
                     language: LanguagePromptHint(bg.Text),
@@ -2005,9 +2018,11 @@ internal sealed class Engine
                     taskLedger: bgLedger);
                 sentStatic = true;
                 sentTextCount = textBuf.Count;
+                var picToSend = pendingBgPic;
+                pendingBgPic = null;
 
                 bool again = false, ended = false;
-                await foreach (var line in worker.Lines(turn, null, token).WithCancellation(token).ConfigureAwait(false))
+                await foreach (var line in worker.Lines(turn, picToSend, token).WithCancellation(token).ConfigureAwait(false))
                 {
                     token.ThrowIfCancellationRequested();
                     var trimmed = line.Trim();
@@ -2161,6 +2176,7 @@ internal sealed class Engine
                             {
                                 var res = at.Domain switch
                                 {
+                                    "seat" => await InvokeSeatToolAsync(at.Action, at.Args, token, pic => pendingBgPic = pic).ConfigureAwait(false),
                                     "browser" => BrowserHandler is not null ? await BrowserHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Autonomous browser unavailable."),
                                     "meeting" => MeetingHandler is not null ? await MeetingHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Meeting co-pilot unavailable."),
                                     "timeline" => TimelineHandler is not null ? await TimelineHandler(at.Action, at.Args, token).ConfigureAwait(false) : throw new Miss("Local visual timeline unavailable."),
@@ -3228,6 +3244,7 @@ internal sealed class Engine
                                     "clipboard" => ClipboardHandler is not null ? await ClipboardHandler(at.Action, at.Args, token) : throw new Miss("Clipboard history is unavailable."),
                                     "workflow" => await HandleWorkflowToolAsync(j, at.Action, at.Args, token),
                                     "browser" => BrowserHandler is not null ? await BrowserHandler(at.Action, at.Args, token) : throw new Miss("Autonomous browser is unavailable."),
+                                    "seat" => await InvokeSeatToolAsync(at.Action, at.Args, token, pic => { j.Picture = j.PendingPicture = pic; j.Looks++; }),
                                     "meeting" => MeetingHandler is not null ? await MeetingHandler(at.Action, at.Args, token) : throw new Miss("Meeting co-pilot is unavailable."),
                                     "timeline" => TimelineHandler is not null ? await TimelineHandler(at.Action, at.Args, token) : throw new Miss("Local visual timeline is unavailable."),
                                     "translate" => TranslateHandler is not null ? await TranslateHandler(at.Action, at.Args, token) : throw new Miss("Screen translator is unavailable."),
@@ -3251,7 +3268,7 @@ internal sealed class Engine
                                 history.Add($"failed apptool {at.Domain} {at.Action}: {miss.Text}");
                                 j.Ledger.AddFailedApproach($"{at.Domain}.{at.Action}: {miss.Text}");
                             }
-                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis" or "knowledge" or "clipboard" or "browser" or "undo" or "meeting" or "timeline" or "translate" or "subtitles" or "system" or "automation"
+                            if (at.Domain is "video" or "3d" or "ai" or "web" or "audio" or "dev" or "files" or "jarvis" or "knowledge" or "clipboard" or "browser" or "seat" or "undo" or "meeting" or "timeline" or "translate" or "subtitles" or "system" or "automation"
                                 || (at.Domain == "workflow" && at.Action != "run")
                                 || (at.Domain == "game" && at.Action is "presets" or "game_info" or "sample_pixel" or "list_macros" or "save_macro" or "delete_macro")
                                 || (at.Domain == "draw" && at.Action is not ("ai_shape" or "ai_trace" or "ai_jsx" or "ai_export" or "paint_live"))
