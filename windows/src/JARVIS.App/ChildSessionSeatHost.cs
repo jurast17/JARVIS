@@ -163,8 +163,83 @@ internal sealed class ChildSessionSeatHost : IDisposable
     }
 
     /// <summary>
-    /// Triggers a one-time elevated UAC PowerShell helper to start TermService (if stopped) and enable
-    /// Windows Child Sessions via <c>WTSEnableChildSessions(true)</c>. Only call on explicit user button click.
+    /// Runs in an elevated self-invoked copy of <c>JARVIS.exe --enable-child-sessions &lt;resultFile&gt;</c>.
+    /// Configures TermService to demand-start, starts it, invokes native <c>WTSEnableChildSessions(true)</c>,
+    /// and writes a concise diagnostic line to <paramref name="resultPath"/>.
+    /// </summary>
+    public static int RunElevatedEnableSelf(string? resultPath)
+    {
+        static void WriteResult(string? path, string text)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            try { File.WriteAllText(path, text); } catch { }
+        }
+
+        try
+        {
+            RunSc("config TermService start= demand");
+            var startCode = RunSc("start TermService");
+            // 0 = started, 1056 = already running
+            if (startCode is not (0 or 1056))
+            {
+                WriteResult(resultPath, $"sc start TermService exited with code {startCode}.");
+            }
+
+            if (!WTSEnableChildSessions(true))
+            {
+                var err = Marshal.GetLastWin32Error();
+                var errMsg = new System.ComponentModel.Win32Exception(err).Message;
+                WriteResult(resultPath, $"WTSEnableChildSessions(true) failed (Win32 {err}: {errMsg}).");
+                return err != 0 ? err : 1;
+            }
+
+            var enabled = false;
+            var checkOk = WTSIsChildSessionsEnabled(out enabled);
+            if (!checkOk || !enabled)
+            {
+                var err = Marshal.GetLastWin32Error();
+                WriteResult(resultPath, $"WTSIsChildSessionsEnabled returned ok={checkOk}, enabled={enabled} (Win32 {err}).");
+                return 2;
+            }
+
+            WriteResult(resultPath, "OK");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            WriteResult(resultPath, ex.Message);
+            return 1;
+        }
+    }
+
+    private static int RunSc(string args)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = Path.Combine(Environment.SystemDirectory, "sc.exe"),
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = Process.Start(psi);
+            if (p is null) return -1;
+            p.WaitForExit(10000);
+            return p.HasExited ? p.ExitCode : -2;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// Triggers a one-time elevated UAC self-invocation (<c>JARVIS.exe --enable-child-sessions</c>)
+    /// to start TermService (if stopped) and enable Windows Child Sessions via native P/Invoke.
+    /// Zero PowerShell quoting issues. Only call on explicit user button click.
     /// </summary>
     public async Task<(bool Ok, string Message)> EnableChildSessionsElevatedAsync()
     {
@@ -173,21 +248,17 @@ internal sealed class ChildSessionSeatHost : IDisposable
                 "Windows Child Sessions require Windows Pro, Enterprise, or Education. Tier 1 background windows still work here.",
                 "Windows Child Sessions потребує Windows Pro, Enterprise або Education. Tier 1 фонові вікна вже працюють."));
 
-        const string script =
-            "$ErrorActionPreference='Stop';" +
-            "Set-Service -Name TermService -StartupType Manual -ErrorAction SilentlyContinue;" +
-            "$svc=Get-Service -Name TermService -ErrorAction SilentlyContinue;" +
-            "if($svc -and $svc.Status -ne 'Running'){Start-Service TermService};" +
-            "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class WtsCS { [DllImport(\"wtsapi32.dll\", SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool WTSEnableChildSessions([MarshalAs(UnmanagedType.Bool)] bool bEnable); }';" +
-            "$ok=[WtsCS]::WTSEnableChildSessions($true);" +
-            "if(-not $ok){throw \"WTSEnableChildSessions failed (Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))\"}";
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            return (false, L.T("Could not locate JARVIS executable path.", "Не вдалося визначити шлях до JARVIS.exe."));
 
+        var resultFile = Path.Combine(Path.GetTempPath(), $"jarvis-cs-{Guid.NewGuid():N}.txt");
         try
         {
             var psi = new ProcessStartInfo
             {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script}\"",
+                FileName = exePath,
+                Arguments = $"--enable-child-sessions \"{resultFile}\"",
                 UseShellExecute = true,
                 Verb = "runas",
                 WindowStyle = ProcessWindowStyle.Hidden,
@@ -196,11 +267,21 @@ internal sealed class ChildSessionSeatHost : IDisposable
             if (proc is null)
                 return (false, L.T("Could not launch elevated setup.", "Не вдалося запустити налаштування з правами адміністратора."));
             await proc.WaitForExitAsync().ConfigureAwait(false);
+
+            string detail = "";
+            if (File.Exists(resultFile))
+            {
+                try { detail = File.ReadAllText(resultFile).Trim(); } catch { }
+            }
+
             var enabled = IsChildSessionsEnabled;
             SetStatus(enabled ? "Child Sessions enabled" : $"Setup exited ({proc.ExitCode})");
-            return enabled
-                ? (true, L.T("Windows Child Sessions enabled! You can now start Seat 1.", "Windows Child Sessions увімкнено! Тепер можна запустити Seat 1."))
-                : (false, L.T($"Setup finished (code {proc.ExitCode}), but Child Sessions still report disabled.", $"Налаштування завершилось (код {proc.ExitCode}), але Child Sessions ще вимкнено."));
+            if (enabled)
+                return (true, L.T("Windows Child Sessions enabled! You can now start Seat 1.", "Windows Child Sessions увімкнено! Тепер можна запустити Seat 1."));
+
+            var suffix = string.IsNullOrWhiteSpace(detail) ? $"exit code {proc.ExitCode}" : detail;
+            AppLog.Info("seat enable admin", $"Failed ({proc.ExitCode}): {suffix}");
+            return (false, L.T($"Could not enable Child Sessions: {suffix}", $"Не вдалося увімкнути Child Sessions: {suffix}"));
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
@@ -210,6 +291,10 @@ internal sealed class ChildSessionSeatHost : IDisposable
         {
             Native.Log("seat enable admin", ex);
             return (false, ex.Message);
+        }
+        finally
+        {
+            try { if (File.Exists(resultFile)) File.Delete(resultFile); } catch { }
         }
     }
 
@@ -243,8 +328,11 @@ internal sealed class ChildSessionSeatHost : IDisposable
                     try
                     {
                         var candidate = new RdpClientAxHost(clsid) { Dock = Forms.DockStyle.Fill };
+                        ((System.ComponentModel.ISupportInitialize)candidate).BeginInit();
                         form.Controls.Add(candidate);
                         form.Controls.SetChildIndex(candidate, 0);
+                        form.CreateControl();
+                        ((System.ComponentModel.ISupportInitialize)candidate).EndInit();
                         candidate.CreateControl();
                         if (candidate.GetOcx() is not null)
                         {
@@ -284,6 +372,8 @@ internal sealed class ChildSessionSeatHost : IDisposable
                 SetComProperty(ocx, "ColorDepth", 32);
                 TrySetAdvancedProperty(ocx, "SmartSizing", true);
                 TrySetAdvancedProperty(ocx, "DisplayConnectionBar", false);
+                TrySetAdvancedProperty(ocx, "EnableCredSspSupport", true);
+                TrySetAdvancedProperty(ocx, "AuthenticationLevel", 0);
 
                 pipForm = form;
                 rdpHost = host;
@@ -651,14 +741,16 @@ internal sealed class ChildSessionSeatHost : IDisposable
 
     private static void TrySetAdvancedProperty(object ocx, string name, object value)
     {
-        try
+        foreach (var ifaceProp in new[] { "AdvancedSettings9", "AdvancedSettings7", "AdvancedSettings2" })
         {
-            var adv = ocx.GetType().InvokeMember("AdvancedSettings2", BindingFlags.GetProperty, null, ocx, Array.Empty<object>());
-            adv?.GetType().InvokeMember(name, BindingFlags.SetProperty, null, adv, new[] { value });
-        }
-        catch (Exception ex)
-        {
-            Native.Log($"seat adv.{name}", ex);
+            try
+            {
+                var adv = ocx.GetType().InvokeMember(ifaceProp, BindingFlags.GetProperty, null, ocx, Array.Empty<object>());
+                if (adv is null) continue;
+                adv.GetType().InvokeMember(name, BindingFlags.SetProperty, null, adv, new[] { value });
+                return;
+            }
+            catch { }
         }
     }
 

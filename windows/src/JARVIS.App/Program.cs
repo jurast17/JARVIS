@@ -17,6 +17,14 @@ internal static class Program
     [STAThread]
     public static int Main()
     {
+        var cliArgs = Environment.GetCommandLineArgs();
+        var csIdx = Array.FindIndex(cliArgs, a => string.Equals(a, "--enable-child-sessions", StringComparison.OrdinalIgnoreCase));
+        if (csIdx >= 0)
+        {
+            var resultPath = csIdx + 1 < cliArgs.Length ? cliArgs[csIdx + 1] : null;
+            return ChildSessionSeatHost.RunElevatedEnableSelf(resultPath);
+        }
+
         DataMigration.EnsureMigrated();
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
