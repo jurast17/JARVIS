@@ -25,6 +25,32 @@ internal static class Program
             return ChildSessionSeatHost.RunElevatedEnableSelf(resultPath);
         }
 
+        // Prevent Child Session / secondary RDP logons from spawning a duplicate headless JARVIS that locks install binaries.
+        const int SM_REMOTESESSION = 0x1000;
+        var isAutostart = cliArgs.Any(a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase));
+        var isRemoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
+        int currentSessionId;
+        using (var self = Process.GetCurrentProcess()) currentSessionId = self.SessionId;
+        var others = new List<(int Pid, int SessionId, string? ExePath)>();
+        foreach (var p in Process.GetProcessesByName("JARVIS"))
+        {
+            try
+            {
+                if (p.Id == Environment.ProcessId) continue;
+                string? exePath = null;
+                try { exePath = p.MainModule?.FileName; } catch (Exception) { }
+                others.Add((p.Id, p.SessionId, exePath));
+            }
+            catch (Exception) { }
+            finally { p.Dispose(); }
+        }
+        if (UpdateStage.ShouldSkipDuplicateSessionLaunch(
+            Environment.ProcessId, currentSessionId, Environment.ProcessPath, isAutostart, isRemoteSession, others))
+        {
+            AppLog.Info("start", $"skipped duplicate instance in session {currentSessionId} (another JARVIS session is active)");
+            return 0;
+        }
+
         DataMigration.EnsureMigrated();
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {

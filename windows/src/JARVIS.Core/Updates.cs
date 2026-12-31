@@ -198,6 +198,49 @@ public static class UpdateStage
     /// <summary>cmd.exe expands % even inside quotes, and a quote would end the argument: such folders are not updated in place.</summary>
     public static bool SafePath(string path) => path.Length > 0 && path.IndexOfAny(['"', '%', '\r', '\n']) < 0;
 
+    /// <summary>Prefers the newly staged helper script so Update.cmd fixes take effect immediately on upgrade.</summary>
+    public static string ResolveHelperSource(string staging, string target)
+    {
+        var staged = Path.Combine(staging, Helper);
+        return File.Exists(staged) ? staged : Path.Combine(target, Helper);
+    }
+
+    /// <summary>
+    /// Detects duplicate JARVIS launches across Windows sessions (for example, HKCU Run firing --autostart
+    /// inside a Stark Multi-Seat Child Session while the owner's primary session is already running).
+    /// </summary>
+    public static bool ShouldSkipDuplicateSessionLaunch(
+        int currentPid,
+        int currentSessionId,
+        string? currentExePath,
+        bool isAutostart,
+        bool isRemoteSession,
+        IReadOnlyList<(int Pid, int SessionId, string? ExePath)> others)
+    {
+        var normalizedCurrent = NormalizePathSafe(currentExePath);
+        foreach (var other in others)
+        {
+            if (other.Pid == currentPid || other.SessionId == currentSessionId)
+                continue;
+
+            var normalizedOther = NormalizePathSafe(other.ExePath);
+            var samePath = normalizedCurrent is not null
+                && normalizedOther is not null
+                && string.Equals(normalizedCurrent, normalizedOther, StringComparison.OrdinalIgnoreCase);
+
+            if (samePath || isAutostart || isRemoteSession)
+                return true;
+        }
+        return false;
+    }
+
+    private static string? NormalizePathSafe(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try { return Path.GetFullPath(path); }
+        catch (Exception) { return path.Trim(); }
+    }
+
     /// <summary>
     /// Arguments for cmd.exe: /s strips the outer quotes and runs the rest as written. A trailing backslash is dropped,
     /// because "C:\x\" would quote the closing quote for robocopy.

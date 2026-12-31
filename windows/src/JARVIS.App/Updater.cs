@@ -121,14 +121,15 @@ internal sealed class Updater : IDisposable
         {
             var asset = Updates.AssetFor(release, RuntimeInformation.ProcessArchitecture) ?? throw new InvalidOperationException("No download for this processor.");
             var target = AppContext.BaseDirectory.TrimEnd('\\', '/');
-            var source = Path.Combine(target, UpdateStage.Helper);
-            if (!File.Exists(source)) throw new FileNotFoundException("Update.cmd is missing next to JARVIS.exe.");
             if (!UpdateStage.SafePath(target) || !UpdateStage.SafePath(Folder)) throw new InvalidOperationException("This folder cannot be updated in place.");
             Probe(target);
             var staging = await UpdateStage.StageAsync(asset, Folder);
+            var source = UpdateStage.ResolveHelperSource(staging, target);
+            if (!File.Exists(source)) throw new FileNotFoundException("Update.cmd is missing in both staging and app folder.");
             // The helper runs from the update folder, because it overwrites the app folder.
             var helper = Path.Combine(Folder, UpdateStage.Helper);
             File.Copy(source, helper, true);
+            TerminateOtherSessionInstances(target);
             var args = UpdateStage.HelperArguments(helper, Environment.ProcessId, staging, target);
             AppLog.Info("update", $"{Current} to {release.Tag}: starting the swap");
             Process.Start(new ProcessStartInfo("cmd.exe", args) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Folder });
@@ -139,6 +140,40 @@ internal sealed class Updater : IDisposable
             Log("update", e);
             Working = false; Changed?.Invoke();
             Apps.Shell(release.Page.StartsWith("https://github.com/" + Updates.Repository + "/", StringComparison.Ordinal) ? release.Page : Updates.ReleasesPage);
+        }
+    }
+
+    /// <summary>Terminates stray JARVIS instances in other Windows sessions (e.g. Child Session Seat 1) so files are not locked during the swap.</summary>
+    private static void TerminateOtherSessionInstances(string targetDir)
+    {
+        int currentSessionId;
+        using (var self = Process.GetCurrentProcess()) currentSessionId = self.SessionId;
+        var expectedExe = Path.GetFullPath(Path.Combine(targetDir, UpdateStage.Exe));
+
+        foreach (var p in Process.GetProcessesByName("JARVIS"))
+        {
+            try
+            {
+                if (p.Id == Environment.ProcessId) continue;
+                string? exePath = null;
+                try { exePath = p.MainModule?.FileName; } catch (Exception) { }
+                var sameInstall = exePath is not null
+                    && string.Equals(Path.GetFullPath(exePath), expectedExe, StringComparison.OrdinalIgnoreCase);
+                var otherSessionUnknownPath = exePath is null && p.SessionId != currentSessionId;
+                if (!sameInstall && !otherSessionUnknownPath) continue;
+
+                AppLog.Info("update", $"terminating stray JARVIS pid={p.Id} session={p.SessionId} before swap");
+                p.Kill(entireProcessTree: false);
+                p.WaitForExit(3000);
+            }
+            catch (Exception e)
+            {
+                AppLog.Info("update", $"could not terminate stray JARVIS pid={p.Id}: {e.Message}");
+            }
+            finally
+            {
+                p.Dispose();
+            }
         }
     }
 

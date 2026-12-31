@@ -129,4 +129,54 @@ public class UpdateTests
         Assert.False(File.Exists(Path.Combine(folder, "JARVIS-win-x64.zip")));
         Directory.Delete(folder, true);
     }
+
+    [Fact]
+    public void ResolveHelperSourcePrefersStagingThenTarget()
+    {
+        var root = Temp();
+        try
+        {
+            var staging = Path.Combine(root, "staging");
+            var target = Path.Combine(root, "target");
+            Directory.CreateDirectory(staging);
+            Directory.CreateDirectory(target);
+            var targetHelper = Path.Combine(target, UpdateStage.Helper);
+            var stagedHelper = Path.Combine(staging, UpdateStage.Helper);
+            File.WriteAllText(targetHelper, "old");
+
+            Assert.Equal(targetHelper, UpdateStage.ResolveHelperSource(staging, target));
+
+            File.WriteAllText(stagedHelper, "new");
+            Assert.Equal(stagedHelper, UpdateStage.ResolveHelperSource(staging, target));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void ShouldSkipDuplicateSessionLaunchHandlesCrossSessionAndStandalone()
+    {
+        const string exe = @"C:\Users\Test\AppData\Local\Programs\JARVIS\JARVIS.exe";
+
+        // No other instances: always allow (including standalone RDP session).
+        Assert.False(UpdateStage.ShouldSkipDuplicateSessionLaunch(100, 2, exe, isAutostart: false, isRemoteSession: true, []));
+        Assert.False(UpdateStage.ShouldSkipDuplicateSessionLaunch(100, 2, exe, isAutostart: true, isRemoteSession: true, []));
+
+        // Same-session self entry is ignored.
+        Assert.False(UpdateStage.ShouldSkipDuplicateSessionLaunch(100, 1, exe, isAutostart: true, isRemoteSession: false, [(100, 1, exe)]));
+
+        // Child Session --autostart while primary Session 1 runs (even if MainModule path is unreadable).
+        Assert.True(UpdateStage.ShouldSkipDuplicateSessionLaunch(200, 2, exe, isAutostart: true, isRemoteSession: false, [(100, 1, null)]));
+
+        // Same install path running in another session.
+        Assert.True(UpdateStage.ShouldSkipDuplicateSessionLaunch(200, 2, exe, isAutostart: false, isRemoteSession: false, [(100, 1, exe.ToUpperInvariant())]));
+
+        // Remote session while another session runs JARVIS.exe (path unreadable).
+        Assert.True(UpdateStage.ShouldSkipDuplicateSessionLaunch(200, 2, exe, isAutostart: false, isRemoteSession: true, [(100, 1, null)]));
+
+        // Different path, non-autostart, non-remote session: allow.
+        Assert.False(UpdateStage.ShouldSkipDuplicateSessionLaunch(200, 2, exe, isAutostart: false, isRemoteSession: false, [(100, 1, @"D:\Other\JARVIS.exe")]));
+    }
 }
