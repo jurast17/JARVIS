@@ -111,4 +111,36 @@ public class Phase44LocalVoiceTests
         Assert.Equal("uk_UA-ukrainian_tts-medium.int8.onnx",
             SpeechModels.AuxiliaryEntry(SpeechModels.PiperUk, "vits-piper-uk_UA-ukrainian_tts-medium-int8/uk_UA-ukrainian_tts-medium.int8.onnx"));
     }
+
+    [Fact]
+    public void CombineAsciiNativePathPreservesLowercaseExtensionForNonAsciiFolders()
+    {
+        // Pure ASCII path bypasses resolver completely.
+        Assert.Equal(@"C:\JARVIS\models\unicode_indexer.bin",
+            LocalVoiceProtocol.CombineAsciiNativePath(
+                @"C:\JARVIS\models\unicode_indexer.bin",
+                _ => throw new InvalidOperationException("should not resolve ASCII path")));
+
+        // Non-ASCII user folder shortens ONLY the non-ASCII prefix and preserves lowercase tail (.bin).
+        string? capturedPrefix = null;
+        var resolved = LocalVoiceProtocol.CombineAsciiNativePath(
+            @"C:\Users\Юра\AppData\Local\JARVIS\models\tts\supertonic-3\unicode_indexer.bin",
+            p =>
+            {
+                capturedPrefix = p;
+                return @"C:\Users\6EDA~1";
+            });
+        Assert.Equal(@"C:\Users\Юра", capturedPrefix);
+        Assert.Equal(@"C:\Users\6EDA~1\AppData\Local\JARVIS\models\tts\supertonic-3\unicode_indexer.bin", resolved);
+
+        // Non-ASCII filename falls back to full short path with lowercased final extension.
+        var fileNonAscii = LocalVoiceProtocol.CombineAsciiNativePath(
+            @"C:\Users\Юра\голос.wav",
+            _ => @"C:\Users\6EDA~1\F0A1~1.WAV");
+        Assert.Equal(@"C:\Users\6EDA~1\F0A1~1.wav", fileNonAscii);
+
+        // Resolver returning null falls back safely to original path.
+        const string orig = @"C:\Users\Юра\AppData\Local\JARVIS\models\tts\supertonic-3\unicode_indexer.bin";
+        Assert.Equal(orig, LocalVoiceProtocol.CombineAsciiNativePath(orig, _ => null));
+    }
 }

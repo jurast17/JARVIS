@@ -63,12 +63,15 @@ internal static class Recognizers
     private static extern int GetShortPathNameW(string lpszLongPath, StringBuilder lpszShortPath, int cchBuffer);
 
     /// <summary>
-    /// Converts paths containing non-ASCII characters (e.g. Cyrillic Windows user folders) to their 8.3 ASCII short path
-    /// so native C/C++ libraries like sherpa-onnx and whisper.cpp can open model files reliably.
+    /// Converts only the non-ASCII portion of paths (e.g. Cyrillic Windows user folders) to 8.3 ASCII short paths
+    /// while preserving original lowercase extensions so native C/C++ libraries like sherpa-onnx (which checks
+    /// <c>.bin</c> case-sensitively) and whisper.cpp open model files reliably.
     /// </summary>
-    public static string NativePath(string path)
+    public static string NativePath(string path) =>
+        LocalVoiceProtocol.CombineAsciiNativePath(path, GetShortPathRaw);
+
+    private static string? GetShortPathRaw(string path)
     {
-        if (string.IsNullOrEmpty(path) || path.All(c => c <= 127)) return path;
         try
         {
             var sb = new StringBuilder(1024);
@@ -81,7 +84,7 @@ internal static class Recognizers
             }
         }
         catch { }
-        return path;
+        return null;
     }
 }
 

@@ -299,14 +299,41 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 ui.BeginInvoke(() => Engine?.SetSpeaking(speaking));
             };
             // Pre-warm active local neural TTS engine shortly after boot so turn 1 has 0 ms cold-load stall.
-            if (Settings.TtsMode is LocalVoiceProtocol.ModeSupertonic or LocalVoiceProtocol.ModePocket or LocalVoiceProtocol.ModeKokoro or LocalVoiceProtocol.ModePiper
+            // Guard against native C++ aborts (e.g. exit(-1) in sherpa-onnx) locking the user out of startup.
+            var prewarmLockPath = Path.Combine(Settings.LocalFolder, "tts-prewarm.lock");
+            var prewarmMode = LocalVoiceProtocol.NormalizeTtsMode(Settings.TtsMode);
+            var crashedEngine = "";
+            try
+            {
+                if (File.Exists(prewarmLockPath))
+                    crashedEngine = File.ReadAllText(prewarmLockPath).Trim();
+            }
+            catch { }
+            if (crashedEngine.Length > 0 && string.Equals(crashedEngine, prewarmMode, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(prewarmLockPath); } catch { }
+                AppLog.Info("voice", $"previous startup aborted while loading '{prewarmMode}'; falling back to cloud TTS");
+                Settings.TtsMode = LocalVoiceProtocol.ModeCloud;
+                voiceOut.Mode = LocalVoiceProtocol.ModeCloud;
+                try { Settings.Save(); } catch { }
+            }
+            else if (prewarmMode is LocalVoiceProtocol.ModeSupertonic or LocalVoiceProtocol.ModePocket or LocalVoiceProtocol.ModeKokoro or LocalVoiceProtocol.ModePiper
                 || Settings.KokoroEnabled)
             {
                 var preWarmVoice = voiceOut;
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(1500).ConfigureAwait(false);
-                    await preWarmVoice.PreWarmAsync().ConfigureAwait(false);
+                    try
+                    {
+                        Directory.CreateDirectory(Settings.LocalFolder);
+                        File.WriteAllText(prewarmLockPath, prewarmMode);
+                        await preWarmVoice.PreWarmAsync().ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(prewarmLockPath)) File.Delete(prewarmLockPath); } catch { }
+                    }
                 });
             }
         });

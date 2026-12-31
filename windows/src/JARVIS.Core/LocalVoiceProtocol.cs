@@ -94,4 +94,74 @@ public static class LocalVoiceProtocol
         sb.Append(packs.Count > 0 ? string.Join(", ", packs) : (uk ? "немає" : "none"));
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Converts only the deepest non-ASCII path prefix to its 8.3 ASCII short path while preserving
+    /// the original casing of the ASCII tail (so case-sensitive native loaders like sherpa-onnx's
+    /// SupertonicUnicodeProcessor still see lowercase <c>.bin</c> instead of <c>.BIN</c>).
+    /// When the filename itself contains non-ASCII characters, the final extension is lowercased.
+    /// </summary>
+    public static string CombineAsciiNativePath(string originalPath, Func<string, string?> shortPathResolver)
+    {
+        if (string.IsNullOrEmpty(originalPath) || IsAllAscii(originalPath))
+            return originalPath;
+
+        ArgumentNullException.ThrowIfNull(shortPathResolver);
+
+        int lastNonAscii = -1;
+        for (int i = originalPath.Length - 1; i >= 0; i--)
+        {
+            if (originalPath[i] > 127)
+            {
+                lastNonAscii = i;
+                break;
+            }
+        }
+        if (lastNonAscii < 0)
+            return originalPath;
+
+        int sepIdx = -1;
+        for (int i = lastNonAscii + 1; i < originalPath.Length; i++)
+        {
+            if (originalPath[i] is '\\' or '/')
+            {
+                sepIdx = i;
+                break;
+            }
+        }
+
+        if (sepIdx > lastNonAscii && sepIdx + 1 < originalPath.Length)
+        {
+            var nonAsciiPrefix = originalPath[..sepIdx];
+            var tail = originalPath[(sepIdx + 1)..];
+            var shortPrefix = shortPathResolver(nonAsciiPrefix);
+            if (!string.IsNullOrEmpty(shortPrefix) && IsAllAscii(shortPrefix))
+            {
+                var sep = originalPath[sepIdx];
+                return shortPrefix.TrimEnd('\\', '/') + sep + tail;
+            }
+        }
+
+        var shortFull = shortPathResolver(originalPath);
+        if (!string.IsNullOrEmpty(shortFull) && IsAllAscii(shortFull))
+            return LowercaseFinalExtension(shortFull);
+
+        return originalPath;
+    }
+
+    private static bool IsAllAscii(string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+            if (s[i] > 127) return false;
+        return true;
+    }
+
+    private static string LowercaseFinalExtension(string path)
+    {
+        var lastSep = Math.Max(path.LastIndexOf('\\'), path.LastIndexOf('/'));
+        var lastDot = path.LastIndexOf('.');
+        if (lastDot <= lastSep || lastDot >= path.Length - 1)
+            return path;
+        return path[..lastDot] + path[lastDot..].ToLowerInvariant();
+    }
 }
