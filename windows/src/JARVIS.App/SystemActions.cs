@@ -74,6 +74,21 @@ internal static class SystemActions
         var uk = string.Equals(language, "uk", StringComparison.OrdinalIgnoreCase);
         switch (command)
         {
+            case "time":
+            {
+                var now = DateTime.Now;
+                return uk ? $"Зараз {now:HH:mm}." : $"It's {now:h:mm tt}.";
+            }
+            case "date":
+            {
+                var now = DateTime.Now;
+                if (uk)
+                {
+                    var cult = new System.Globalization.CultureInfo("uk-UA");
+                    return $"Сьогодні {now.ToString("dddd, d MMMM yyyy", cult)}.";
+                }
+                return $"Today is {now:dddd, MMMM d, yyyy}.";
+            }
             case "media info":
                 return GetMediaInfo(uk);
             case "media play":

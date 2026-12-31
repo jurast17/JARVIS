@@ -32,8 +32,18 @@ internal sealed class Settings
     [JsonPropertyName("voiceMode")] public string VoiceMode { get; set; } = "toggle";
     /// <summary>"auto" (default: look at screen first to reduce hallucinations), "on" (only when AI asks), or "off".</summary>
     [JsonPropertyName("pictures")] public string Pictures { get; set; } = "auto";
-    /// <summary>"cloud" (default: Edge Neural TTS), "kokoro" (offline Kokoro-82M), "piper" (offline neural VITS), "windows" (built-in offline), or "off".</summary>
+    /// <summary>"cloud" (default: Edge Neural TTS), "supertonic" (EN+UA), "pocket" (local voice clone), "kokoro" (offline Kokoro-82M), "piper" (offline neural VITS), "elevenlabs", "windows" (built-in offline), or "off".</summary>
     [JsonPropertyName("ttsMode")] public string TtsMode { get; set; } = "cloud";
+    /// <summary>Supertonic 3 speaker ID (0..9, default 6 = M2 Butler).</summary>
+    [JsonPropertyName("supertonicVoice")] public int SupertonicVoice { get; set; } = LocalVoiceProtocol.DefaultSupertonicVoice;
+    /// <summary>Supertonic 3 diffusion steps (2..8, default 5 = balanced quality/speed).</summary>
+    [JsonPropertyName("supertonicSteps")] public int SupertonicSteps { get; set; } = LocalVoiceProtocol.DefaultSupertonicSteps;
+    /// <summary>Local neural TTS speech speed multiplier (0.75..1.50, default 1.0).</summary>
+    [JsonPropertyName("speechSpeed")] public float SpeechSpeed { get; set; } = LocalVoiceProtocol.DefaultSpeechSpeed;
+    /// <summary>Optional custom WAV reference clip path for Kyutai Pocket TTS zero-shot local voice cloning.</summary>
+    [JsonPropertyName("pocketRefWav")] public string? PocketRefWav { get; set; }
+    /// <summary>True: apply local GTCRN neural speech denoising (535 KB ONNX) before STT transcription.</summary>
+    [JsonPropertyName("micDenoise")] public bool MicDenoiseEnabled { get; set; } = false;
     /// <summary>Cloud neural voice ID for Edge TTS (English).</summary>
     [JsonPropertyName("ttsVoice")] public string TtsVoice { get; set; } = EdgeTts.DefaultVoice;
     /// <summary>Cloud neural voice ID for Edge TTS (Ukrainian).</summary>
@@ -212,12 +222,15 @@ internal sealed class Settings
                 if (s.WidgetX == -1 && s.WidgetY == -1) { s.WidgetX = double.NaN; s.WidgetY = double.NaN; }
                 s.RemoteWebPort = Math.Clamp(s.RemoteWebPort, 1024, 65535);
                 if (s.Engine is not ("parakeet-v3" or "parakeet" or "whisper")) s.Engine = "parakeet-v3";
-                if (s.Speech is not ("base.en" or "small.en" or "base" or "small")) s.Speech = "base";
+                if (s.Speech is not ("base.en" or "small.en" or "base" or "small" or "large-v3-turbo")) s.Speech = "base";
                 if (s.Language is not ("auto" or "en" or "uk")) s.Language = "auto";
                 if (s.UiLanguage is not ("en" or "uk")) s.UiLanguage = "en";
                 if (s.VoiceMode is not ("toggle" or "hold")) s.VoiceMode = "toggle";
                 if (s.Pictures is not ("auto" or "on" or "off")) s.Pictures = "auto";
-                if (s.TtsMode is not ("cloud" or "kokoro" or "piper" or "windows" or "elevenlabs" or "off")) s.TtsMode = "cloud";
+                s.TtsMode = LocalVoiceProtocol.NormalizeTtsMode(s.TtsMode);
+                s.SupertonicVoice = LocalVoiceProtocol.NormalizeSupertonicVoice(s.SupertonicVoice);
+                s.SupertonicSteps = LocalVoiceProtocol.NormalizeSupertonicSteps(s.SupertonicSteps);
+                s.SpeechSpeed = LocalVoiceProtocol.NormalizeSpeechSpeed(s.SpeechSpeed);
                 if (string.IsNullOrWhiteSpace(s.ElevenLabsModel)) s.ElevenLabsModel = ElevenLabsTts.DefaultModel;
                 if (string.IsNullOrWhiteSpace(s.ElevenLabsVoiceId)) s.ElevenLabsVoiceId = ElevenLabsTts.DefaultVoiceId;
                 if (string.IsNullOrWhiteSpace(s.ElevenLabsVoiceName)) s.ElevenLabsVoiceName = ElevenLabsTts.DefaultVoiceName;

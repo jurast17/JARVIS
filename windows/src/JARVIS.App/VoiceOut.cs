@@ -1,5 +1,6 @@
 using System.IO;
 using System.Runtime.InteropServices;
+using JARVIS.Core;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using Windows.Media.SpeechSynthesis;
@@ -32,6 +33,9 @@ internal sealed class VoiceOut : IDisposable
     private readonly CancellationTokenSource disposeCts = new();
     private readonly PiperTts piper = new();
     private CancellationTokenSource? activeCts;
+    private CancellationTokenSource? prefetchCts;
+    private string? prefetchedText;
+    private Task<(float[] Samples, int SampleRate, string Tag)?>? prefetchedTask;
     private Task? workerTask;
 #pragma warning disable CS0618 // WasapiOut is stable and lets WASAPI resample cleanly to the endpoint mix format.
     private WasapiOut? player;
@@ -45,11 +49,18 @@ internal sealed class VoiceOut : IDisposable
     public string LanguageMode { get; set; } = "auto";
     public bool KokoroEnabled { get; set; }
     public string KokoroVoice { get; set; } = PiperTts.DefaultKokoroVoice;
+    public int SupertonicVoice { get; set; } = LocalVoiceProtocol.DefaultSupertonicVoice;
+    public int SupertonicSteps { get; set; } = LocalVoiceProtocol.DefaultSupertonicSteps;
+    public float SpeechSpeed { get; set; } = LocalVoiceProtocol.DefaultSpeechSpeed;
+    public string? PocketRefWavPath { get; set; }
     public Func<string?>? ElevenLabsKeyProvider { get; set; }
     public string ElevenLabsVoiceId { get; set; } = ElevenLabsTts.DefaultVoiceId;
     public string ElevenLabsModel { get; set; } = ElevenLabsTts.DefaultModel;
 
     public bool IsSpeaking { get { lock (gate) return speaking; } }
+
+    /// <summary>Pre-warms the active local neural TTS engine in the background so turn 1 has 0 ms cold-load stall.</summary>
+    public Task PreWarmAsync() => piper.PreWarmAsync(Mode, KokoroEnabled);
 
     public void Speak(string text)
     {
@@ -112,6 +123,7 @@ internal sealed class VoiceOut : IDisposable
         WasapiOut? activePlayer;
 #pragma warning restore CS0618
         CancellationTokenSource? toCancel;
+        CancellationTokenSource? toCancelPrefetch;
 
         lock (gate)
         {
@@ -120,13 +132,18 @@ internal sealed class VoiceOut : IDisposable
             recentClauses.Clear();
             toCancel = activeCts;
             activeCts = null;
+            toCancelPrefetch = prefetchCts;
+            prefetchCts = null;
+            prefetchedText = null;
+            prefetchedTask = null;
             activePlayer = player;
             player = null;
             speaking = false;
         }
 
-        // Abort native Kokoro/Piper callback immediately without disposing or reloading the ONNX model.
+        // Abort native local TTS callback immediately without disposing or reloading the ONNX model.
         piper.CancelActive();
+        try { toCancelPrefetch?.Cancel(); } catch { }
         try { toCancel?.Cancel(); } catch { }
         try { activePlayer?.Stop(); } catch { }
         AudioMeter.ResetVoice();
@@ -159,20 +176,32 @@ internal sealed class VoiceOut : IDisposable
             catch (Exception e) { Native.Log("voice bytes elevenlabs", e); }
         }
 
+        if (Mode == LocalVoiceProtocol.ModeSupertonic && PiperTts.SupertonicInstalled)
+        {
+            var wav = await Task.Run(() => piper.SynthesizeWav(BuildLocalRequest(clean, LocalVoiceProtocol.ModeSupertonic, wantsUk), ct), ct).ConfigureAwait(false);
+            if (wav is { Length: > 0 }) return wav;
+        }
+
+        if (Mode == LocalVoiceProtocol.ModePocket && !wantsUk && PiperTts.PocketInstalled)
+        {
+            var wav = await Task.Run(() => piper.SynthesizeWav(BuildLocalRequest(clean, LocalVoiceProtocol.ModePocket, false), ct), ct).ConfigureAwait(false);
+            if (wav is { Length: > 0 }) return wav;
+        }
+
         var useKokoroFirst = !wantsUk && PiperTts.KokoroInstalled && (Mode == "kokoro" || KokoroEnabled);
         if (useKokoroFirst)
         {
-            var wav = await Task.Run(() => piper.SynthesizeWav(clean, ukrainian: false, preferKokoro: true, kokoroVoice: KokoroVoice, token: ct), ct).ConfigureAwait(false);
+            var wav = await Task.Run(() => piper.SynthesizeWav(BuildLocalRequest(clean, LocalVoiceProtocol.ModeKokoro, false), ct), ct).ConfigureAwait(false);
             if (wav is { Length: > 0 }) return wav;
         }
 
         if (Mode == "piper")
         {
-            var wav = await Task.Run(() => piper.SynthesizeWav(clean, wantsUk, preferKokoro: KokoroEnabled, kokoroVoice: KokoroVoice, token: ct), ct).ConfigureAwait(false);
+            var wav = await Task.Run(() => piper.SynthesizeWav(BuildLocalRequest(clean, LocalVoiceProtocol.ModePiper, wantsUk), ct), ct).ConfigureAwait(false);
             if (wav is { Length: > 0 }) return wav;
         }
 
-        if (Mode is "cloud" or "kokoro")
+        if (Mode is "cloud" or "kokoro" or "supertonic" or "pocket")
         {
             try
             {
@@ -185,7 +214,10 @@ internal sealed class VoiceOut : IDisposable
 
         if (PiperTts.AnyInstalled)
         {
-            var wav = await Task.Run(() => piper.SynthesizeWav(clean, wantsUk, preferKokoro: KokoroEnabled, kokoroVoice: KokoroVoice, token: ct), ct).ConfigureAwait(false);
+            var fbEngine = PiperTts.SupertonicInstalled ? LocalVoiceProtocol.ModeSupertonic
+                : (!wantsUk && PiperTts.KokoroInstalled) ? LocalVoiceProtocol.ModeKokoro
+                : LocalVoiceProtocol.ModePiper;
+            var wav = await Task.Run(() => piper.SynthesizeWav(BuildLocalRequest(clean, fbEngine, wantsUk), ct), ct).ConfigureAwait(false);
             if (wav is { Length: > 0 }) return wav;
         }
 
@@ -283,13 +315,68 @@ internal sealed class VoiceOut : IDisposable
                 }
             }
 
-            // Fast local streaming Kokoro-82M INT8 path for English when enabled (Cyrillic routes to UK Edge/Piper).
+            // Double-buffered lookahead: if this exact clause was pre-synthesized while the prior clause played, play instantly!
+            Task<(float[] Samples, int SampleRate, string Tag)?>? readyPrefetch = null;
+            lock (gate)
+            {
+                if (prefetchedTask is not null && string.Equals(prefetchedText, clean, StringComparison.Ordinal))
+                {
+                    readyPrefetch = prefetchedTask;
+                    prefetchedTask = null;
+                    prefetchedText = null;
+                    prefetchCts = null;
+                }
+            }
+            if (readyPrefetch is not null)
+            {
+                var pre = await readyPrefetch.ConfigureAwait(false);
+                if (pre is { Samples.Length: > 0, SampleRate: > 0 })
+                {
+                    started = true;
+                    AppLog.Info("voice", $"started mode={pre.Value.Tag} prefetched=true");
+                    SpeechStarted?.Invoke(clean);
+                    SetSpeaking(true);
+                    TriggerPrefetchNextClause();
+                    await PlayFloatPcmAsync(pre.Value.Samples, pre.Value.SampleRate, token).ConfigureAwait(false);
+                    AppLog.Info("voice", "finished");
+                    await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // Supertonic 3 INT8 (fast local flow-matching EN + UK in one model).
+            if (Mode == LocalVoiceProtocol.ModeSupertonic && PiperTts.SupertonicInstalled)
+            {
+                var streamedSup = await TrySpeakStreamingLocalAsync(
+                    clean, LocalVoiceProtocol.ModeSupertonic, wantsUk, () => started = true, token).ConfigureAwait(false);
+                if (streamedSup)
+                {
+                    AppLog.Info("voice", "finished");
+                    await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // Kyutai Pocket TTS INT8 (local CPU zero-shot voice cloning for English; UK routes to Supertonic/Edge/Piper).
+            if (Mode == LocalVoiceProtocol.ModePocket && !wantsUk && PiperTts.PocketInstalled)
+            {
+                var streamedPocket = await TrySpeakStreamingLocalAsync(
+                    clean, LocalVoiceProtocol.ModePocket, false, () => started = true, token).ConfigureAwait(false);
+                if (streamedPocket)
+                {
+                    AppLog.Info("voice", "finished");
+                    await DelayPostSpeechTailIfQueueEmptyAsync(token).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // Fast local streaming Kokoro-82M INT8 path for English when enabled (Cyrillic routes to Supertonic/UK Edge/Piper).
             var wantsKokoroStream = !wantsUk && PiperTts.KokoroInstalled
                                     && (Mode == "kokoro" || (KokoroEnabled && Mode is "cloud" or "piper"));
             if (wantsKokoroStream)
             {
                 var streamedKokoro = await TrySpeakStreamingLocalAsync(
-                    clean, ukrainian: false, preferKokoro: true, () => started = true, token).ConfigureAwait(false);
+                    clean, LocalVoiceProtocol.ModeKokoro, false, () => started = true, token).ConfigureAwait(false);
                 if (streamedKokoro)
                 {
                     AppLog.Info("voice", "finished");
@@ -298,11 +385,14 @@ internal sealed class VoiceOut : IDisposable
                 }
             }
 
-            // Local streaming Piper VITS path (EN or Ukrainian).
-            if (Mode == "piper" || (Mode == "kokoro" && wantsUk && PiperTts.UkInstalled))
+            // Local streaming Piper VITS path (EN or upgraded UK Medium INT8).
+            if (Mode == "piper" || (Mode is "kokoro" or "pocket" && wantsUk && (PiperTts.SupertonicInstalled || PiperTts.UkInstalled)))
             {
+                var ukEngine = wantsUk && PiperTts.SupertonicInstalled
+                    ? LocalVoiceProtocol.ModeSupertonic
+                    : LocalVoiceProtocol.ModePiper;
                 var streamedLocal = await TrySpeakStreamingLocalAsync(
-                    clean, wantsUk, preferKokoro: KokoroEnabled, () => started = true, token).ConfigureAwait(false);
+                    clean, ukEngine, wantsUk, () => started = true, token).ConfigureAwait(false);
                 if (streamedLocal)
                 {
                     AppLog.Info("voice", "finished");
@@ -311,7 +401,7 @@ internal sealed class VoiceOut : IDisposable
                 }
             }
 
-            if (Mode is "cloud" or "kokoro" or "elevenlabs")
+            if (Mode is "cloud" or "kokoro" or "supertonic" or "pocket" or "elevenlabs")
             {
                 var streamed = await TrySpeakStreamingCloudAsync(clean, pickedVoice, () => started = true, token).ConfigureAwait(false);
                 if (streamed)
@@ -325,7 +415,7 @@ internal sealed class VoiceOut : IDisposable
             byte[]? audio = null;
             bool isMp3 = false;
 
-            if (Mode is "cloud" or "kokoro" or "elevenlabs")
+            if (Mode is "cloud" or "kokoro" or "supertonic" or "pocket" or "elevenlabs")
             {
                 try
                 {
@@ -339,11 +429,14 @@ internal sealed class VoiceOut : IDisposable
                 }
             }
 
-            // Offline neural Kokoro / Piper streaming fallback before Windows OneCore when cloud TTS is unavailable.
+            // Offline neural fallback before Windows OneCore when cloud TTS is unavailable.
             if ((audio is null || audio.Length == 0) && Mode == "cloud" && PiperTts.AnyInstalled)
             {
+                var fbEngine = PiperTts.SupertonicInstalled ? LocalVoiceProtocol.ModeSupertonic
+                    : (!wantsUk && (KokoroEnabled || PiperTts.KokoroInstalled)) ? LocalVoiceProtocol.ModeKokoro
+                    : LocalVoiceProtocol.ModePiper;
                 var streamedOffline = await TrySpeakStreamingLocalAsync(
-                    clean, wantsUk, preferKokoro: KokoroEnabled || PiperTts.KokoroInstalled, () => started = true, token).ConfigureAwait(false);
+                    clean, fbEngine, wantsUk, () => started = true, token).ConfigureAwait(false);
                 if (streamedOffline)
                 {
                     AppLog.Info("voice", "finished");
@@ -383,10 +476,113 @@ internal sealed class VoiceOut : IDisposable
         }
     }
 
+    private LocalTtsRequest BuildLocalRequest(string text, string engine, bool ukrainian) => new(
+        Text: text,
+        Engine: engine,
+        Ukrainian: ukrainian,
+        LanguageMode: LanguageMode,
+        KokoroVoice: KokoroVoice,
+        SupertonicVoice: SupertonicVoice,
+        SupertonicSteps: SupertonicSteps,
+        Speed: SpeechSpeed,
+        PocketRefWavPath: PocketRefWavPath);
+
+    private string FormatLocalTag(string engine, bool ukrainian) => engine switch
+    {
+        LocalVoiceProtocol.ModeSupertonic => $"supertonic({LocalVoiceProtocol.SelectSupertonicLang(ukrainian ? "я" : "a", LanguageMode)},v={SupertonicVoice},s={SupertonicSteps})",
+        LocalVoiceProtocol.ModePocket => "pocket(clone)",
+        LocalVoiceProtocol.ModeKokoro => $"kokoro({KokoroVoice})",
+        _ => ukrainian ? "piper-uk" : "piper-en",
+    };
+
+    private string? PickLocalEngineForText(string text)
+    {
+        var wantsUk = EdgeTts.HasCyrillic(text) || LanguageMode == "uk";
+        if (Mode == LocalVoiceProtocol.ModeSupertonic && PiperTts.SupertonicInstalled)
+            return LocalVoiceProtocol.ModeSupertonic;
+        if (Mode == LocalVoiceProtocol.ModePocket && !wantsUk && PiperTts.PocketInstalled)
+            return LocalVoiceProtocol.ModePocket;
+        if (!wantsUk && PiperTts.KokoroInstalled && (Mode == "kokoro" || (KokoroEnabled && Mode is "cloud" or "piper")))
+            return LocalVoiceProtocol.ModeKokoro;
+        if (Mode == "piper" && (wantsUk ? PiperTts.UkInstalled : PiperTts.EnInstalled))
+            return LocalVoiceProtocol.ModePiper;
+        if (wantsUk && Mode is "kokoro" or "pocket" && PiperTts.SupertonicInstalled)
+            return LocalVoiceProtocol.ModeSupertonic;
+        if (wantsUk && Mode is "kokoro" or "pocket" && PiperTts.UkInstalled)
+            return LocalVoiceProtocol.ModePiper;
+        return null;
+    }
+
+    private void TriggerPrefetchNextClause()
+    {
+        string? nextText;
+        CancellationTokenSource cts;
+        lock (gate)
+        {
+            if (disposed || prefetchedTask is not null || queue.Count == 0) return;
+            nextText = queue.Peek();
+            var eng = PickLocalEngineForText(nextText);
+            if (eng is null) return;
+            cts = CancellationTokenSource.CreateLinkedTokenSource(disposeCts.Token);
+            prefetchCts = cts;
+            prefetchedText = nextText;
+            var wantsUk = EdgeTts.HasCyrillic(nextText) || LanguageMode == "uk";
+            var req = BuildLocalRequest(nextText, eng, wantsUk);
+            var tag = FormatLocalTag(eng, wantsUk);
+            prefetchedTask = Task.Run(() =>
+            {
+                try
+                {
+                    var pcm = piper.SynthesizePcm(req, cts.Token);
+                    if (pcm is null || cts.IsCancellationRequested) return ((float[], int, string)?)null;
+                    return (pcm.Value.Samples, pcm.Value.SampleRate, tag);
+                }
+                catch { return null; }
+            }, cts.Token);
+        }
+    }
+
+    private async Task PlayFloatPcmAsync(float[] samples, int sampleRate, CancellationToken token)
+    {
+        var fmt = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, 1);
+        var buffered = new BufferedWaveProvider(fmt, TimeSpan.FromSeconds(Math.Max(5, samples.Length / (double)sampleRate + 2)))
+        {
+            ReadFully = false,
+            DiscardOnBufferOverflow = false,
+        };
+        var raw = MemoryMarshal.AsBytes(samples.AsSpan());
+        buffered.AddSamples(raw);
+        buffered.CompleteAdding();
+
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable CS0618
+        var dev = new WasapiOut(AudioClientShareMode.Shared, WasapiLatencyMs);
+#pragma warning restore CS0618
+        dev.PlaybackStopped += (_, _) => done.TrySetResult();
+        lock (gate)
+        {
+            if (token.IsCancellationRequested) { dev.Dispose(); throw new OperationCanceledException(token); }
+            player = dev;
+        }
+        using var reg = token.Register(() => { try { dev.Stop(); } catch { } done.TrySetResult(); });
+        try
+        {
+            dev.Init(new MeteringWaveProvider(buffered));
+            dev.Play();
+            await done.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (gate) { if (ReferenceEquals(player, dev)) player = null; }
+            try { dev.Stop(); } catch { }
+            try { dev.Dispose(); } catch { }
+        }
+    }
+
     private async Task<bool> TrySpeakStreamingLocalAsync(
         string clean,
+        string engine,
         bool ukrainian,
-        bool preferKokoro,
         Action markStarted,
         CancellationToken token)
     {
@@ -434,7 +630,7 @@ internal sealed class VoiceOut : IDisposable
 
             markStarted();
             playbackStarted = true;
-            var tag = preferKokoro && !ukrainian && PiperTts.KokoroInstalled ? $"kokoro({KokoroVoice})" : (ukrainian ? "piper-uk" : "piper-en");
+            var tag = FormatLocalTag(engine, ukrainian);
             AppLog.Info("voice", $"started mode={tag} stream=true");
             SpeechStarted?.Invoke(clean);
             SetSpeaking(true);
@@ -443,7 +639,8 @@ internal sealed class VoiceOut : IDisposable
 
         try
         {
-            var synthesized = await Task.Run(() => piper.SynthesizeStream(clean, ukrainian, preferKokoro, KokoroVoice, (samples, sampleRate) =>
+            var req = BuildLocalRequest(clean, engine, ukrainian);
+            var synthesized = await Task.Run(() => piper.SynthesizeStream(req, (samples, sampleRate) =>
             {
                 if (token.IsCancellationRequested) return false;
                 if (samples.Length == 0 || sampleRate <= 0) return true;
@@ -502,6 +699,8 @@ internal sealed class VoiceOut : IDisposable
 
             buffered!.ReadFully = false;
             buffered.CompleteAdding();
+            // Synthesize clause N+1 in parallel while clause N finishes playing on WASAPI (zero inter-sentence gap!).
+            TriggerPrefetchNextClause();
             await done.Task.ConfigureAwait(false);
             return true;
         }
@@ -671,6 +870,8 @@ internal sealed class VoiceOut : IDisposable
 
             buffered!.ReadFully = false;
             buffered.CompleteAdding();
+            // Synthesize clause N+1 in parallel while clause N finishes playing on WASAPI (zero inter-sentence gap!).
+            TriggerPrefetchNextClause();
             await done.Task.ConfigureAwait(false);
             return true;
         }

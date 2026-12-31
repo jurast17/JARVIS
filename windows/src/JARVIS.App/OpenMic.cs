@@ -14,7 +14,7 @@ namespace JARVIS.App;
 /// Continuous WASAPI microphone listener powered by <see cref="RoomEar"/> + optional local ONNX VAD/KWS.
 /// Keeps the real-time WASAPI audio callback completely lock-free (decodes into pooled frames and dispatches
 /// to a dedicated background DSP consumer so ONNX KWS/VAD never stalls audio capture).
-/// Supports SIMD polyphase resampling via <see cref="AudioMath"/>, adaptive 0.30 s neural-VAD endpointing
+/// Supports SIMD polyphase resampling via <see cref="AudioMath"/>, adaptive 0.24 s neural-VAD endpointing
 /// on short commands, parallel owner voiceprint verification via <see cref="VoiceBiometrics"/>, and a shared
 /// loopback audio tap for <see cref="AudioCaptureHub"/>. Audio stays strictly in memory.
 /// </summary>
@@ -23,10 +23,13 @@ internal sealed class OpenMic : IDisposable
     public const int PreRollMs = 500;
     public const double ShortNoiseSec = 0.15;
     public const double NoiseQuietSec = 0.30;
-    public const double FastVadEndPauseSec = 0.30;
-    public const double ShortCommandSec = 2.2;
-    public const double EndPauseSec = 0.48;
+    public const double FastVadEndPauseSec = 0.24;
+    public const double ShortCommandSec = 2.4;
+    public const double EndPauseSec = 0.42;
     public const double MaxUtteranceSec = 30.0;
+
+    /// <summary>Actual silence endpointing pause (ms) that finalized the most recent utterance.</summary>
+    public int LastEndpointingPauseMs { get; private set; }
 
     private readonly record struct CaptureFrame(float[] Buffer, int Count, int SampleRate, float Peak, int SessionId);
 
@@ -981,6 +984,7 @@ internal sealed class OpenMic : IDisposable
                         {
                             readyAudio = utterance.ToArray();
                             readyRate = rate;
+                            LastEndpointingPauseMs = (int)Math.Round(ear.Quiet * 1000.0);
                         }
                         utterance.Clear();
                         open = false;
@@ -1002,7 +1006,7 @@ internal sealed class OpenMic : IDisposable
                         continue;
                     }
 
-                    // Adaptive endpointing: tighten pause to 0.30s on short commands (< 2.2s) when neural VAD is active.
+                    // Adaptive endpointing: tighten pause to 0.24s on short commands (< 2.4s) when neural VAD is active.
                     var endPause = (vad is not null && spokenDurSec < ShortCommandSec) ? FastVadEndPauseSec : EndPauseSec;
                     if (ear.Quiet >= endPause)
                     {
@@ -1010,6 +1014,7 @@ internal sealed class OpenMic : IDisposable
                         {
                             readyAudio = utterance.ToArray();
                             readyRate = rate;
+                            LastEndpointingPauseMs = (int)Math.Round(ear.Quiet * 1000.0);
                         }
                         utterance.Clear();
                         open = false;

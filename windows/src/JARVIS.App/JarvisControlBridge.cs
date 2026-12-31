@@ -60,7 +60,7 @@ internal static class JarvisControlBridge
         sb.AppendLine($"  Active: mic={(micActive ? "on" : "off")} | live={(liveActive ? "on" : "off")} | mute_others={(mutingOthers ? "on" : "off")} | connectors={connectedConnectors}");
         sb.AppendLine($"  Provider: {s.Model.Kind} | fast={s.Model.Model} | strong={s.Model.Strong}");
         sb.AppendLine($"  Vision: pictures={s.Pictures} | visual_critic={s.VisualCritic} | watch_mode={s.WatchModeEnabled} ({s.WatchIntervalMs}ms)");
-        sb.AppendLine($"  Voice: tts_mode={s.TtsMode} | voice={s.TtsVoice} | uk_voice={s.TtsUkrainianVoice} | comment_actions={s.CommentActions}");
+        sb.AppendLine($"  Voice: tts_mode={s.TtsMode} | voice={s.TtsVoice} | uk_voice={s.TtsUkrainianVoice} | supertonic=v{s.SupertonicVoice}/s{s.SupertonicSteps} | speed={s.SpeechSpeed:0.00}x | mic_denoise={s.MicDenoiseEnabled} | comment_actions={s.CommentActions}");
         sb.AppendLine($"  Audio: auto_mute={s.AutoMuteMedia} | hardware_aec={s.HardwareAec} | wake_guard={s.WakeWordGuard} | call_auto_pause={s.CallAutoPause}");
         sb.AppendLine($"  Input/Lang: language={s.Language} | ui_language={s.UiLanguage} | voice_mode={s.VoiceMode} | wake_on_word={s.WakeOnWord} | auto_mic_on_boot={s.AutoMicOnBoot}");
         sb.AppendLine($"  Appearance: hud_theme={s.HudTheme} | transparency={s.UiTransparency}% | animations={s.UiAnimations} | hud_widget={s.ShowHudWidget}");
@@ -110,8 +110,23 @@ internal static class JarvisControlBridge
                     s.Model.Strong = val.Trim(); model = true; save = true; changed.Add($"strong_model={s.Model.Strong}");
                     break;
                 case "tts_mode":
-                    if (low is "cloud" or "kokoro" or "piper" or "elevenlabs" or "windows" or "off") { s.TtsMode = low; save = true; changed.Add($"tts_mode={low}"); }
-                    else unknown.Add("tts_mode (use cloud|kokoro|piper|elevenlabs|windows|off)");
+                    if (low is "cloud" or "supertonic" or "pocket" or "kokoro" or "piper" or "elevenlabs" or "windows" or "off") { s.TtsMode = low; save = true; changed.Add($"tts_mode={low}"); }
+                    else unknown.Add("tts_mode (use cloud|supertonic|pocket|kokoro|piper|elevenlabs|windows|off)");
+                    break;
+                case "supertonic_voice":
+                    if (int.TryParse(low, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sv))
+                    { s.SupertonicVoice = LocalVoiceProtocol.NormalizeSupertonicVoice(sv); save = true; changed.Add($"supertonic_voice={s.SupertonicVoice}"); }
+                    break;
+                case "supertonic_steps":
+                    if (int.TryParse(low, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ss))
+                    { s.SupertonicSteps = LocalVoiceProtocol.NormalizeSupertonicSteps(ss); save = true; changed.Add($"supertonic_steps={s.SupertonicSteps}"); }
+                    break;
+                case "speech_speed":
+                    if (float.TryParse(low.TrimEnd('x'), NumberStyles.Float, CultureInfo.InvariantCulture, out var spd))
+                    { s.SpeechSpeed = LocalVoiceProtocol.NormalizeSpeechSpeed(spd); save = true; changed.Add($"speech_speed={s.SpeechSpeed:0.00}x"); }
+                    break;
+                case "mic_denoise":
+                    if (TryBool(low, out var md)) { s.MicDenoiseEnabled = md; save = true; changed.Add($"mic_denoise={md}"); }
                     break;
                 case "kokoro":
                 case "kokoro_enabled":
@@ -349,7 +364,8 @@ internal static class JarvisControlBridge
         int connectedConnectors,
         string brainStatus,
         string? activeCallApp,
-        string? hooksProblem)
+        string? hooksProblem,
+        string? latencySummary = null)
     {
         var ver = typeof(JarvisControlBridge).Assembly.GetName().Version?.ToString() ?? "unknown";
         var sb = new StringBuilder();
@@ -358,11 +374,13 @@ internal static class JarvisControlBridge
         sb.AppendLine($"Core: {s.Model.Kind} ({s.Model.Model} / {s.Model.Strong}) | {brainStatus}");
         sb.AppendLine($"Mic: active={micActive} | mode={s.VoiceMode} | aec={s.HardwareAec} | wake={s.WakeOnWord} | callApp={activeCallApp ?? "none"}");
         sb.AppendLine($"Hooks: {hooksProblem ?? "OK"}");
-        sb.AppendLine($"Voice: tts={s.TtsMode} | kokoro={s.KokoroEnabled} ({s.KokoroVoice}) | elevenlabs_model={s.ElevenLabsModel} | voice_lock={s.VoiceLockEnabled}");
+        sb.AppendLine($"Voice: tts={s.TtsMode} | kokoro={s.KokoroEnabled} ({s.KokoroVoice}) | supertonic=v{s.SupertonicVoice}/s{s.SupertonicSteps} | speed={s.SpeechSpeed:0.00}x | denoise={s.MicDenoiseEnabled} | elevenlabs_model={s.ElevenLabsModel} | voice_lock={s.VoiceLockEnabled}");
         sb.AppendLine($"Vision Live: active={liveActive} | model={s.LiveModel} | voice={s.LiveVoice} | duplex={s.LiveDuplexStyle} | hd720={s.LiveHighResVideo} | decision_sidecar={s.LiveDecisionSidecar}");
         sb.AppendLine($"Spatial/Acoustic: os_control={s.SpatialOsControlEnabled} | eye_track={s.SpatialEyeTrackingEnabled} | acoustic={s.AcousticTriggersEnabled} (clap={s.AcousticDoubleClapAction}, snap={s.AcousticFingerSnapAction})");
         sb.AppendLine($"Multi-Seat: enabled={s.MultiSeatEnabled} | mode={s.MultiSeatMode} | pip={s.MultiSeatShowPip}");
         sb.AppendLine($"Connectors: {connectedConnectors} | RemoteWeb={s.RemoteWebEnabled}:{s.RemoteWebPort} | Tailscale={s.TailscaleHttpsEnabled} | Timeline={s.TimelineEnabled} | Semantic={s.SemanticSearchEnabled}");
+        if (!string.IsNullOrWhiteSpace(latencySummary))
+            sb.AppendLine($"Latency: {latencySummary}");
 
         var logPath = Path.Combine(Settings.LocalFolder, "logs", "app.log");
         if (File.Exists(logPath))

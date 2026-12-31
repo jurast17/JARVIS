@@ -34,7 +34,13 @@ internal sealed class Engine
         public double? Brain, First;
     }
 
-    private sealed record SpeculativeRead(Front Front, Task<Shot?> ScanTask, Task<string?> NativeCtxTask, long AtMs);
+    private sealed record SpeculativeRead(
+        Front Front,
+        Task<Shot?> ScanTask,
+        Task<string?> NativeCtxTask,
+        long AtMs,
+        Task<IReadOnlyList<string>>? SemanticMemTask = null,
+        string? DraftKey = null);
 
     private sealed class PauseGate
     {
@@ -90,6 +96,10 @@ internal sealed class Engine
         public Glimpse? Picture, PendingPicture;
         public int Looks;
         public bool Ended;
+        public int VadEndMs;
+        public int SttMs;
+        public int ContextMs;
+        public bool PreemptiveHit;
         public void Acted() { Mark.Steps++; Mark.First ??= Clock.Elapsed.TotalMilliseconds; }
     }
 
@@ -294,6 +304,14 @@ internal sealed class Engine
     private IBrain? headlessLiteBrain;
     private readonly Queue<BgApprovalItem> bgApprovals = new();
     private BgApprovalItem? activeBgApproval;
+    /// <summary>Per-hop voice/action latency ring buffer surfaced in Console Command Deck &amp; diagnostics.</summary>
+    public VoiceLatencyTracker Latency { get; } = new();
+    private readonly object latencyGate = new();
+    private int pendingVadEndMs;
+    private int pendingSttMs;
+    private long pendingSpeechAtMs;
+    private long lastSpeakRequestAtMs;
+    private long lastLatencyRecordedAtMs;
     /// <summary>Callback allowing <c>apptool browser</c> to drive the persistent off-screen WebView2 browser.</summary>
     public Func<string, string, CancellationToken, Task<string>>? BrowserHandler { get; set; }
     /// <summary>Callback allowing <c>apptool seat</c> to drive Stark Multi-Seat Hybrid (background windows &amp; Seat 1).</summary>
@@ -1309,6 +1327,74 @@ internal sealed class Engine
         }
     }
 
+    /// <summary>
+    /// Zero-LLM preemptive warm-up fired while the user is still typing a promising draft in AskBox:
+    /// scans UIA, reads NativeBridge context, primes mentioned MCP schemas, and runs semantic memory recall.
+    /// </summary>
+    public void PrewarmForDraft(string draft, nint targetHwnd)
+    {
+        if (job is not null || Question is not null || string.IsNullOrWhiteSpace(draft)) return;
+        var trimmed = draft.Trim();
+        if (early is not null
+            && string.Equals(early.DraftKey, trimmed, StringComparison.OrdinalIgnoreCase)
+            && clock.ElapsedMilliseconds - early.AtMs < 6000)
+            return;
+
+        Front? front = null;
+        if (targetHwnd != 0 && Native.IsWindow(targetHwnd))
+            front = Front.Of(targetHwnd);
+        front ??= Front.Current();
+        if (front is null) return;
+
+        MaybePrimeMentionedMcpServers(trimmed);
+        Task<IReadOnlyList<string>>? semTask = settings.MemoryEnabled
+            ? Task.Run<IReadOnlyList<string>>(() =>
+            {
+                try
+                {
+                    var hits = memory.SearchRelevant(trimmed, queryVec: null, topK: 4, includeHot: false);
+                    return hits.Select(h => $"[Recall:{h.Kind}] {h.Text}").ToList();
+                }
+                catch { return Array.Empty<string>(); }
+            })
+            : null;
+
+        early = new SpeculativeRead(
+            front,
+            Task.Run(() => screen.Scan(front)),
+            Task.Run(() => NativeBridge.ReadContext(front)),
+            clock.ElapsedMilliseconds,
+            semTask,
+            trimmed);
+    }
+
+    /// <summary>Captures VAD endpointing pause and STT duration for the upcoming utterance turn.</summary>
+    public void RecordSpeechTimings(int vadEndMs, int sttMs)
+    {
+        lock (latencyGate)
+        {
+            pendingVadEndMs = Math.Max(0, vadEndMs);
+            pendingSttMs = Math.Max(0, sttMs);
+            pendingSpeechAtMs = clock.ElapsedMilliseconds;
+        }
+    }
+
+    /// <summary>Called when TTS begins outputting audio so TTFB is attached to the latest turn sample.</summary>
+    public void RecordTtsFirstAudio()
+    {
+        long now = clock.ElapsedMilliseconds;
+        long speakAt;
+        long recordedAt;
+        lock (latencyGate)
+        {
+            speakAt = lastSpeakRequestAtMs;
+            recordedAt = lastLatencyRecordedAtMs;
+        }
+        if (speakAt <= 0 || now - speakAt > 15000 || now - recordedAt > 15000) return;
+        var ttfb = (int)Math.Clamp(now - speakAt, 0, 15000);
+        Latency.UpdateLatestTtsTtfb(ttfb);
+    }
+
     /// <summary>The hotkey went down. Requests that run go on; a head start reads the screen while the owner talks.</summary>
     public void BeginListening()
     {
@@ -1797,9 +1883,19 @@ internal sealed class Engine
             pendingAttachmentPath = null;
         }
         job = j;
+        lock (latencyGate)
+        {
+            if (pendingSpeechAtMs > 0 && clock.ElapsedMilliseconds - pendingSpeechAtMs <= 10000)
+            {
+                j.VadEndMs = pendingVadEndMs;
+                j.SttMs = pendingSttMs;
+                pendingSpeechAtMs = 0;
+            }
+        }
         missions.Start(j.Id, text, MissionLane.Foreground);
         WidgetDataChanged?.Invoke();
         var scan = early; early = null;
+        if (scan is not null) j.PreemptiveHit = true;
         Show(j, text);
         _ = Run(j, scan);
     }
@@ -2279,6 +2375,20 @@ internal sealed class Engine
         finally
         {
             bg.Ended = true;
+            if (!token.IsCancellationRequested)
+            {
+                Latency.Record(new TurnLatencySample(
+                    DateTimeOffset.UtcNow,
+                    "background",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    (int)bg.Clock.Elapsed.TotalMilliseconds,
+                    false));
+                lock (latencyGate) lastLatencyRecordedAtMs = clock.ElapsedMilliseconds;
+            }
             CancelPendingBackgroundApprovals(bg.Id);
             lock (bgGate) bgJobs.Remove(bg.Id);
             try { bg.Cts.Dispose(); } catch { }
@@ -2473,6 +2583,37 @@ internal sealed class Engine
                     if (await Perform(j, new Step.Open(w.Site), null) is { } opened) j.Trail.Add(opened);
                     return;
                 }
+                if (s.Items[0] is Step.Timer tm)
+                {
+                    var uk = EffectiveReplyLang(settings.Language, j.Text) == "uk";
+                    var label = string.IsNullOrWhiteSpace(tm.Label)
+                        ? $"Timer ({ScheduleParser.FormatDuration(TimeSpan.FromSeconds(tm.Seconds))})"
+                        : tm.Label;
+                    var targetLocal = DateTimeOffset.Now.AddSeconds(tm.Seconds);
+                    scheduler.Add(new ScheduledItem(
+                        Guid.NewGuid().ToString("N")[..10],
+                        label,
+                        ScheduleKind.Timer,
+                        ScheduleRecurrence.Once,
+                        targetLocal.ToUniversalTime(),
+                        0,
+                        null,
+                        null,
+                        label,
+                        true,
+                        DateTimeOffset.UtcNow));
+                    var localStr = targetLocal.ToString("HH:mm");
+                    var msg = uk
+                        ? $"Таймер «{label}» встановлено на {ScheduleParser.FormatDuration(TimeSpan.FromSeconds(tm.Seconds))}."
+                        : $"Timer set: {label} (rings at {localStr}).";
+                    j.Acted();
+                    j.Mark.Said = true;
+                    j.LastSaid = msg;
+                    Show(j, msg);
+                    lock (latencyGate) lastSpeakRequestAtMs = clock.ElapsedMilliseconds;
+                    Spoken?.Invoke(msg);
+                    return;
+                }
                 foreach (var step in s.Items)
                     if (await Perform(j, step, null) is { } did) j.Trail.Add(did);
                 return;
@@ -2620,17 +2761,43 @@ internal sealed class Engine
     private readonly HashSet<nint> awakeWindows = new();
 
     /// <summary>
-    /// Fast 2-4 ms visual frame-settle check via <see cref="ScreenLook.HasFrameSettledAsync"/> followed by a single
-    /// UIA scan (replaces blind 2x full-UIA walks, cutting 400-1200 ms per action round).
+    /// Fast visual frame-settle check via <see cref="ScreenLook.HasFrameSettledAsync"/> followed by a single
+    /// UIA scan (short 30 ms dwell + tighter polling cuts round-trip latency).
     /// </summary>
     private async Task<Shot> Settled(Job j)
     {
         var token = j.Token;
-        await Task.Delay(60, token);
+        await Task.Delay(30, token);
         var front = Front.Current() ?? Here(j);
         if (front is not null && front.Hwnd != 0 && !Blocked(front) && front.MenuPopups().Count == 0)
-            await ScreenLook.HasFrameSettledAsync(front.Hwnd, pollMs: 90, maxWaitMs: 450, ct: token);
+            await ScreenLook.HasFrameSettledAsync(front.Hwnd, pollMs: 55, maxWaitMs: 350, ct: token);
         return await Look(j);
+    }
+
+    private static async Task WaitForForegroundAsync(nint targetHwnd, int maxWaitMs, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxWaitMs && !ct.IsCancellationRequested)
+        {
+            if (Native.GetForegroundWindow() == targetHwnd) return;
+            await Task.Delay(15, ct);
+        }
+    }
+
+    private static async Task WaitForWebLaunchAsync(nint prevHwnd, int maxWaitMs, CancellationToken ct)
+    {
+        var prevTitle = prevHwnd != 0 ? Native.Title(prevHwnd) : "";
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxWaitMs && !ct.IsCancellationRequested)
+        {
+            var cur = Native.GetForegroundWindow();
+            if (cur != 0 && (cur != prevHwnd || !string.Equals(Native.Title(cur), prevTitle, StringComparison.Ordinal)))
+            {
+                await Task.Delay(120, ct);
+                return;
+            }
+            await Task.Delay(35, ct);
+        }
     }
 
     private static string NotYet(string verb) => $"{verb} is not available on Windows yet. Do it another way";
@@ -2709,12 +2876,16 @@ internal sealed class Engine
         IReadOnlyList<string>? archivedMemHits = null;
         var wantsInitPic = settings.Pictures == "auto" && !shot.Blocked && !ScreenLook.Secret(shot.Front.Exe) && routing.NeedsInitialScreenshot;
         Task<string?>? initCtxTask = null;
+        var ctxSw = Stopwatch.StartNew();
         if (!shot.Blocked && shot.Front.Hwnd != 0)
         {
             if (shot.BrowserUrl is not null || shot.BrowserTabs is { Count: > 0 })
                 initCtxTask = Task.FromResult(NativeBridge.ReadContext(shot.Front, shot));
             else if (specRead is not null && specRead.Front.Same(shot.Front) && clock.ElapsedMilliseconds - specRead.AtMs < 8000)
+            {
                 initCtxTask = specRead.NativeCtxTask;
+                j.PreemptiveHit = true;
+            }
             else
                 initCtxTask = Task.Run(() => NativeBridge.ReadContext(shot.Front, shot), token);
         }
@@ -2726,17 +2897,29 @@ internal sealed class Engine
                 catch (Exception e) { Native.Log("look auto", e); return null; }
             }, token)
             : null;
-        Task<IReadOnlyList<string>>? semanticMemTask = (settings.MemoryEnabled && routing.NeedsSemanticMemory)
-            ? Task.Run<IReadOnlyList<string>>(() =>
+        Task<IReadOnlyList<string>>? semanticMemTask = null;
+        if (settings.MemoryEnabled && routing.NeedsSemanticMemory)
+        {
+            if (specRead?.SemanticMemTask is not null
+                && string.Equals(specRead.DraftKey, request, StringComparison.OrdinalIgnoreCase)
+                && clock.ElapsedMilliseconds - specRead.AtMs < 10000)
             {
-                try
+                semanticMemTask = specRead.SemanticMemTask;
+                j.PreemptiveHit = true;
+            }
+            else
+            {
+                semanticMemTask = Task.Run<IReadOnlyList<string>>(() =>
                 {
-                    var hits = memory.SearchRelevant(request, queryVec: null, topK: 4, includeHot: false);
-                    return hits.Select(h => $"[Recall:{h.Kind}] {h.Text}").ToList();
-                }
-                catch { return Array.Empty<string>(); }
-            }, token)
-            : null;
+                    try
+                    {
+                        var hits = memory.SearchRelevant(request, queryVec: null, topK: 4, includeHot: false);
+                        return hits.Select(h => $"[Recall:{h.Kind}] {h.Text}").ToList();
+                    }
+                    catch { return Array.Empty<string>(); }
+                }, token);
+            }
+        }
 
         var initTasks = new List<Task>(3);
         if (initCtxTask is not null) initTasks.Add(initCtxTask);
@@ -2750,6 +2933,7 @@ internal sealed class Engine
             try { prefetchedNativeCtx = await initCtxTask; } catch { }
             if (prefetchedNativeCtx is null && !shot.Blocked && shot.Front.Hwnd != 0)
                 try { prefetchedNativeCtx = NativeBridge.ReadContext(shot.Front, shot); } catch { }
+            j.ContextMs = Math.Max(j.ContextMs, (int)ctxSw.ElapsedMilliseconds);
         }
         if (initPicTask is not null && await initPicTask is { } initial)
         {
@@ -3574,10 +3758,17 @@ internal sealed class Engine
             }
             else if (usedPointerOnly && !hadNonCanvasAction && !reading)
             {
-                // Fast click/wheel loops (e.g. chess.com) skip the heavy double UIA+OCR settle unless the foreground app changed.
-                await Task.Delay(130, token);
-                if (Front.Current() is not { } now || !now.Same(shot.Front))
+                // Fast click/wheel loops (e.g. chess.com) use a short dwell + fast thumbnail diff instead of a heavy UIA+OCR settle.
+                await Task.Delay(45, token);
+                if (Front.Current() is { } now && now.Same(shot.Front))
+                {
+                    if (now.Hwnd != 0 && !Blocked(now))
+                        await ScreenLook.HasFrameSettledAsync(now.Hwnd, pollMs: 40, maxWaitMs: 140, ct: token);
+                }
+                else
+                {
                     shot = await Settled(j);
+                }
             }
             else
             {
@@ -3820,7 +4011,7 @@ internal sealed class Engine
                 if (w.N < 1 || w.N > j.ListedWindows.Count) throw new Miss($"no window {w.N}; call windows first");
                 var target = j.ListedWindows[w.N - 1];
                 Native.Raise(target.Hwnd);
-                await Task.Delay(180, j.Token);
+                await WaitForForegroundAsync(target.Hwnd, maxWaitMs: 260, j.Token);
                 j.Home = target;
                 LastApp = target.Hwnd;
                 return $"focused window {w.N} ({target.Name})";
@@ -3840,8 +4031,8 @@ internal sealed class Engine
         }
         var did = await Act(j, step, shot, home);
         if (did is not null) Follow(j);
-        // The page needs a moment.
-        if (did is not null && step is Step.Web) { await Task.Delay(900, j.Token); Follow(j); }
+        // Poll for browser window/title activation instead of sleeping blindly for 900 ms.
+        if (did is not null && step is Step.Web) { await WaitForWebLaunchAsync(home.Hwnd, maxWaitMs: 900, j.Token); Follow(j); }
         return did;
     }
 
@@ -4619,7 +4810,21 @@ internal sealed class Engine
             File.AppendAllText(Path.Combine(folder, "timings.jsonl"), JsonSerializer.Serialize(row) + "\n");
         }
         catch (Exception e) { Native.Log("log", e); }
-        if (!m.Ignored) Usage.Task(m.Failed, m.Stopped, m.Steps, j.Clock.Elapsed.TotalMilliseconds, m.First, m.Why, m.Lane);
+        if (!m.Ignored)
+        {
+            Usage.Task(m.Failed, m.Stopped, m.Steps, j.Clock.Elapsed.TotalMilliseconds, m.First, m.Why, m.Lane);
+            Latency.Record(new TurnLatencySample(
+                DateTimeOffset.UtcNow,
+                m.Lane,
+                j.VadEndMs,
+                j.SttMs,
+                Math.Max(j.ContextMs, (int)m.Scan),
+                m.Brain is { } bMs ? (int)bMs : 0,
+                0,
+                (int)j.Clock.Elapsed.TotalMilliseconds,
+                j.PreemptiveHit));
+            lock (latencyGate) lastLatencyRecordedAtMs = clock.ElapsedMilliseconds;
+        }
     }
 
     private void Show(Job j, string text)
@@ -4638,6 +4843,7 @@ internal sealed class Engine
     {
         // A waiting question must stay readable until it is answered.
         if (Question is not null) return;
+        lock (latencyGate) lastSpeakRequestAtMs = clock.ElapsedMilliseconds;
         hide?.Cancel();
         Status = text; Visible = true;
         Phase = job is null ? Phase.Idle : Phase.Acting;

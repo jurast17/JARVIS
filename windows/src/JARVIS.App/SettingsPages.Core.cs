@@ -348,6 +348,7 @@ internal sealed partial class SettingsWindow
     private readonly HologramOrb deckOrb = new() { Width = 52, Height = 52, Margin = new Thickness(0, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly VoiceWaveCanvas deckWave = new() { Height = 28, Margin = new Thickness(0, 4, 0, 6) };
     private readonly TextBlock deckTelemetry = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Accent };
+    private readonly TextBlock deckLatency = new() { FontFamily = Look.Mono, FontSize = 9.5, Foreground = Look.Soft, Margin = new Thickness(0, 2, 0, 0) };
 
     private readonly TextBlock brainStatus = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) };
     private readonly Button checkBrain = new() { Content = L.T("Re-check core", "Перевірити ядро"), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 8, 0) };
@@ -425,6 +426,7 @@ internal sealed partial class SettingsWindow
         var deckCenter = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         deckCenter.Children.Add(deckWave);
         deckCenter.Children.Add(deckTelemetry);
+        deckCenter.Children.Add(deckLatency);
         deckDock.Children.Add(deckCenter);
         deckCard.Children.Add(deckDock);
         pageConsole.Children.Add(deckCard.Parent as UIElement);
@@ -1379,6 +1381,7 @@ internal sealed partial class SettingsWindow
         deckTelemetry.Text = L.T(
             $"CORE: {(e.BrainReady ? "ONLINE" : "SYNC")}  ·  {micTag}  ·  MCP: {e.ConnectedConnectorCount}  ·  TIMERS: {timersCount}",
             $"ЯДРО: {(e.BrainReady ? "ОНЛАЙН" : "СИНХР.")}  ·  {micTag}  ·  MCP: {e.ConnectedConnectorCount}  ·  ТАЙМЕРИ: {timersCount}");
+        deckLatency.Text = e.Latency.FormatLatestLine(L.IsUk);
 
         watchStatus.Text = e.Watching
             ? $"{L.T("ACTIVE", "АКТИВНО")}: {e.WatchSummary}"

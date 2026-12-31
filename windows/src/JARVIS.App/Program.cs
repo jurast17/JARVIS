@@ -217,7 +217,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             Embedder = new OnnxEmbedder(autoLoad: false);
             if (Settings.SemanticSearchEnabled)
                 _ = Task.Run(() => Embedder.TryInitialize());
-            speech = new Speech { DeviceId = Settings.MicDevice };
+            speech = new Speech { DeviceId = Settings.MicDevice, DenoiseEnabled = Settings.MicDenoiseEnabled };
             openMic = new OpenMic
             {
                 DeviceId = Settings.MicDevice,
@@ -254,16 +254,35 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                 LanguageMode = Settings.Language,
                 KokoroEnabled = Settings.KokoroEnabled,
                 KokoroVoice = Settings.KokoroVoice,
+                SupertonicVoice = Settings.SupertonicVoice,
+                SupertonicSteps = Settings.SupertonicSteps,
+                SpeechSpeed = Settings.SpeechSpeed,
+                PocketRefWavPath = Settings.PocketRefWav,
                 ElevenLabsKeyProvider = () => Secrets.GetElevenLabsKey(),
                 ElevenLabsVoiceId = Settings.ElevenLabsVoiceId,
                 ElevenLabsModel = Settings.ElevenLabsModel,
             };
-            voiceOut.SpeechStarted += text => selfEcho.Record(text, DateTimeOffset.UtcNow);
+            voiceOut.SpeechStarted += text =>
+            {
+                selfEcho.Record(text, DateTimeOffset.UtcNow);
+                Engine?.RecordTtsFirstAudio();
+            };
             voiceOut.SpeakingChanged += speaking =>
             {
                 openMic?.SetPlaybackActive(speaking);
                 ui.BeginInvoke(() => Engine?.SetSpeaking(speaking));
             };
+            // Pre-warm active local neural TTS engine shortly after boot so turn 1 has 0 ms cold-load stall.
+            if (Settings.TtsMode is LocalVoiceProtocol.ModeSupertonic or LocalVoiceProtocol.ModePocket or LocalVoiceProtocol.ModeKokoro or LocalVoiceProtocol.ModePiper
+                || Settings.KokoroEnabled)
+            {
+                var preWarmVoice = voiceOut;
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(1500).ConfigureAwait(false);
+                    await preWarmVoice.PreWarmAsync().ConfigureAwait(false);
+                });
+            }
         });
         speech ??= new Speech();
         Screen.EnableAppAccessibility();
@@ -546,6 +565,7 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             ask.WorkflowsProvider = () => Engine.Workflows.Snapshot();
             ask.ClipboardPreviewProvider = () => clipboardMonitor?.RecentPreviews(5) ?? Array.Empty<string>();
             ask.SlashCommandInvoked += HandleAskSlashCommand;
+            ask.DraftPreempting += (draft, hwnd) => Engine?.PrewarmForDraft(draft, hwnd);
             ask.SentWithFile += (text, filePath, app) =>
             {
                 if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath) && TutorialImporter.IsImage(filePath))
@@ -917,6 +937,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         }
         if (Biometrics is not null)
             Biometrics.Enabled = Settings.VoiceLockEnabled;
+        if (speech is not null)
+            speech.DenoiseEnabled = Settings.MicDenoiseEnabled;
         if (voiceOut is not null)
         {
             voiceOut.Mode = Settings.TtsMode;
@@ -925,9 +947,14 @@ internal sealed class Main(Dispatcher ui) : IDisposable
             voiceOut.LanguageMode = Settings.Language;
             voiceOut.KokoroEnabled = Settings.KokoroEnabled;
             voiceOut.KokoroVoice = Settings.KokoroVoice;
+            voiceOut.SupertonicVoice = Settings.SupertonicVoice;
+            voiceOut.SupertonicSteps = Settings.SupertonicSteps;
+            voiceOut.SpeechSpeed = Settings.SpeechSpeed;
+            voiceOut.PocketRefWavPath = Settings.PocketRefWav;
             voiceOut.ElevenLabsVoiceId = Settings.ElevenLabsVoiceId;
             voiceOut.ElevenLabsModel = Settings.ElevenLabsModel;
             if (Settings.TtsMode == "off") voiceOut.Stop();
+            else _ = voiceOut.PreWarmAsync();
         }
         if (Settings.VoiceMode == "hold") StopContinuousVoice(null, forceOff: true);
         else if (Settings.WakeOnWord && !ContinuousActive && !StandbyActive && !VisionLiveOwnsAudio) StartStandby(quiet: true);
@@ -1746,7 +1773,8 @@ internal sealed class Main(Dispatcher ui) : IDisposable
                         Engine.ConnectedConnectorCount,
                         Engine.Status,
                         ActiveCallApp,
-                        HooksProblem);
+                        HooksProblem,
+                        Engine.Latency.FormatDiagnosticsSummary());
 
                 case "source":
                 {
@@ -1911,6 +1939,43 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Settings.BootWithPc = ok ? enabled : StartupManager.IsEnabled();
         Settings.Save();
         window?.Refresh();
+    }
+
+    public async Task<(bool Ok, string Message)> RecordPocketCloneSampleAsync(Action<string> onProgress)
+    {
+        try
+        {
+            using var rec = new Mic { DeviceId = Settings.MicDevice };
+            if (!rec.Begin())
+                return (false, L.T("Could not open microphone. Check Windows microphone privacy.", "Не вдалося відкрити мікрофон."));
+
+            for (int sec = 6; sec >= 1; sec--)
+            {
+                onProgress(L.T($"Recording voice clone sample... {sec}s left", $"Запис зразка голосу... залишилось {sec}с"));
+                await Task.Delay(1000).ConfigureAwait(false);
+            }
+
+            var gotOpt = await rec.End().ConfigureAwait(false);
+            if (gotOpt is not { } got || got.Audio.Length < AudioMath.SpeechRate * 2)
+                return (false, L.T("Recording too short — speak clearly for ~6 seconds.", "Запис занадто короткий — говоріть ~6 секунд."));
+
+            var dir = Path.Combine(SpeechSetup.ModelsFolder, "voice-clones");
+            Directory.CreateDirectory(dir);
+            var outPath = Path.Combine(dir, "custom-clone.wav");
+            var wav = PiperTts.EncodePcm16Wav(got.Audio, AudioMath.SpeechRate);
+            await File.WriteAllBytesAsync(outPath, wav).ConfigureAwait(false);
+            ui.Invoke(() =>
+            {
+                Settings.PocketRefWav = outPath;
+                Save();
+            });
+            return (true, L.T($"Saved 6s voice clone sample ({wav.Length / 1024} KB)!", $"Збережено 6с зразок голосу ({wav.Length / 1024} КБ)!"));
+        }
+        catch (Exception ex)
+        {
+            Native.Log("pocket record clone", ex);
+            return (false, ex.Message);
+        }
     }
 
     public void ToggleSpatialWorkspace(bool compactHud = false) =>
@@ -2366,7 +2431,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         var generation = Engine.Generation;
         try
         {
+            var sttSw = System.Diagnostics.Stopwatch.StartNew();
             var text = await speech.Transcribe(audio, Settings.Speech, CancellationToken.None);
+            sttSw.Stop();
+            Engine.RecordSpeechTimings(openMic?.LastEndpointingPauseMs ?? 0, (int)sttSw.ElapsedMilliseconds);
             if (VisionLiveOwnsAudio || openMic?.Active != true || Engine.Generation != generation) return;
             if (string.IsNullOrWhiteSpace(text))
             {
@@ -2587,7 +2655,10 @@ internal sealed class Main(Dispatcher ui) : IDisposable
         Engine.Transcribing();
         try
         {
+            var sttSw = System.Diagnostics.Stopwatch.StartNew();
             var text = await speech.Transcribe(got.Audio, Settings.Speech, CancellationToken.None);
+            sttSw.Stop();
+            Engine.RecordSpeechTimings(0, (int)sttSw.ElapsedMilliseconds);
             // Stop, the session lock and sleep all go through Engine.Stop: words heard before it must not run after it.
             if (Engine.Generation != generation) return;
             if (text.Length == 0) Engine.EndListening("I did not catch that. Try again.");

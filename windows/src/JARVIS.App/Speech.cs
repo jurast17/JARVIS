@@ -41,11 +41,15 @@ internal sealed class Speech : IDisposable
 {
     private readonly Mic mic = new();
     private readonly SemaphoreSlim busy = new(1, 1);
+    private readonly NeuralDenoiser denoiser = new();
     private IRecognizer? recognizer;
     private string? loadedKey;
     private volatile bool disposed;
 
     public bool Recording => mic.Taking;
+
+    /// <summary>True to run optional local GTCRN neural speech denoising before STT.</summary>
+    public bool DenoiseEnabled { get; set; }
 
     /// <summary>App names for Whisper's prompt. Parakeet has no prompt.</summary>
     public IReadOnlyList<string> Vocabulary { get; set; } = Array.Empty<string>();
@@ -127,6 +131,8 @@ internal sealed class Speech : IDisposable
             try
             {
                 token.ThrowIfCancellationRequested();
+                if (DenoiseEnabled && SpeechSetup.DenoiserInstalled && audio.Length >= 1600)
+                    audio = denoiser.Denoise(audio);
                 for (int tries = 0; tries < 2; tries++)
                 {
                     var r = Loaded();
@@ -217,6 +223,7 @@ internal sealed class Speech : IDisposable
         SpeechSetup.Changed -= OnChanged;
         if (SpeechSetup.Warmer == WarmUp) SpeechSetup.Warmer = null;
         mic.Dispose();
+        denoiser.Dispose();
         // A decode may still run; free the engine only when it is done.
         if (busy.Wait(2000)) { recognizer?.Dispose(); recognizer = null; busy.Release(); }
     }

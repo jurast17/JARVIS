@@ -57,13 +57,13 @@ internal static class SpeechSetup
     }
     private static SpeechEngine preferred = SpeechEngine.ParakeetMulti;
 
-    /// <summary>"base.en", "small.en", "base", or "small".</summary>
+    /// <summary>"base.en", "small.en", "base", "small", or "large-v3-turbo".</summary>
     public static string WhisperModel
     {
         get => whisperModel;
         set
         {
-            var v = value is "small.en" or "base" or "small" or "base.en" ? value : "base.en";
+            var v = value is "large-v3-turbo" or "small.en" or "base" or "small" or "base.en" ? value : "base.en";
             if (v == whisperModel) return;
             whisperModel = v;
             Raise();
@@ -514,7 +514,9 @@ internal static class SpeechSetup
         string.Equals(name, "vad", StringComparison.OrdinalIgnoreCase)
         || string.Equals(name, "kws", StringComparison.OrdinalIgnoreCase)
         || string.Equals(name, "tts", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(name, "speaker", StringComparison.OrdinalIgnoreCase);
+        || string.Equals(name, "speaker", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "denoise", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "voice-clones", StringComparison.OrdinalIgnoreCase);
 
     private static long DirBytes(string path)
     {
@@ -585,6 +587,9 @@ internal static class SpeechSetup
     public static bool WakePackInstalled => TenVadInstalled && KwsInstalled;
     public static bool PiperPackInstalled => PiperTts.EnInstalled && PiperTts.UkInstalled;
     public static bool KokoroInstalled => PiperTts.KokoroInstalled;
+    public static bool SupertonicInstalled => PiperTts.SupertonicInstalled;
+    public static bool PocketInstalled => PiperTts.PocketInstalled;
+    public static bool DenoiserInstalled => NeuralDenoiser.ModelInstalled;
     public static bool SpeakerModelInstalled => VoiceBiometrics.ModelInstalled;
 
     public static async Task InstallWakePackAsync(IProgress<string>? status, CancellationToken token)
@@ -634,7 +639,7 @@ internal static class SpeechSetup
             }
             if (!PiperTts.UkInstalled)
             {
-                status?.Report("Downloading Piper Ukrainian Lada (26 MB)...");
+                status?.Report($"Downloading Piper Ukrainian Medium INT8 ({SpeechModels.PiperUk.SizeText})...");
                 await DownloadAuxiliaryAsync(SpeechModels.PiperUk, status, token).ConfigureAwait(false);
             }
             status?.Report("Offline neural voices ready!");
@@ -656,12 +661,84 @@ internal static class SpeechSetup
         }
         try
         {
-            if (!PiperTts.KokoroInstalled)
+            if (!PiperTts.KokoroV1Installed)
             {
-                status?.Report($"Downloading Kokoro-82M INT8 British Butler ({KokoroEnModel.SizeText})...");
-                await DownloadAuxiliaryAsync(KokoroEnModel, status, token).ConfigureAwait(false);
+                status?.Report($"Downloading Kokoro-82M v1.0 Multi-Lang ({SpeechModels.KokoroMultiLang.SizeText})...");
+                await DownloadAuxiliaryAsync(SpeechModels.KokoroMultiLang, status, token).ConfigureAwait(false);
             }
-            status?.Report("Kokoro-82M neural voice ready!");
+            status?.Report("Kokoro-82M v1.0 neural voice ready!");
+            Raise();
+        }
+        finally
+        {
+            lock (auxGate) auxBusy = false;
+            Raise();
+        }
+    }
+
+    public static async Task InstallSupertonicPackAsync(IProgress<string>? status, CancellationToken token)
+    {
+        lock (auxGate)
+        {
+            if (auxBusy) throw new DiveError("Another pack download is already running.");
+            auxBusy = true;
+        }
+        try
+        {
+            if (!PiperTts.SupertonicInstalled)
+            {
+                status?.Report($"Downloading Supertonic 3 INT8 EN+UA ({SpeechModels.Supertonic3.SizeText})...");
+                await DownloadAuxiliaryAsync(SpeechModels.Supertonic3, status, token).ConfigureAwait(false);
+            }
+            status?.Report("Supertonic 3 EN+UA ready!");
+            Raise();
+        }
+        finally
+        {
+            lock (auxGate) auxBusy = false;
+            Raise();
+        }
+    }
+
+    public static async Task InstallPocketPackAsync(IProgress<string>? status, CancellationToken token)
+    {
+        lock (auxGate)
+        {
+            if (auxBusy) throw new DiveError("Another pack download is already running.");
+            auxBusy = true;
+        }
+        try
+        {
+            if (!PiperTts.PocketInstalled)
+            {
+                status?.Report($"Downloading Pocket TTS Voice Clone ({SpeechModels.PocketTts.SizeText})...");
+                await DownloadAuxiliaryAsync(SpeechModels.PocketTts, status, token).ConfigureAwait(false);
+            }
+            status?.Report("Pocket TTS local voice clone ready!");
+            Raise();
+        }
+        finally
+        {
+            lock (auxGate) auxBusy = false;
+            Raise();
+        }
+    }
+
+    public static async Task InstallDenoiserPackAsync(IProgress<string>? status, CancellationToken token)
+    {
+        lock (auxGate)
+        {
+            if (auxBusy) throw new DiveError("Another pack download is already running.");
+            auxBusy = true;
+        }
+        try
+        {
+            if (!NeuralDenoiser.ModelInstalled)
+            {
+                status?.Report($"Downloading GTCRN Neural Denoiser ({SpeechModels.GtcrnDenoiser.SizeText})...");
+                await DownloadAuxiliaryAsync(SpeechModels.GtcrnDenoiser, status, token).ConfigureAwait(false);
+            }
+            status?.Report("GTCRN mic denoiser ready!");
             Raise();
         }
         finally

@@ -65,11 +65,85 @@ public sealed class Router
         ["zoom in"] = new[] { "ctrl", "=" }, ["zoom out"] = new[] { "ctrl", "-" }, ["copy"] = new[] { "ctrl", "c" }, ["paste"] = new[] { "ctrl", "v" },
         ["undo"] = new[] { "ctrl", "z" }, ["redo"] = new[] { "ctrl", "y" }, ["select all"] = new[] { "ctrl", "a" },
         ["page down"] = new[] { "pagedown" }, ["page up"] = new[] { "pageup" },
+        ["close tab"] = new[] { "ctrl", "w" }, ["reopen tab"] = new[] { "ctrl", "shift", "t" }, ["restore tab"] = new[] { "ctrl", "shift", "t" },
+        ["refresh"] = new[] { "f5" }, ["reload"] = new[] { "f5" }, ["reload page"] = new[] { "f5" }, ["refresh page"] = new[] { "f5" },
+        ["switch window"] = new[] { "alt", "tab" }, ["alt tab"] = new[] { "alt", "tab" },
+        ["show desktop"] = new[] { "win", "d" },
+        ["save"] = new[] { "ctrl", "s" }, ["save file"] = new[] { "ctrl", "s" },
+        ["go back"] = new[] { "alt", "left" }, ["back"] = new[] { "alt", "left" },
+        ["go forward"] = new[] { "alt", "right" }, ["forward"] = new[] { "alt", "right" },
+        ["find on page"] = new[] { "ctrl", "f" },
+        ["take screenshot"] = new[] { "win", "shift", "s" }, ["snipping tool"] = new[] { "win", "shift", "s" },
         // Ukrainian instant keyboard shortcuts
         ["наступна вкладка"] = new[] { "ctrl", "tab" }, ["попередня вкладка"] = new[] { "ctrl", "shift", "tab" }, ["нова вкладка"] = new[] { "ctrl", "t" },
+        ["закрий вкладку"] = new[] { "ctrl", "w" }, ["віднови вкладку"] = new[] { "ctrl", "shift", "t" },
+        ["онови сторінку"] = new[] { "f5" }, ["перезавантаж"] = new[] { "f5" },
+        ["перемкни вікно"] = new[] { "alt", "tab" }, ["покажи робочий стіл"] = new[] { "win", "d" },
+        ["збережи"] = new[] { "ctrl", "s" }, ["збережи файл"] = new[] { "ctrl", "s" },
+        ["назад"] = new[] { "alt", "left" }, ["вперед"] = new[] { "alt", "right" },
+        ["пошук на сторінці"] = new[] { "ctrl", "f" }, ["зроби скріншот"] = new[] { "win", "shift", "s" },
         ["наблизь"] = new[] { "ctrl", "=" }, ["віддали"] = new[] { "ctrl", "-" }, ["копіюй"] = new[] { "ctrl", "c" }, ["скопіюй"] = new[] { "ctrl", "c" },
         ["встав"] = new[] { "ctrl", "v" }, ["виділи все"] = new[] { "ctrl", "a" },
     };
+
+    private static readonly Regex InstantTimerEn = new(
+        @"^(?:(?:set|start)\s+(?:a\s+)?)?(?:timer(?:\s+(?:for|of))?\s+(\d{1,5})\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)(?:\s+(?:for|named|called)\s+(.+)|\s+(.+))?|(\d{1,5})\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\s+timer(?:\s+(?:for|named|called)\s+(.+))?)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex InstantTimerUk = new(
+        @"^(?:(?:постав|запусти|увімкни|встанови)\s+)?таймер(?:\s+на)?\s+(\d{1,5})\s*(с|сек|секунд|секунди|секунду|хв|хвилин|хвилини|хвилину|год|годин|години|годину)(?:\s+(?:для|на)\s+(.+)|\s+(.+))?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static Local? TryMatchTimer(string low, string text)
+    {
+        var en = InstantTimerEn.Match(low);
+        if (en.Success)
+        {
+            var numStr = en.Groups[1].Success ? en.Groups[1].Value : en.Groups[5].Value;
+            var unitStr = en.Groups[2].Success ? en.Groups[2].Value : en.Groups[6].Value;
+            var labelRaw = en.Groups[3].Success ? en.Groups[3].Value
+                : en.Groups[4].Success ? en.Groups[4].Value
+                : en.Groups[7].Success ? en.Groups[7].Value : "";
+            return BuildTimerStep(numStr, unitStr, labelRaw);
+        }
+
+        var uk = InstantTimerUk.Match(low);
+        if (uk.Success)
+        {
+            var labelRaw = uk.Groups[3].Success ? uk.Groups[3].Value
+                : uk.Groups[4].Success ? uk.Groups[4].Value : "";
+            return BuildTimerStep(uk.Groups[1].Value, uk.Groups[2].Value, labelRaw);
+        }
+        _ = text;
+        return null;
+    }
+
+    private static Local? BuildTimerStep(string numStr, string unitStr, string labelRaw)
+    {
+        if (!int.TryParse(numStr, out var amount) || amount <= 0) return null;
+        var unit = unitStr.ToLowerInvariant();
+        int mult = unit switch
+        {
+            "s" or "sec" or "secs" or "second" or "seconds" or "с" or "сек" or "секунд" or "секунди" or "секунду" => 1,
+            "m" or "min" or "mins" or "minute" or "minutes" or "хв" or "хвилин" or "хвилини" or "хвилину" => 60,
+            "h" or "hr" or "hrs" or "hour" or "hours" or "год" or "годин" or "години" or "годину" => 3600,
+            _ => 0,
+        };
+        if (mult == 0) return null;
+        long total = (long)amount * mult;
+        if (total < 1 || total > 86400) return null;
+        var label = Core.Text.TrimSpaces(labelRaw);
+        return Local.One(new Step.Timer((int)total, label));
+    }
+
+    private static string? TryMatchTimeDate(string low)
+    {
+        if (Hit(low, @"^(?:time|what(?:'s| is)? the time|what time is it|current time|час|котра година|який зараз час|скільки часу)$"))
+            return "time";
+        if (Hit(low, @"^(?:date|what(?:'s| is)? the date|what date is it|today(?:'s)? date|дата|яка дата|яке сьогодні число|який сьогодні день)$"))
+            return "date";
+        return null;
+    }
 
     private static readonly string[] Gliding =
     {
@@ -83,6 +157,8 @@ public sealed class Router
         if (text.Length == 0) return null;
         if (new[] { "stop", "cancel", "stop it", "never mind", "nevermind", "стоп", "зупинись", "скасуй", "відміна" }.Contains(low)) return new Local.Stop();
         if (Utterance.SystemCommand(text) is { } sysCmd) return Local.One(new Step.SystemControl(sysCmd));
+        if (TryMatchTimeDate(low) is { } tdCmd) return Local.One(new Step.SystemControl(tdCmd));
+        if (TryMatchTimer(low, text) is { } timerHit) return timerHit;
         string? Rest(string verb) => low.StartsWith(verb + " ", StringComparison.Ordinal) ? Core.Text.TrimSpaces(text[(verb.Length + 1)..]) : null;
 
         if (lastScroll is { } last && now - last.At < 15)

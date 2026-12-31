@@ -56,13 +56,18 @@ public static class SpeechModels
         "small", SpeechEngine.Whisper, "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
         487_601_967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b", false, "", new[] { "ggml-small.bin" });
 
-    /// <summary>The model for an engine. Whisper takes "base.en", "small.en", "base", or "small"; anything else is base.en.</summary>
+    public static readonly SpeechModel WhisperLargeTurbo = new(
+        "large-v3-turbo", SpeechEngine.Whisper, "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        574_041_195, "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", false, "", new[] { "ggml-large-v3-turbo-q5_0.bin" });
+
+    /// <summary>The model for an engine. Whisper takes "base.en", "small.en", "base", "small", or "large-v3-turbo"; anything else is base.en.</summary>
     public static SpeechModel For(SpeechEngine engine, string? whisper = null) => engine switch
     {
         SpeechEngine.Parakeet => Parakeet,
         SpeechEngine.ParakeetMulti => ParakeetV3,
         _ => whisper switch
         {
+            "large-v3-turbo" => WhisperLargeTurbo,
             "small.en" => WhisperSmall,
             "small" => WhisperSmallMulti,
             "base" => WhisperBaseMulti,
@@ -272,17 +277,102 @@ public static class SpeechModels
         Files: new[] { "en_GB-alan-medium.onnx", "tokens.txt" },
         AllowSubfolder: "espeak-ng-data");
 
-    /// <summary>Piper VITS Ukrainian (Lada, x_low) — fast offline neural Ukrainian voice (~26 MB).</summary>
+    /// <summary>Piper VITS Ukrainian (ukrainian_tts medium INT8) — upgraded offline neural Ukrainian voice (~22 MB).</summary>
     public static readonly AuxiliaryModel PiperUk = new(
+        "piper-uk-ua-ukrainian-tts-medium-int8",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-uk_UA-ukrainian_tts-medium-int8.tar.bz2",
+        22_767_075,
+        "9e3e20f311e3c486d989c3d481d9537741deb7beaeed1aa63c737574498b1e75",
+        Archive: true,
+        ArchiveRoot: "vits-piper-uk_UA-ukrainian_tts-medium-int8",
+        TargetSubfolder: Path.Combine("tts", "piper-uk-med"),
+        Files: new[] { "uk_UA-ukrainian_tts-medium.int8.onnx", "tokens.txt" },
+        AllowSubfolder: "espeak-ng-data");
+
+    /// <summary>Legacy Piper VITS Ukrainian (Lada x_low) retained for backwards compatibility with existing installs.</summary>
+    public static readonly AuxiliaryModel PiperUkLegacy = new(
         "piper-uk-ua-lada-xlow",
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-uk_UA-lada-x_low.tar.bz2",
         26_520_908,
-        "7a2228f249299d19016cd6ca170bf6916f8664231bcbd9e61f447b861a039cf5",
+        "7a2228f249299d19016cd6ca170bf6916f8664231bcbd9e61f447b861a039cf",
         Archive: true,
         ArchiveRoot: "vits-piper-uk_UA-lada-x_low",
         TargetSubfolder: Path.Combine("tts", "piper-uk"),
         Files: new[] { "uk_UA-lada-x_low.onnx", "tokens.txt" },
         AllowSubfolder: "espeak-ng-data");
+
+    /// <summary>Supertonic 3 INT8 (~123 MB) — 31 languages including English AND Ukrainian in one fast CPU flow-matching model.</summary>
+    public static readonly AuxiliaryModel Supertonic3 = new(
+        "supertonic-3-tts-int8",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2",
+        128_774_318,
+        "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
+        Archive: true,
+        ArchiveRoot: "sherpa-onnx-supertonic-3-tts-int8-2026-05-11",
+        TargetSubfolder: Path.Combine("tts", "supertonic-3"),
+        Files: new[]
+        {
+            "duration_predictor.int8.onnx",
+            "text_encoder.int8.onnx",
+            "vector_estimator.int8.onnx",
+            "vocoder.int8.onnx",
+            "tts.json",
+            "unicode_indexer.bin",
+            "voice.bin",
+        },
+        AllowSubfolder: null);
+
+    /// <summary>Kyutai Pocket TTS INT8 (~94 MB) — 100% local CPU zero-shot voice cloning from any 3–10 s WAV clip.</summary>
+    public static readonly AuxiliaryModel PocketTts = new(
+        "pocket-tts-int8",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-pocket-tts-int8-2026-01-26.tar.bz2",
+        98_337_865,
+        "f4da7c7bd465f7b91e89191487fe90504396a51d6f0bcf94d0787633e2657293",
+        Archive: true,
+        ArchiveRoot: "sherpa-onnx-pocket-tts-int8-2026-01-26",
+        TargetSubfolder: Path.Combine("tts", "pocket-tts"),
+        Files: new[]
+        {
+            "lm_flow.int8.onnx",
+            "lm_main.int8.onnx",
+            "encoder.onnx",
+            "decoder.int8.onnx",
+            "text_conditioner.onnx",
+            "vocab.json",
+            "token_scores.json",
+        },
+        AllowSubfolder: "test_wavs");
+
+    /// <summary>Kokoro-82M INT8 Multi-Lang v1.0 (~126 MB, 53 speakers with built-in GB/US lexicons — zero espeak-ng needed).</summary>
+    public static readonly AuxiliaryModel KokoroMultiLang = new(
+        "kokoro-int8-multi-lang-v1_0",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2",
+        132_371_493,
+        "986f8279096a8feeba7debbb229c9d878cb52caed46ad53279b2a0557bf121d7",
+        Archive: true,
+        ArchiveRoot: "kokoro-int8-multi-lang-v1_0",
+        TargetSubfolder: Path.Combine("tts", "kokoro-v1"),
+        Files: new[]
+        {
+            "model.int8.onnx",
+            "voices.bin",
+            "tokens.txt",
+            "lexicon-gb-en.txt",
+            "lexicon-us-en.txt",
+        },
+        AllowSubfolder: "dict");
+
+    /// <summary>GTCRN Simple neural speech denoiser (535 KB ONNX) — strips fan/keyboard hum before STT.</summary>
+    public static readonly AuxiliaryModel GtcrnDenoiser = new(
+        "gtcrn-simple",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+        535_638,
+        null,
+        Archive: false,
+        ArchiveRoot: "",
+        TargetSubfolder: "denoise",
+        Files: new[] { "gtcrn_simple.onnx" },
+        AllowSubfolder: null);
 
     /// <summary>
     /// Validates an archive entry path for an <see cref="AuxiliaryModel"/> and returns the safe relative destination

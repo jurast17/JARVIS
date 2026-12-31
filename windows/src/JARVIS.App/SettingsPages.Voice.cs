@@ -42,8 +42,8 @@ internal sealed class SpeechSetupPanel : StackPanel
         Children.Add(stage);
         Children.Add(cancel);
 
-        var wModels = new[] { "base", "small", "base.en", "small.en" };
-        var wLabels = new[] { "Base (EN+UA)", "Small (EN+UA)", "Base (EN)", "Small (EN)" };
+        var wModels = new[] { "base", "small", "large-v3-turbo", "base.en", "small.en" };
+        var wLabels = new[] { "Base (EN+UA)", "Small (EN+UA)", "Large-v3-Turbo (574 MB)", "Base (EN)", "Small (EN)" };
         whisperChips = SettingsWindow.Chips("speech", wLabels, Math.Max(0, Array.IndexOf(wModels, s.Speech)), i =>
         {
             s.Speech = wModels[i];
@@ -152,6 +152,17 @@ internal sealed partial class SettingsWindow
     private readonly TextBlock kokoroStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
     private readonly Button kokoroInstallBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 8, 0), BorderBrush = Look.Accent };
 
+    // Next-Gen Local Neural Voices (Supertonic 3 EN+UA & Kyutai Pocket Clone) + GTCRN Denoiser
+    private readonly TextBlock supertonicStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
+    private readonly Button supertonicInstallBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 8, 0), BorderBrush = Look.Accent };
+    private readonly TextBlock pocketStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 11, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+    private readonly Button pocketInstallBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 8, 0), BorderBrush = Look.Accent };
+    private readonly Button pocketRecordBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 8, 0), BorderBrush = Look.Good };
+    private readonly TextBlock pocketRefLabel = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 10, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly TextBlock denoiserStatus = new() { Foreground = Look.Soft, FontFamily = Look.Mono, FontSize = 10.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+    private readonly Button denoiserInstallBtn = new() { HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 4), BorderBrush = Look.Accent };
+    private bool pocketRecordBusy;
+
     // Optional ElevenLabs v4 / v4 Turbo controls
     private readonly TextBlock elevenKeyStatus = new() { FontFamily = Look.Mono, FontSize = 10, Foreground = Look.Soft, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
     private readonly ComboBox elevenVoicePick = new() { MinWidth = 220, Margin = new Thickness(0, 6, 8, 0), Visibility = Visibility.Collapsed };
@@ -198,10 +209,12 @@ internal sealed partial class SettingsWindow
             L.T("VOICE RESPONSE // J.A.R.V.I.S SPEECH", "ГОЛОСОВА ВІДПОВІДЬ // МОВЛЕННЯ J.A.R.V.I.S"),
             2,
             "voice tts speech edge neural piper kokoro audio commentary голос мовлення озвучка");
-        var ttsIds = new[] { "cloud", "kokoro", "piper", "elevenlabs", "windows", "off" };
+        var ttsIds = new[] { "cloud", "supertonic", "pocket", "kokoro", "piper", "elevenlabs", "windows", "off" };
         var ttsLabels = new[]
         {
             L.T("Cloud Neural (EN+UA)", "Хмарний (EN+UA)"),
+            L.T("Supertonic 3 (EN+UA)", "Supertonic 3 (EN+UA)"),
+            L.T("Pocket Clone (Local)", "Pocket Clone (Локальний)"),
             L.T("Kokoro-82M (British)", "Kokoro-82M (Британський)"),
             L.T("Offline Neural (Piper)", "Офлайн (Piper)"),
             L.T("ElevenLabs v4 (API)", "ElevenLabs v4 (API)"),
@@ -215,7 +228,7 @@ internal sealed partial class SettingsWindow
             main.Save();
         }));
         ttsCard.Children.Add(piperStatus);
-        piperInstallBtn.Content = L.T("Install Piper Offline Voices (EN-GB + UA, ~93 MB)", "Завантажити офлайн-голоси Piper (EN-GB + UA, ~93 МБ)");
+        piperInstallBtn.Content = L.T("Install Piper Offline Voices (EN-GB + UA Med, ~89 MB)", "Завантажити офлайн-голоси Piper (EN-GB + UA Med, ~89 МБ)");
         piperInstallBtn.Click += async (_, _) =>
         {
             piperInstallBtn.IsEnabled = false;
@@ -364,7 +377,7 @@ internal sealed partial class SettingsWindow
         }));
         kokoroCard.Children.Add(kokoroStatus);
         var kokoroBtns = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
-        kokoroInstallBtn.Content = L.T("Download Kokoro-82M Pack (~103 MB)", "Завантажити Kokoro-82M (~103 МБ)");
+        kokoroInstallBtn.Content = L.T("Download Kokoro-82M v1.0 (~126 MB, 53 Voices)", "Завантажити Kokoro-82M v1.0 (~126 МБ)");
         kokoroInstallBtn.Click += async (_, _) =>
         {
             kokoroInstallBtn.IsEnabled = false;
@@ -386,6 +399,130 @@ internal sealed partial class SettingsWindow
             "100% offline British butler synthesis (bm_george, bm_lewis, bf_emma) via bundled sherpa-onnx INT8. Ukrainian text automatically routes to Ukrainian neural TTS.",
             "100% офлайн британський синтез (bm_george, bm_lewis, bf_emma) через вбудований sherpa-onnx INT8. Український текст автоматично озвучується українським нейроголосом.")));
         pageVoice.Children.Add(kokoroCard.Parent as UIElement);
+
+        // 02.2b Next-Gen Local Voices: Supertonic 3 (EN+UA) & Kyutai Pocket TTS (Local Voice Clone)
+        var nextLocalCard = Card(
+            L.T("NEXT-GEN LOCAL VOICES // SUPERTONIC 3 & POCKET CLONE", "НОВІ ЛОКАЛЬНІ ГОЛОСИ // SUPERTONIC 3 ТА POCKET CLONE"),
+            2,
+            "supertonic pocket clone local voice ukrainian english cpu офлайн голос клонування українська");
+        nextLocalCard.Children.Add(new TextBlock { Text = L.T("Supertonic 3 INT8 — English + Ukrainian (31 languages, ultra-fast CPU flow-matching)", "Supertonic 3 INT8 — англійська + українська (швидкий локальний синтез)"), Foreground = Look.Ink, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        nextLocalCard.Children.Add(supertonicStatus);
+        supertonicInstallBtn.Content = L.T("Download Supertonic 3 INT8 (~123 MB)", "Завантажити Supertonic 3 (~123 МБ)");
+        supertonicInstallBtn.Click += async (_, _) =>
+        {
+            supertonicInstallBtn.IsEnabled = false;
+            try
+            {
+                await SpeechSetup.InstallSupertonicPackAsync(
+                    new Progress<string>(msg => Dispatcher.BeginInvoke(() => supertonicStatus.Text = msg)),
+                    CancellationToken.None);
+            }
+            catch (Exception ex) { supertonicStatus.Text = ex.Message; }
+            finally { Refresh(); }
+        };
+        var supBtns = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };
+        supBtns.Children.Add(supertonicInstallBtn);
+        var testSupBtn = new Button { Content = L.T("Test Voice", "Тест"), Margin = new Thickness(0, 6, 0, 0) };
+        testSupBtn.Click += (_, _) => main.TestVoice();
+        supBtns.Children.Add(testSupBtn);
+        nextLocalCard.Children.Add(supBtns);
+
+        nextLocalCard.Children.Add(new TextBlock { Text = L.T("Supertonic voice profile", "Профіль Supertonic"), Foreground = Look.Soft, Margin = new Thickness(0, 4, 0, 5) });
+        var sVoices = LocalVoiceProtocol.SupertonicVoices;
+        nextLocalCard.Children.Add(Chips("supertonic-voice", sVoices.Select(v => v.Label).ToArray(),
+            Math.Max(0, sVoices.ToList().FindIndex(v => v.Id == settings.SupertonicVoice)), i =>
+        {
+            settings.SupertonicVoice = sVoices[i].Id;
+            main.Save();
+        }));
+
+        nextLocalCard.Children.Add(new TextBlock { Text = L.T("Supertonic quality / speed steps", "Якість / швидкість Supertonic"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 5) });
+        var supSteps = new[] { 2, 5, 8 };
+        var supStepLabels = new[] { L.T("Fast (2 steps)", "Швидко (2)"), L.T("Balanced (5 steps)", "Баланс (5)"), L.T("Studio (8 steps)", "Студія (8)") };
+        nextLocalCard.Children.Add(Chips("supertonic-steps", supStepLabels, Math.Max(0, Array.IndexOf(supSteps, settings.SupertonicSteps)), i =>
+        {
+            settings.SupertonicSteps = supSteps[i];
+            main.Save();
+        }));
+
+        nextLocalCard.Children.Add(new TextBlock { Text = L.T("Local speech speed", "Швидкість мовлення"), Foreground = Look.Soft, Margin = new Thickness(0, 8, 0, 5) });
+        var speeds = new[] { 0.90f, 1.00f, 1.15f, 1.25f };
+        var speedLabels = new[] { "0.9×", "1.0×", "1.15×", "1.25×" };
+        var spdIdx = Math.Max(0, Array.FindIndex(speeds, v => Math.Abs(v - settings.SpeechSpeed) <= 0.04f));
+        nextLocalCard.Children.Add(Chips("speech-speed", speedLabels, spdIdx, i =>
+        {
+            settings.SpeechSpeed = speeds[i];
+            main.Save();
+        }));
+
+        nextLocalCard.Children.Add(new Border { Height = 1, Background = Look.Line, Margin = new Thickness(0, 12, 0, 6) });
+        nextLocalCard.Children.Add(new TextBlock { Text = L.T("Kyutai Pocket TTS INT8 — Local Zero-Shot Voice Cloning (3–10 s WAV)", "Kyutai Pocket TTS INT8 — локальне клонування голосу (3–10 с WAV)"), Foreground = Look.Ink, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+        nextLocalCard.Children.Add(pocketStatus);
+        nextLocalCard.Children.Add(pocketRefLabel);
+        var pBtns = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
+        pocketInstallBtn.Content = L.T("Download Pocket Clone (~94 MB)", "Завантажити Pocket (~94 МБ)");
+        pocketInstallBtn.Click += async (_, _) =>
+        {
+            pocketInstallBtn.IsEnabled = false;
+            try
+            {
+                await SpeechSetup.InstallPocketPackAsync(
+                    new Progress<string>(msg => Dispatcher.BeginInvoke(() => pocketStatus.Text = msg)),
+                    CancellationToken.None);
+            }
+            catch (Exception ex) { pocketStatus.Text = ex.Message; }
+            finally { Refresh(); }
+        };
+        var pickWavBtn = new Button { Content = L.T("Pick .wav Clip", "Вибрати .wav"), Margin = new Thickness(0, 6, 8, 0) };
+        pickWavBtn.Click += (_, _) =>
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = L.T("Select 3–10 second clean voice WAV clip", "Виберіть чистий аудіокліп WAV (3–10 с)"),
+                Filter = "WAV Audio (*.wav)|*.wav|All Files (*.*)|*.*",
+            };
+            if (dlg.ShowDialog() == true)
+            {
+                settings.PocketRefWav = dlg.FileName;
+                main.Save();
+                Refresh();
+            }
+        };
+        pocketRecordBtn.Content = L.T("Record 6s Clone", "Записати 6с");
+        pocketRecordBtn.Click += async (_, _) =>
+        {
+            if (pocketRecordBusy) return;
+            pocketRecordBusy = true;
+            pocketRecordBtn.IsEnabled = false;
+            try
+            {
+                var (ok, msg) = await main.RecordPocketCloneSampleAsync(s => Dispatcher.BeginInvoke(() => pocketRefLabel.Text = s));
+                pocketRefLabel.Text = msg;
+                pocketRefLabel.Foreground = ok ? Look.Good : Look.Warn;
+            }
+            finally
+            {
+                pocketRecordBusy = false;
+                pocketRecordBtn.IsEnabled = true;
+                Refresh();
+            }
+        };
+        var resetWavBtn = new Button { Content = L.T("Reset Default", "Скинути"), Margin = new Thickness(0, 6, 0, 0), BorderBrush = Look.Line };
+        resetWavBtn.Click += (_, _) =>
+        {
+            settings.PocketRefWav = null;
+            main.Save();
+            Refresh();
+        };
+        pBtns.Children.Add(pocketInstallBtn);
+        pBtns.Children.Add(pickWavBtn);
+        pBtns.Children.Add(pocketRecordBtn);
+        pBtns.Children.Add(resetWavBtn);
+        nextLocalCard.Children.Add(pBtns);
+        nextLocalCard.Children.Add(Note(L.T(
+            "Both run 100% offline on CPU via bundled sherpa-onnx (zero API keys, zero gated logins). Ukrainian speech in Pocket mode auto-routes to Supertonic 3 or UK neural TTS.",
+            "Обидва рушії працюють 100% офлайн на ЦП через вбудований sherpa-onnx (без API-ключів і реєстрації). Український текст у режимі Pocket автоматично озвучується Supertonic 3 або українським нейроголосом.")));
+        pageVoice.Children.Add(nextLocalCard.Parent as UIElement);
 
         // 02.3 Owner Voice Lock (Voiceprint Biometrics) Card
         var lockCard = Card(
@@ -525,6 +662,27 @@ internal sealed partial class SettingsWindow
             settings.HardwareAec = i == 0;
             main.Save();
         }));
+        guardCard.Children.Add(new TextBlock { Text = L.T("Neural mic denoiser (GTCRN, 535 KB ONNX)", "Нейронне шумозаглушення мікрофона (GTCRN, 535 КБ)"), Foreground = Look.Soft, Margin = new Thickness(0, 10, 0, 6) });
+        guardCard.Children.Add(Chips("mic-denoise", new[] { L.T("On (strip fan/keyboard)", "Увімк. (без шуму)"), L.T("Off", "Вимк.") }, settings.MicDenoiseEnabled ? 0 : 1, i =>
+        {
+            settings.MicDenoiseEnabled = i == 0;
+            main.Save();
+        }));
+        guardCard.Children.Add(denoiserStatus);
+        denoiserInstallBtn.Content = L.T("Download GTCRN Denoiser (535 KB)", "Завантажити GTCRN (535 КБ)");
+        denoiserInstallBtn.Click += async (_, _) =>
+        {
+            denoiserInstallBtn.IsEnabled = false;
+            try
+            {
+                await SpeechSetup.InstallDenoiserPackAsync(
+                    new Progress<string>(msg => Dispatcher.BeginInvoke(() => denoiserStatus.Text = msg)),
+                    CancellationToken.None);
+            }
+            catch (Exception ex) { denoiserStatus.Text = ex.Message; }
+            finally { Refresh(); }
+        };
+        guardCard.Children.Add(denoiserInstallBtn);
         guardCard.Children.Add(mediaPill);
         guardCard.Children.Add(mic);
         guardCard.Children.Add(micPick);
@@ -839,12 +997,47 @@ internal sealed partial class SettingsWindow
         elevenKeyStatus.Foreground = elHasKey ? Look.Good : Look.Soft;
 
         var kokoroReady = SpeechSetup.KokoroInstalled;
+        var kokoroTag = PiperTts.KokoroV1Installed ? "v1.0 Multi-Lang (53 voices)" : "v0.19 (piper-phonemize)";
         kokoroStatus.Text = kokoroReady
-            ? L.T($"Kokoro-82M installed · active voice: {main.Settings.KokoroVoice}", $"Kokoro-82M встановлено · голос: {main.Settings.KokoroVoice}")
-            : L.T("Kokoro-82M not installed yet (~103 MB offline INT8 pack).", "Kokoro-82M ще не встановлено (~103 МБ офлайн-пакет).");
+            ? L.T($"Kokoro-82M {kokoroTag} installed · voice: {main.Settings.KokoroVoice}", $"Kokoro-82M {kokoroTag} · голос: {main.Settings.KokoroVoice}")
+            : L.T("Kokoro-82M not installed yet (~126 MB offline v1.0 INT8 pack).", "Kokoro-82M ще не встановлено (~126 МБ v1.0 INT8).");
         kokoroStatus.Foreground = kokoroReady ? Look.Good : Look.Soft;
-        kokoroInstallBtn.Visibility = kokoroReady ? Visibility.Collapsed : Visibility.Visible;
+        kokoroInstallBtn.Visibility = PiperTts.KokoroV1Installed ? Visibility.Collapsed : Visibility.Visible;
         kokoroInstallBtn.IsEnabled = !SpeechSetup.AuxBusy;
+
+        // Supertonic 3, Pocket Clone & GTCRN Denoiser status
+        var supReady = SpeechSetup.SupertonicInstalled;
+        supertonicStatus.Text = supReady
+            ? L.T($"Supertonic 3 ready · voice #{main.Settings.SupertonicVoice} · {main.Settings.SupertonicSteps} steps · {main.Settings.SpeechSpeed:0.00}×",
+                  $"Supertonic 3 готовий · голос #{main.Settings.SupertonicVoice} · {main.Settings.SupertonicSteps} кроків · {main.Settings.SpeechSpeed:0.00}×")
+            : L.T("Not installed (~123 MB INT8 EN+UA flow-matching pack).", "Не встановлено (~123 МБ INT8 EN+UA).");
+        supertonicStatus.Foreground = supReady ? Look.Good : Look.Soft;
+        supertonicInstallBtn.Visibility = supReady ? Visibility.Collapsed : Visibility.Visible;
+        supertonicInstallBtn.IsEnabled = !SpeechSetup.AuxBusy;
+
+        var pocketReady = SpeechSetup.PocketInstalled;
+        pocketStatus.Text = pocketReady
+            ? L.T("Pocket TTS ready (CPU zero-shot voice cloning active).", "Pocket TTS готовий (локальне клонування голосу).")
+            : L.T("Not installed (~94 MB INT8 zero-shot cloning pack).", "Не встановлено (~94 МБ INT8 клонування).");
+        pocketStatus.Foreground = pocketReady ? Look.Good : Look.Soft;
+        pocketInstallBtn.Visibility = pocketReady ? Visibility.Collapsed : Visibility.Visible;
+        pocketInstallBtn.IsEnabled = !SpeechSetup.AuxBusy;
+        if (!pocketRecordBusy)
+        {
+            var refWav = main.Settings.PocketRefWav;
+            pocketRefLabel.Text = !string.IsNullOrWhiteSpace(refWav)
+                ? L.T($"Reference clip: {System.IO.Path.GetFileName(refWav)}", $"Зразок голосу: {System.IO.Path.GetFileName(refWav)}")
+                : L.T("Reference clip: bundled default (bria.wav)", "Зразок голосу: стандартний (bria.wav)");
+            pocketRefLabel.Foreground = Look.Soft;
+        }
+
+        var denoiseReady = SpeechSetup.DenoiserInstalled;
+        denoiserStatus.Text = denoiseReady
+            ? L.T("GTCRN denoiser installed (535 KB).", "GTCRN шумозаглушення встановлено (535 КБ).")
+            : L.T("GTCRN denoiser not installed yet (optional 535 KB ONNX).", "GTCRN ще не встановлено (опційно 535 КБ).");
+        denoiserStatus.Foreground = denoiseReady ? Look.Good : Look.Soft;
+        denoiserInstallBtn.Visibility = denoiseReady ? Visibility.Collapsed : Visibility.Visible;
+        denoiserInstallBtn.IsEnabled = !SpeechSetup.AuxBusy;
 
         // Owner Voice Lock status & 3-sample pills
         var spkInstalled = SpeechSetup.SpeakerModelInstalled;

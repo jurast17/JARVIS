@@ -603,13 +603,64 @@ internal sealed class ChildSessionSeatHost : IDisposable
         if (wasConnected) StateChanged?.Invoke();
     }
 
+    private sealed class ResizablePipForm : Forms.Form
+    {
+        private const int WmNcHitTest = 0x0084;
+        private const int HtLeft = 10;
+        private const int HtRight = 11;
+        private const int HtTop = 12;
+        private const int HtTopLeft = 13;
+        private const int HtTopRight = 14;
+        private const int HtBottom = 15;
+        private const int HtBottomLeft = 16;
+        private const int HtBottomRight = 17;
+        private const int EdgeGrip = 6;
+        private const int CornerGrip = 14;
+
+        public ResizablePipForm()
+        {
+            DoubleBuffered = true;
+            SetStyle(Forms.ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void WndProc(ref Forms.Message m)
+        {
+            if (m.Msg == WmNcHitTest)
+            {
+                var lp = m.LParam.ToInt64();
+                var sx = (short)(lp & 0xFFFF);
+                var sy = (short)((lp >> 16) & 0xFFFF);
+                var pt = PointToClient(new Drawing.Point(sx, sy));
+
+                bool left = pt.X <= EdgeGrip;
+                bool right = pt.X >= ClientSize.Width - EdgeGrip;
+                bool top = pt.Y <= EdgeGrip;
+                bool bottom = pt.Y >= ClientSize.Height - EdgeGrip;
+                bool cornerRight = pt.X >= ClientSize.Width - CornerGrip;
+                bool cornerBottom = pt.Y >= ClientSize.Height - CornerGrip;
+                bool cornerLeft = pt.X <= CornerGrip;
+                bool cornerTop = pt.Y <= CornerGrip;
+
+                if (cornerBottom && cornerRight) { m.Result = (nint)HtBottomRight; return; }
+                if (cornerBottom && cornerLeft) { m.Result = (nint)HtBottomLeft; return; }
+                if (cornerTop && cornerRight) { m.Result = (nint)HtTopRight; return; }
+                if (cornerTop && cornerLeft) { m.Result = (nint)HtTopLeft; return; }
+                if (left) { m.Result = (nint)HtLeft; return; }
+                if (right) { m.Result = (nint)HtRight; return; }
+                if (top) { m.Result = (nint)HtTop; return; }
+                if (bottom) { m.Result = (nint)HtBottom; return; }
+            }
+            base.WndProc(ref m);
+        }
+    }
+
     private Forms.Form BuildPipForm()
     {
         var accent = Drawing.Color.FromArgb(0x00, 0xE5, 0xFF);
         var bg = Drawing.Color.FromArgb(0x07, 0x0E, 0x1A);
         var headerBg = Drawing.Color.FromArgb(0x0A, 0x16, 0x26);
 
-        var form = new Forms.Form
+        var form = new ResizablePipForm
         {
             Text = "J.A.R.V.I.S // SEAT 1",
             FormBorderStyle = Forms.FormBorderStyle.None,
@@ -619,13 +670,19 @@ internal sealed class ChildSessionSeatHost : IDisposable
             MinimumSize = new Drawing.Size(320, 200),
             BackColor = bg,
             TopMost = true,
-            Padding = new Forms.Padding(1),
+            Padding = new Forms.Padding(4),
         };
 
         form.Paint += (_, e) =>
         {
             using var pen = new Drawing.Pen(accent, 1.2f);
             e.Graphics.DrawRectangle(pen, 0, 0, form.Width - 1, form.Height - 1);
+            // Subtle bottom-right diagonal corner resize grip indicator.
+            using var gripPen = new Drawing.Pen(Drawing.Color.FromArgb(0xB0, 0x00, 0xE5, 0xFF), 1.4f);
+            int w = form.Width, h = form.Height;
+            e.Graphics.DrawLine(gripPen, w - 12, h - 2, w - 2, h - 12);
+            e.Graphics.DrawLine(gripPen, w - 8, h - 2, w - 2, h - 8);
+            e.Graphics.DrawLine(gripPen, w - 4, h - 2, w - 2, h - 4);
         };
 
         var header = new Forms.Panel

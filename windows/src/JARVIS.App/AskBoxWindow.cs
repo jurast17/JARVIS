@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using JARVIS.Core;
 using static JARVIS.App.Native;
 
@@ -117,9 +118,15 @@ internal sealed class AskBox : Window
     private bool suppressPaletteRefresh;
     private string? attachedFile;
     private nint target;
+    private readonly DispatcherTimer preemptTimer = new() { Interval = TimeSpan.FromMilliseconds(260) };
+    private long lastEditTick;
+    private string lastPreemptedDraft = "";
+    private string headerBaseText = "";
 
     public event Action<string, nint>? Sent;
     public event Action<string, string?, nint>? SentWithFile;
+    /// <summary>Raised when a partial typed draft scores high enough for zero-LLM speculative pre-warming.</summary>
+    public event Action<string, nint>? DraftPreempting;
     /// <summary>Raised in 0 ms when the user runs a <c>/slash</c> command from Spotlight mode (e.g. <c>/snip</c>, <c>/settings voice</c>, <c>/bg ...</c>).</summary>
     public event Action<string>? SlashCommandInvoked;
 
@@ -131,7 +138,8 @@ internal sealed class AskBox : Window
     public void RefreshLocale()
     {
         Title = L.T("J.A.R.V.I.S Directive", "J.A.R.V.I.S Команда");
-        header.Text = L.T("J.A.R.V.I.S // SPOTLIGHT DIRECTIVE", "J.A.R.V.I.S // КОМАНДА SPOTLIGHT");
+        headerBaseText = L.T("J.A.R.V.I.S // SPOTLIGHT DIRECTIVE", "J.A.R.V.I.S // КОМАНДА SPOTLIGHT");
+        header.Text = lastPreemptedDraft.Length > 0 ? headerBaseText + " · ⚡" : headerBaseText;
         placeholderOverlay.Text = L.T("Ask JARVIS or type / for instant commands...", "Запитайте JARVIS або введіть / для швидких команд...");
         slashChipBtn.ToolTip = L.T("Slash commands (/snip, /translate, /undo, /wf...)", "Швидкі команди (/snip, /translate, /undo, /wf...)");
         hint.Text = L.T(
@@ -165,9 +173,10 @@ internal sealed class AskBox : Window
         if (Look.AppIcon() is { } ico) Icon = ico;
         if (Look.Styles() is { } s) Resources.MergedDictionaries.Add(s);
 
+        headerBaseText = L.T("J.A.R.V.I.S // SPOTLIGHT DIRECTIVE", "J.A.R.V.I.S // КОМАНДА SPOTLIGHT");
         header = new TextBlock
         {
-            Text = L.T("J.A.R.V.I.S // SPOTLIGHT DIRECTIVE", "J.A.R.V.I.S // КОМАНДА SPOTLIGHT"),
+            Text = headerBaseText,
             Foreground = Look.Accent,
             FontFamily = Look.Mono,
             FontSize = 11,
@@ -271,13 +280,40 @@ internal sealed class AskBox : Window
         Content = rootBorder;
 
         SourceInitialized += (_, _) => Look.Protect(this);
-        Deactivated += (_, _) => Hide();
+        Deactivated += (_, _) => { ResetPreemptIndicator(); Hide(); };
+
+        preemptTimer.Tick += (_, _) =>
+        {
+            preemptTimer.Stop();
+            var raw = box.Text;
+            var idleMs = Math.Max(0, Environment.TickCount64 - lastEditTick);
+            var scored = PreemptivePredictor.ScoreDraft(raw, idleMs);
+            var trimmed = raw.Trim();
+            if (!scored.ShouldPrewarm || string.Equals(trimmed, lastPreemptedDraft, StringComparison.OrdinalIgnoreCase))
+                return;
+            lastPreemptedDraft = trimmed;
+            header.Text = headerBaseText + " · ⚡";
+            DraftPreempting?.Invoke(trimmed, target);
+        };
 
         box.TextChanged += (_, _) =>
         {
+            lastEditTick = Environment.TickCount64;
             placeholderOverlay.Visibility = string.IsNullOrEmpty(box.Text) ? Visibility.Visible : Visibility.Collapsed;
             if (!suppressPaletteRefresh)
                 UpdatePalette();
+
+            var raw = box.Text;
+            var trimmed = raw.Trim();
+            if (trimmed.Length < PreemptivePredictor.MinChars || trimmed.StartsWith('/'))
+            {
+                ResetPreemptIndicator();
+            }
+            else
+            {
+                preemptTimer.Stop();
+                preemptTimer.Start();
+            }
         };
 
         box.PreviewKeyDown += OnBoxPreviewKeyDown;
@@ -392,11 +428,19 @@ internal sealed class AskBox : Window
         historyDraft = "";
     }
 
+    private void ResetPreemptIndicator()
+    {
+        preemptTimer.Stop();
+        lastPreemptedDraft = "";
+        header.Text = headerBaseText;
+    }
+
     private void SubmitCurrentInput()
     {
         var t = box.Text.Trim();
         var f = attachedFile;
         RecordHistory(t);
+        ResetPreemptIndicator();
         box.Clear();
         SetAttachment(null);
         ClosePalette();
@@ -790,6 +834,7 @@ internal sealed class AskBox : Window
     {
         target = app;
         historyCursor = -1;
+        ResetPreemptIndicator();
         ClosePalette();
         PositionOnActiveMonitor(app);
         Show();
